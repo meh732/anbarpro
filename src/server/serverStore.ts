@@ -18,6 +18,7 @@ import {
 } from '../types';
 import { resolveCentralDataDir } from './dataDirResolver.ts';
 import { sqliteEngine } from './sqliteEngine.ts';
+import { postgresEngine } from './postgresEngine.ts';
 
 export interface ServerDatabaseState {
   version: number;
@@ -149,6 +150,41 @@ class ServerStoreManager {
     this.backupsDir = path.join(this.dataDir, 'backups');
     this.filePath = path.join(this.dataDir, 'server_database.json');
     this.state = this.loadFromDisk();
+  }
+
+  /**
+   * Initializes PostgreSQL primary engine on boot if configured via env or data/postgres_config.json.
+   * If PostgreSQL contains a strictly newer version, hydrates memory & local cache from PostgreSQL;
+   * otherwise syncs current state into PostgreSQL atomically so zero data is ever lost.
+   */
+  public async initPostgresOnBoot(): Promise<boolean> {
+    try {
+      const connected = await postgresEngine.connectAndInitialize();
+      if (!connected) return false;
+
+      const pgState = await postgresEngine.loadStateFromPostgres();
+      if (pgState && (pgState.version || 0) > (this.state.version || 0)) {
+        const defaultState = getDefaultServerState();
+        this.state = {
+          ...defaultState,
+          ...this.state,
+          ...pgState,
+          isInstalled: true,
+          version: pgState.version || Date.now(),
+          lastUpdated: pgState.lastUpdated || new Date().toISOString(),
+        };
+        this.saveToDiskSync(this.state, false, undefined, true);
+        console.log(`[ServerStore] Hydrated authoritative state from PostgreSQL (Version: ${this.state.version}, Items: ${this.state.items?.length || 0})`);
+      } else {
+        // Seed or reconcile PostgreSQL from current authoritative local state
+        await postgresEngine.migrateFullState(this.state);
+        console.log(`[ServerStore] Synchronized central state to PostgreSQL (Version: ${this.state.version}, Items: ${this.state.items?.length || 0})`);
+      }
+      return true;
+    } catch (err) {
+      console.error('[ServerStore] initPostgresOnBoot error:', err);
+      return false;
+    }
   }
 
   private ensureDir() {
@@ -329,7 +365,12 @@ class ServerStoreManager {
     return null;
   }
 
-  private saveToDiskSync(stateToSave: ServerDatabaseState, _allowEmptyWipe = false) {
+  private saveToDiskSync(
+    stateToSave: ServerDatabaseState,
+    _allowEmptyWipe = false,
+    changedKeys?: string[],
+    skipPostgresSync = false
+  ) {
     this.ensureDir();
 
     if (!Array.isArray(stateToSave.items)) {
@@ -340,8 +381,13 @@ class ServerStoreManager {
     try {
       fs.writeFileSync(tempPath, JSON.stringify(stateToSave), 'utf-8');
       fs.renameSync(tempPath, this.filePath);
-      sqliteEngine.syncStateToSqlite(stateToSave);
-      console.log(`[ServerStore] Central database saved to disk & SQLite. Version: ${stateToSave.version} (Items: ${stateToSave.items?.length || 0})`);
+      sqliteEngine.syncStateToSqlite(stateToSave, changedKeys);
+      if (!skipPostgresSync && postgresEngine.isActive()) {
+        void postgresEngine.enqueueDeltaSync(stateToSave, changedKeys);
+      }
+      console.log(
+        `[ServerStore] Central database saved (${postgresEngine.isActive() ? 'PostgreSQL + SQLite WAL' : 'SQLite WAL + Disk'}). Version: ${stateToSave.version} (Items: ${stateToSave.items?.length || 0})`
+      );
 
       // Automatically create a disk backup snapshot every 10 minutes or when items exist
       const now = Date.now();
@@ -381,6 +427,8 @@ class ServerStoreManager {
     };
   }
 
+  private pendingChangedKeys = new Set<string>();
+
   public updateState(partial: Partial<ServerDatabaseState>, sourceClientId?: string): ServerDatabaseState {
     const newVersion = Date.now();
     this.state = {
@@ -390,15 +438,21 @@ class ServerStoreManager {
       lastUpdated: new Date().toISOString(),
     };
 
+    for (const k of Object.keys(partial || {})) {
+      this.pendingChangedKeys.add(k);
+    }
+
     // Broadcast instant state change to all SSE subscribers with delta & sourceClientId
     this.emitter.emit('state_change', this.state, partial, sourceClientId);
 
-    // Debounced sync to disk
+    // Debounced incremental ACID sync to disk, SQLite WAL & PostgreSQL
     if (this.writeTimer) {
       clearTimeout(this.writeTimer);
     }
     this.writeTimer = setTimeout(() => {
-      this.saveToDiskSync(this.state);
+      const keys = Array.from(this.pendingChangedKeys);
+      this.pendingChangedKeys.clear();
+      this.saveToDiskSync(this.state, false, keys);
     }, 250);
 
     return this.state;

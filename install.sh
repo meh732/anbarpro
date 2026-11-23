@@ -76,6 +76,7 @@ show_menu() {
     echo -e "   ${GREEN}[8]${NC} Restore Database from Backup (Restore Data)"
     echo -e "   ${YELLOW}[9]${NC} Wipe & Reset Database to 100% Raw State (خام‌سازی کامل دیتابیس)"
     echo -e "   ${RED}[10]${NC} Uninstall System Completely (حذف کامل سامانه)"
+    echo -e "   ${GREEN}[11]${NC} Install & Migrate to PostgreSQL Enterprise DB (نصب و انتقال خودکار به PostgreSQL)"
     echo -e "   ${RED}[0]${NC} Exit Installer (Exit)"
     echo -e "${CYAN}==================================================================${NC}"
 }
@@ -639,7 +640,7 @@ update_anbarpro() {
     echo -e "${CYAN}🤖 1. Checking Database & Dispatching Pre-Update Backup to Bot...${NC}"
     echo -e "${CYAN}==================================================================${NC}"
     
-    # 1. First preserve active user database in multiple permanent and temp locations
+    # 1. First preserve active user database and SQL/Postgres configs in multiple permanent and temp locations
     if [ -s "data/server_database.json" ]; then
         cp -f "data/server_database.json" "/var/backups/anbarpro/server_database_update_safe.json" 2>/dev/null || true
         cp -f "data/server_database.json" "/tmp/server_database_update_safe.json" 2>/dev/null || true
@@ -649,6 +650,10 @@ update_anbarpro() {
         echo -e "${GREEN}✅ Preserved database snapshot found in /var/backups/anbarpro${NC}"
         cp -f "/var/backups/anbarpro/server_database_update_safe.json" "data/server_database.json" 2>/dev/null || true
     fi
+    [ -s "data/anbarmeh_central.sqlite" ] && cp -f "data/anbarmeh_central.sqlite" "/var/backups/anbarpro/anbarmeh_central_update_safe.sqlite" 2>/dev/null || true
+    [ -s "data/postgres_config.json" ] && cp -f "data/postgres_config.json" "/var/backups/anbarpro/postgres_config_update_safe.json" 2>/dev/null || true
+    [ -s "data/server_node_config.json" ] && cp -f "data/server_node_config.json" "/var/backups/anbarpro/server_node_config_update_safe.json" 2>/dev/null || true
+    [ -s ".env" ] && cp -f ".env" "/var/backups/anbarpro/env_update_safe.bak" 2>/dev/null || true
     
     # 2. Call the bot backup dispatcher to read messenger settings and send the backup to Telegram/Bale
     if [ -f "scripts/prebuild-backup.cjs" ]; then
@@ -659,7 +664,7 @@ update_anbarpro() {
     git fetch --all
     git reset --hard origin/main || git pull --force
     
-    # 3. Strictly restore preserved active database
+    # 3. Strictly restore preserved active database & SQL/Postgres configurations
     echo -e "\n${YELLOW}🛡️ 3. Strictly restoring and preserving your active business database...${NC}"
     mkdir -p data
     if [ -s "/var/backups/anbarpro/server_database_update_safe.json" ]; then
@@ -669,6 +674,10 @@ update_anbarpro() {
         cp -f "/tmp/server_database_update_safe.json" "data/server_database.json"
         echo -e "${GREEN}✅ Active business database restored from temporary backup.${NC}"
     fi
+    [ -s "/var/backups/anbarpro/anbarmeh_central_update_safe.sqlite" ] && cp -f "/var/backups/anbarpro/anbarmeh_central_update_safe.sqlite" "data/anbarmeh_central.sqlite" 2>/dev/null || true
+    [ -s "/var/backups/anbarpro/postgres_config_update_safe.json" ] && cp -f "/var/backups/anbarpro/postgres_config_update_safe.json" "data/postgres_config.json" 2>/dev/null || true
+    [ -s "/var/backups/anbarpro/server_node_config_update_safe.json" ] && cp -f "/var/backups/anbarpro/server_node_config_update_safe.json" "data/server_node_config.json" 2>/dev/null || true
+    [ -s "/var/backups/anbarpro/env_update_safe.bak" ] && cp -f "/var/backups/anbarpro/env_update_safe.bak" ".env" 2>/dev/null || true
     
     # 4. Configure High-speed Mirror & Install NPM Dependencies
     configure_fast_network
@@ -764,6 +773,17 @@ EOF
         PIDS=$(ss -lptn "sport = :$DETECTED_PORT" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2)
         if [ -n "$PIDS" ]; then
             kill -9 $PIDS 2>/dev/null || true
+        fi
+    fi
+
+    # Offer automatic PostgreSQL setup & zero-loss data migration if not yet configured
+    if [ -f "$INSTALL_DIR/scripts/setup-postgres-linux.sh" ]; then
+        if ! grep -q '^DATABASE_URL=postgres' "$INSTALL_DIR/.env" 2>/dev/null && [ ! -s "$INSTALL_DIR/data/postgres_config.json" ]; then
+            echo -e "\n${CYAN}🐘 PostgreSQL Enterprise Database Setup:${NC}"
+            read -p "آیا مایلید PostgreSQL به صورت خودکار نصب و دیتابیس فعلی بدون حذف هیچ رکوردی به آن منتقل شود؟ [Y/n]: " PG_CHOICE
+            if [[ ! "$PG_CHOICE" =~ ^[nN]$ ]]; then
+                bash "$INSTALL_DIR/scripts/setup-postgres-linux.sh" || echo -e "${YELLOW}⚠️ PostgreSQL setup skipped; continuing safely with SQLite WAL.${NC}"
+            fi
         fi
     fi
 
@@ -1239,10 +1259,25 @@ wipe_anbarpro_database() {
     read -p "برای بازگشت به منو [Enter] را بزنید..." DUMMY
 }
 
+setup_postgres_enterprise() {
+    INSTALL_DIR="/usr/local/anbarpro"
+    if [ ! -d "$INSTALL_DIR" ]; then
+        read -p "📂 Enter AnbarPro installation folder path [/usr/local/anbarpro]: " INPUT_DIR
+        [ -n "$INPUT_DIR" ] && INSTALL_DIR="$INPUT_DIR"
+    fi
+    if [ ! -f "$INSTALL_DIR/scripts/setup-postgres-linux.sh" ]; then
+        echo -e "${RED}❌ Script $INSTALL_DIR/scripts/setup-postgres-linux.sh not found! Run option [2] Update first.${NC}"
+        read -p "Press [Enter] to continue..." DUMMY
+        return 1
+    fi
+    bash "$INSTALL_DIR/scripts/setup-postgres-linux.sh"
+    read -p "Press [Enter] to return to the main menu..." DUMMY
+}
+
 # Core menu loop
 while true; do
     show_menu
-    read -p "🔢 Please select an option [0-10]: " CHOICE
+    read -p "🔢 Please select an option [0-11]: " CHOICE
     case $CHOICE in
         1)
             install_anbarpro
@@ -1273,6 +1308,9 @@ while true; do
             ;;
         10)
             uninstall_anbarpro
+            ;;
+        11)
+            setup_postgres_enterprise
             ;;
         0)
             echo -e "\n${GREEN}Goodbye! Exiting installer.${NC}\n"

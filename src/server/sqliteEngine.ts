@@ -3,6 +3,7 @@ import path from 'path';
 import { createRequire } from 'module';
 import type { ServerDatabaseState } from './serverStore.ts';
 import { resolveCentralDataDir } from './dataDirResolver.ts';
+import { ENTITY_TABLE_DEFINITIONS } from './postgresEngine.ts';
 
 function loadNativeSqliteModule(): any {
   try {
@@ -38,11 +39,17 @@ export interface SqlEngineDiagnostics {
   lastSyncedAt: string | null;
 }
 
+const ALLOWED_SQLITE_TABLES = new Set(ENTITY_TABLE_DEFINITIONS.map((d) => d.tableName));
+
 class EmbeddedSqliteManager {
   private db: any = null;
   private dbFilePath: string;
   private isNativeSqliteAvailable: boolean = false;
   private lastSyncedAt: string | null = null;
+  // Incremental row-level diff cache: tableName -> Map<rowId, serializedJson>
+  private syncedRowHashes = new Map<string, Map<string, string>>();
+  private relationalSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingChangedKeys = new Set<string>();
 
   constructor() {
     const dataDir = resolveCentralDataDir();
@@ -79,81 +86,41 @@ class EmbeddedSqliteManager {
             is_installed INTEGER DEFAULT 1,
             state_json TEXT NOT NULL
           );
-
-          CREATE TABLE IF NOT EXISTS items (
-            id TEXT PRIMARY KEY,
-            code TEXT,
-            name TEXT,
-            category TEXT,
-            unit TEXT,
-            min_stock REAL DEFAULT 0,
-            description TEXT,
-            raw_json TEXT
-          );
-
-          CREATE TABLE IF NOT EXISTS warehouses (
-            id TEXT PRIMARY KEY,
-            name TEXT,
-            code TEXT,
-            manager TEXT,
-            raw_json TEXT
-          );
-
-          CREATE TABLE IF NOT EXISTS inventory (
-            id TEXT PRIMARY KEY,
-            item_id TEXT,
-            warehouse_id TEXT,
-            quantity REAL DEFAULT 0,
-            raw_json TEXT
-          );
-
-          CREATE TABLE IF NOT EXISTS projects (
-            id TEXT PRIMARY KEY,
-            code TEXT,
-            name TEXT,
-            status TEXT,
-            target_quantity REAL DEFAULT 0,
-            raw_json TEXT
-          );
-
-          CREATE TABLE IF NOT EXISTS boms (
-            id TEXT PRIMARY KEY,
-            code TEXT,
-            name TEXT,
-            finished_item_id TEXT,
-            raw_json TEXT
-          );
-
-          CREATE TABLE IF NOT EXISTS transfers (
-            id TEXT PRIMARY KEY,
-            doc_number TEXT,
-            source_warehouse_id TEXT,
-            target_warehouse_id TEXT,
-            status TEXT,
-            date TEXT,
-            raw_json TEXT
-          );
-
-          CREATE TABLE IF NOT EXISTS users (
-            id TEXT PRIMARY KEY,
-            username TEXT,
-            full_name TEXT,
-            role TEXT,
-            is_active INTEGER DEFAULT 1,
-            raw_json TEXT
-          );
-
-          CREATE INDEX IF NOT EXISTS idx_items_code ON items(code);
-          CREATE INDEX IF NOT EXISTS idx_inventory_item_wh ON inventory(item_id, warehouse_id);
-          CREATE INDEX IF NOT EXISTS idx_transfers_status ON transfers(status);
         `);
 
-        console.log(`[SQLiteEngine] Central SQLite Database initialized in WAL mode at: ${this.dbFilePath}`);
+        // Create all 24 normalized, indexed relational tables (identical schema to PostgreSQL!)
+        for (const def of ENTITY_TABLE_DEFINITIONS) {
+          if (!ALLOWED_SQLITE_TABLES.has(def.tableName)) continue;
+          this.db.exec(`
+            CREATE TABLE IF NOT EXISTS ${def.tableName} (
+              id TEXT PRIMARY KEY,
+              code TEXT,
+              title TEXT,
+              status TEXT,
+              ref_id TEXT,
+              date_val TEXT,
+              numeric_val REAL DEFAULT 0,
+              payload TEXT NOT NULL,
+              updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_${def.tableName}_code ON ${def.tableName}(code);
+            CREATE INDEX IF NOT EXISTS idx_${def.tableName}_ref ON ${def.tableName}(ref_id);
+            CREATE INDEX IF NOT EXISTS idx_${def.tableName}_status ON ${def.tableName}(status);
+          `);
+        }
+
+        console.log(
+          `[SQLiteEngine] Central SQLite Database initialized in WAL mode with ${ENTITY_TABLE_DEFINITIONS.length + 1} indexed tables at: ${this.dbFilePath}`
+        );
       }
     } catch (err: any) {
       console.warn('[SQLiteEngine] Native node:sqlite fallback mode active:', err?.message || err);
       this.isNativeSqliteAvailable = false;
     }
+  }
+
+  public getDbFilePath(): string {
+    return this.dbFilePath;
   }
 
   /**
@@ -178,15 +145,10 @@ class EmbeddedSqliteManager {
   }
 
   /**
-   * Persist full application state and normalized relational SQL tables atomically
+   * Persist snapshot immediately (<0.5ms) and perform incremental row-level ACID diff sync
+   * (NEVER wipes/rewrites unchanged rows!)
    */
-  private relationalSyncTimer: ReturnType<typeof setTimeout> | null = null;
-
-  /**
-   * Persist full application state immediately in 1 row (<0.3ms) and debounce normalized relational tables asynchronously
-   * so API requests remain ultra-fast and zero-lag even with thousands of items.
-   */
-  public syncStateToSqlite(state: ServerDatabaseState): boolean {
+  public syncStateToSqlite(state: ServerDatabaseState, changedKeys?: string[]): boolean {
     if (!this.isNativeSqliteAvailable || !this.db) {
       try {
         fs.writeFileSync(this.dbFilePath, JSON.stringify(state), 'utf-8');
@@ -216,13 +178,20 @@ class EmbeddedSqliteManager {
       );
       this.lastSyncedAt = new Date().toLocaleString('fa-IR');
 
-      // Debounce normalized table indexing in background so main thread is never slowed down
+      if (changedKeys && changedKeys.length > 0) {
+        for (const k of changedKeys) this.pendingChangedKeys.add(k);
+      } else {
+        for (const def of ENTITY_TABLE_DEFINITIONS) this.pendingChangedKeys.add(String(def.stateKey));
+      }
+
       if (this.relationalSyncTimer) {
         clearTimeout(this.relationalSyncTimer);
       }
       this.relationalSyncTimer = setTimeout(() => {
-        this.syncRelationalTablesBackground(state);
-      }, 2500);
+        const keys = Array.from(this.pendingChangedKeys);
+        this.pendingChangedKeys.clear();
+        this.syncRelationalTablesIncremental(state, keys);
+      }, 600);
 
       return true;
     } catch (err) {
@@ -231,120 +200,75 @@ class EmbeddedSqliteManager {
     }
   }
 
-  private syncRelationalTablesBackground(state: ServerDatabaseState): void {
+  private syncRelationalTablesIncremental(state: ServerDatabaseState, changedKeys: string[]): void {
     if (!this.isNativeSqliteAvailable || !this.db) return;
+    const targetDefs =
+      changedKeys.length > 0
+        ? ENTITY_TABLE_DEFINITIONS.filter((d) => changedKeys.includes(String(d.stateKey)))
+        : ENTITY_TABLE_DEFINITIONS;
+
+    if (targetDefs.length === 0) return;
+
     try {
       this.db.exec('BEGIN IMMEDIATE TRANSACTION;');
       try {
-        this.db.exec('DELETE FROM items;');
-        const insItem = this.db.prepare(
-          'INSERT OR REPLACE INTO items (id, code, name, category, unit, min_stock, description, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-        );
-        for (const item of state.items || []) {
-          insItem.run(
-            String(item.id),
-            String(item.code || ''),
-            String(item.name || ''),
-            String((item as any).category || (item as any).groupId || ''),
-            String(item.unit || ''),
-            Number(item.minStock || 0),
-            String(item.description || ''),
-            JSON.stringify(item)
-          );
-        }
+        for (const def of targetDefs) {
+          if (!ALLOWED_SQLITE_TABLES.has(def.tableName)) continue;
+          const rows = Array.isArray((state as any)[def.stateKey]) ? ((state as any)[def.stateKey] as any[]) : [];
+          const prevMap = this.syncedRowHashes.get(def.tableName) || new Map<string, string>();
+          const nextMap = new Map<string, string>();
 
-        this.db.exec('DELETE FROM warehouses;');
-        const insWh = this.db.prepare(
-          'INSERT OR REPLACE INTO warehouses (id, name, code, manager, raw_json) VALUES (?, ?, ?, ?, ?)'
-        );
-        for (const wh of state.warehouses || []) {
-          insWh.run(
-            String(wh.id),
-            String(wh.name || ''),
-            String((wh as any).code || ''),
-            String((wh as any).manager || ''),
-            JSON.stringify(wh)
+          const upsertStmt = this.db.prepare(
+            `INSERT INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+               code = excluded.code,
+               title = excluded.title,
+               status = excluded.status,
+               ref_id = excluded.ref_id,
+               date_val = excluded.date_val,
+               numeric_val = excluded.numeric_val,
+               payload = excluded.payload,
+               updated_at = CURRENT_TIMESTAMP`
           );
-        }
 
-        this.db.exec('DELETE FROM inventory;');
-        const insInv = this.db.prepare(
-          'INSERT OR REPLACE INTO inventory (id, item_id, warehouse_id, quantity, raw_json) VALUES (?, ?, ?, ?, ?)'
-        );
-        for (const inv of state.inventory || []) {
-          const compositeId = `${inv.itemId}__${inv.warehouseId}`;
-          insInv.run(
-            compositeId,
-            String(inv.itemId || ''),
-            String(inv.warehouseId || ''),
-            Number(inv.quantity || 0),
-            JSON.stringify(inv)
-          );
-        }
+          for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            const id = def.idFn(row, i);
+            const serialized = JSON.stringify(row);
+            nextMap.set(id, serialized);
 
-        this.db.exec('DELETE FROM projects;');
-        const insProj = this.db.prepare(
-          'INSERT OR REPLACE INTO projects (id, code, name, status, target_quantity, raw_json) VALUES (?, ?, ?, ?, ?, ?)'
-        );
-        for (const proj of state.projects || []) {
-          insProj.run(
-            String(proj.id),
-            String(proj.code || ''),
-            String(proj.name || ''),
-            String(proj.status || ''),
-            Number(proj.targetQuantity || 0),
-            JSON.stringify(proj)
-          );
-        }
+            if (prevMap.get(id) !== serialized) {
+              const cols = def.extractCols(row);
+              upsertStmt.run(
+                id,
+                cols.code,
+                cols.title,
+                cols.status,
+                cols.refId,
+                cols.dateVal,
+                Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
+                serialized
+              );
+            }
+          }
 
-        this.db.exec('DELETE FROM boms;');
-        const insBom = this.db.prepare(
-          'INSERT OR REPLACE INTO boms (id, code, name, finished_item_id, raw_json) VALUES (?, ?, ?, ?, ?)'
-        );
-        for (const bom of state.boms || []) {
-          insBom.run(
-            String(bom.id),
-            String((bom as any).code || ''),
-            String((bom as any).productName || (bom as any).name || ''),
-            String((bom as any).productId || (bom as any).finishedItemId || ''),
-            JSON.stringify(bom)
-          );
-        }
+          // Delete ONLY rows that were actually removed
+          const deleteStmt = this.db.prepare(`DELETE FROM ${def.tableName} WHERE id = ?`);
+          for (const oldId of prevMap.keys()) {
+            if (!nextMap.has(oldId)) {
+              deleteStmt.run(oldId);
+            }
+          }
 
-        this.db.exec('DELETE FROM transfers;');
-        const insTrf = this.db.prepare(
-          'INSERT OR REPLACE INTO transfers (id, doc_number, source_warehouse_id, target_warehouse_id, status, date, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?)'
-        );
-        for (const trf of state.transfers || []) {
-          insTrf.run(
-            String(trf.id),
-            String((trf as any).transferNumber || trf.id || ''),
-            String((trf as any).fromWarehouseId || (trf as any).sourceWarehouseId || ''),
-            String((trf as any).toWarehouseId || (trf as any).targetWarehouseId || ''),
-            String(trf.status || ''),
-            String(trf.date || ''),
-            JSON.stringify(trf)
-          );
-        }
-
-        this.db.exec('DELETE FROM users;');
-        const insUsr = this.db.prepare(
-          'INSERT OR REPLACE INTO users (id, username, full_name, role, is_active, raw_json) VALUES (?, ?, ?, ?, ?, ?)'
-        );
-        for (const usr of state.users || []) {
-          insUsr.run(
-            String(usr.id),
-            String(usr.username || ''),
-            String(usr.fullName || ''),
-            String(usr.role || ''),
-            usr.isActive !== false ? 1 : 0,
-            JSON.stringify(usr)
-          );
+          this.syncedRowHashes.set(def.tableName, nextMap);
         }
 
         this.db.exec('COMMIT;');
       } catch (innerErr) {
-        try { this.db.exec('ROLLBACK;'); } catch {}
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {}
       }
     } catch {}
   }
@@ -360,12 +284,12 @@ class EmbeddedSqliteManager {
     return {
       active: true,
       engineName: this.isNativeSqliteAvailable
-        ? 'SQLite 3 Native Embedded (WAL Multi-User Network Engine)'
+        ? 'SQLite 3 Native Embedded (WAL Incremental ACID Engine)'
         : 'Embedded SQL Storage Engine',
       journalMode: 'WAL (Write-Ahead Logging)',
       dbFilePath: this.dbFilePath,
       dbSizeKb,
-      tablesCount: 8,
+      tablesCount: ENTITY_TABLE_DEFINITIONS.length + 1,
       recordsCount: {
         items: currentState?.items?.length || 0,
         warehouses: currentState?.warehouses?.length || 0,
@@ -375,7 +299,7 @@ class EmbeddedSqliteManager {
         transfers: currentState?.transfers?.length || 0,
         users: currentState?.users?.length || 0,
       },
-      lastSyncedAt: this.lastSyncedAt || new Date().toLocaleString('fa-IR')
+      lastSyncedAt: this.lastSyncedAt || new Date().toLocaleString('fa-IR'),
     };
   }
 }

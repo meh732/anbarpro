@@ -27,7 +27,26 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "public/favicon.ico",
       "package.json"
+    ],
+    "asarUnpack": [
+      "dist/server.cjs",
+      "public/favicon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "dist/server.cjs",
+        "to": "dist/server.cjs"
+      },
+      {
+        "from": "scripts/Install-PostgreSQL-Windows.bat",
+        "to": "scripts/Install-PostgreSQL-Windows.bat"
+      },
+      {
+        "from": "Open-Firewall-Port.bat",
+        "to": "scripts/Open-Firewall-Port.bat"
+      }
     ]
   },
   "scripts": {

@@ -1,0 +1,1217 @@
+import fs from 'fs';
+import path from 'path';
+import pg from 'pg';
+import { resolveCentralDataDir } from './dataDirResolver.ts';
+import type { ServerDatabaseState } from './serverStore.ts';
+
+const { Pool } = pg;
+
+export interface PostgresConnectionConfig {
+  enabled: boolean;
+  connectionString?: string;
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl: boolean;
+}
+
+export interface PostgresPublicConfig {
+  enabled: boolean;
+  source: 'env_url' | 'env_vars' | 'config_file' | 'none';
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  ssl: boolean;
+  hasPassword: boolean;
+}
+
+export interface PostgresDiagnostics {
+  connected: boolean;
+  active: boolean;
+  engineName: string;
+  serverVersion: string | null;
+  databaseName: string | null;
+  host: string | null;
+  port: number | null;
+  tablesCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  poolTotal: number;
+  poolIdle: number;
+  poolWaiting: number;
+  config: PostgresPublicConfig;
+}
+
+// All normalized entity collections persisted row-by-row in PostgreSQL
+export const ENTITY_TABLE_DEFINITIONS: Array<{
+  stateKey: keyof ServerDatabaseState;
+  tableName: string;
+  idFn: (row: any, idx: number) => string;
+  extractCols: (row: any) => { code: string; title: string; status: string; refId: string; dateVal: string; numericVal: number };
+}> = [
+  {
+    stateKey: 'users',
+    tableName: 'am_users',
+    idFn: (r, i) => String(r?.id || `usr-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.username || ''),
+      title: String(r?.fullName || r?.username || ''),
+      status: r?.isActive === false ? 'inactive' : 'active',
+      refId: String(r?.role || ''),
+      dateVal: String(r?.createdAt || ''),
+      numericVal: 0,
+    }),
+  },
+  {
+    stateKey: 'warehouses',
+    tableName: 'am_warehouses',
+    idFn: (r, i) => String(r?.id || `wh-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.code || ''),
+      title: String(r?.name || ''),
+      status: String(r?.warehouseType || 'main'),
+      refId: String(r?.parentId || r?.groupName || ''),
+      dateVal: '',
+      numericVal: 0,
+    }),
+  },
+  {
+    stateKey: 'itemGroups',
+    tableName: 'am_item_groups',
+    idFn: (r, i) => String(r?.id || `grp-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.id || ''),
+      title: String(r?.name || ''),
+      status: 'active',
+      refId: '',
+      dateVal: '',
+      numericVal: 0,
+    }),
+  },
+  {
+    stateKey: 'items',
+    tableName: 'am_items',
+    idFn: (r, i) => String(r?.id || `item-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.code || r?.barcode || ''),
+      title: String(r?.name || ''),
+      status: String(r?.itemType || 'RawMaterial'),
+      refId: String(r?.groupName || r?.category || ''),
+      dateVal: '',
+      numericVal: Number(r?.unitPrice || 0),
+    }),
+  },
+  {
+    stateKey: 'inventory',
+    tableName: 'am_inventory',
+    idFn: (r, i) => `${String(r?.itemId || i)}__${String(r?.warehouseId || 'wh')}`,
+    extractCols: (r) => ({
+      code: String(r?.itemId || ''),
+      title: `${String(r?.itemId || '')}@${String(r?.warehouseId || '')}`,
+      status: 'balance',
+      refId: String(r?.warehouseId || ''),
+      dateVal: '',
+      numericVal: Number(r?.quantity || 0),
+    }),
+  },
+  {
+    stateKey: 'boms',
+    tableName: 'am_boms',
+    idFn: (r, i) => String(r?.id || `bom-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.code || r?.version || ''),
+      title: String(r?.productName || r?.name || ''),
+      status: r?.isActive === false ? 'inactive' : 'active',
+      refId: String(r?.productId || r?.projectStepId || ''),
+      dateVal: String(r?.createdAt || ''),
+      numericVal: Number(r?.items?.length || 0),
+    }),
+  },
+  {
+    stateKey: 'projects',
+    tableName: 'am_projects',
+    idFn: (r, i) => String(r?.id || `prj-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.code || r?.projectNumber || ''),
+      title: String(r?.name || r?.projectName || ''),
+      status: String(r?.status || 'InProgress'),
+      refId: String(r?.customerName || ''),
+      dateVal: String(r?.deadline || r?.startDate || ''),
+      numericVal: Number(r?.targetQuantity || 0),
+    }),
+  },
+  {
+    stateKey: 'operators',
+    tableName: 'am_operators',
+    idFn: (r, i) => String(r?.id || `op-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.personnelCode || r?.code || ''),
+      title: String(r?.name || r?.fullName || ''),
+      status: r?.isActive === false ? 'inactive' : 'active',
+      refId: String(r?.department || r?.role || ''),
+      dateVal: '',
+      numericVal: 0,
+    }),
+  },
+  {
+    stateKey: 'contractors',
+    tableName: 'am_contractors',
+    idFn: (r, i) => String(r?.id || `cnt-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.code || ''),
+      title: String(r?.name || ''),
+      status: 'active',
+      refId: String(r?.phone || ''),
+      dateVal: '',
+      numericVal: Number(r?.activeProjectsCount || 0),
+    }),
+  },
+  {
+    stateKey: 'contractorContracts',
+    tableName: 'am_contractor_contracts',
+    idFn: (r, i) => String(r?.id || `cc-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.contractNumber || r?.id || ''),
+      title: String(r?.title || r?.contractorName || ''),
+      status: String(r?.status || 'Active'),
+      refId: String(r?.contractorId || r?.projectId || ''),
+      dateVal: String(r?.startDate || ''),
+      numericVal: Number(r?.totalAmount || r?.unitPrice || 0),
+    }),
+  },
+  {
+    stateKey: 'contractorTransactions',
+    tableName: 'am_contractor_transactions',
+    idFn: (r, i) => String(r?.id || `ct-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.referenceNumber || r?.id || ''),
+      title: String(r?.description || r?.type || ''),
+      status: String(r?.type || 'Payment'),
+      refId: String(r?.contractorId || r?.contractId || ''),
+      dateVal: String(r?.date || ''),
+      numericVal: Number(r?.amount || 0),
+    }),
+  },
+  {
+    stateKey: 'stockInDocs',
+    tableName: 'am_stock_in_docs',
+    idFn: (r, i) => String(r?.id || `sin-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.docNumber || r?.id || ''),
+      title: String(r?.supplier || r?.entryType || ''),
+      status: String(r?.entryType || 'Purchase'),
+      refId: String(r?.warehouseId || ''),
+      dateVal: String(r?.date || ''),
+      numericVal: Number(r?.items?.length || 0),
+    }),
+  },
+  {
+    stateKey: 'stockOutDocs',
+    tableName: 'am_stock_out_docs',
+    idFn: (r, i) => String(r?.id || `sout-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.docNumber || r?.id || ''),
+      title: String(r?.recipient || r?.exitType || ''),
+      status: String(r?.exitType || 'ProjectConsumption'),
+      refId: String(r?.warehouseId || r?.projectId || ''),
+      dateVal: String(r?.date || ''),
+      numericVal: Number(r?.items?.length || 0),
+    }),
+  },
+  {
+    stateKey: 'transfers',
+    tableName: 'am_transfers',
+    idFn: (r, i) => String(r?.id || `trf-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.transferNumber || r?.docNumber || r?.id || ''),
+      title: `${String(r?.fromWarehouseId || r?.sourceWarehouseId || '')}->${String(r?.toWarehouseId || r?.targetWarehouseId || '')}`,
+      status: String(r?.status || 'Pending'),
+      refId: String(r?.projectId || ''),
+      dateVal: String(r?.date || ''),
+      numericVal: Number(r?.items?.length || 0),
+    }),
+  },
+  {
+    stateKey: 'purchaseRequests',
+    tableName: 'am_purchase_requests',
+    idFn: (r, i) => String(r?.id || `pr-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.requestNumber || r?.id || ''),
+      title: String(r?.requester || ''),
+      status: String(r?.status || 'Pending'),
+      refId: String(r?.projectId || r?.warehouseId || ''),
+      dateVal: String(r?.date || ''),
+      numericVal: Number(r?.items?.length || 0),
+    }),
+  },
+  {
+    stateKey: 'stockCountings',
+    tableName: 'am_stock_countings',
+    idFn: (r, i) => String(r?.id || `sc-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.sessionNumber || r?.id || ''),
+      title: String(r?.warehouseName || ''),
+      status: String(r?.status || 'Counting'),
+      refId: String(r?.warehouseId || ''),
+      dateVal: String(r?.startDate || r?.date || ''),
+      numericVal: Number(r?.items?.length || 0),
+    }),
+  },
+  {
+    stateKey: 'productionLogs',
+    tableName: 'am_production_logs',
+    idFn: (r, i) => String(r?.id || `pl-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.logNumber || r?.id || ''),
+      title: String(r?.operatorName || ''),
+      status: String(r?.status || 'Completed'),
+      refId: String(r?.projectId || r?.stepId || ''),
+      dateVal: String(r?.date || ''),
+      numericVal: Number(r?.producedQty || r?.quantity || 0),
+    }),
+  },
+  {
+    stateKey: 'materialHandovers',
+    tableName: 'am_material_handovers',
+    idFn: (r, i) => String(r?.id || `mh-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.handoverNumber || r?.id || ''),
+      title: String(r?.operatorName || ''),
+      status: String(r?.status || 'Delivered'),
+      refId: String(r?.projectId || r?.stepId || ''),
+      dateVal: String(r?.date || ''),
+      numericVal: Number(r?.items?.length || 0),
+    }),
+  },
+  {
+    stateKey: 'fiscalYears',
+    tableName: 'am_fiscal_years',
+    idFn: (r, i) => String(r?.id || `fy-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.yearCode || ''),
+      title: String(r?.title || ''),
+      status: String(r?.status || 'Active'),
+      refId: String(r?.closingDocPrefix || ''),
+      dateVal: String(r?.startDate || ''),
+      numericVal: Number(r?.totalItemsCount || 0),
+    }),
+  },
+  {
+    stateKey: 'traceabilityEvents',
+    tableName: 'am_traceability_events',
+    idFn: (r, i) => String(r?.id || `trc-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.docNumber || r?.itemCode || ''),
+      title: String(r?.action || r?.eventType || ''),
+      status: String(r?.eventType || 'Event'),
+      refId: String(r?.itemId || r?.projectId || ''),
+      dateVal: String(r?.timestamp || r?.date || ''),
+      numericVal: Number(r?.quantity || 0),
+    }),
+  },
+  {
+    stateKey: 'auditLogs',
+    tableName: 'am_audit_logs',
+    idFn: (r, i) => String(r?.id || `aud-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.module || r?.targetEntity || ''),
+      title: String(r?.action || ''),
+      status: String(r?.userRole || r?.role || ''),
+      refId: String(r?.userId || ''),
+      dateVal: String(r?.timestamp || ''),
+      numericVal: 0,
+    }),
+  },
+  {
+    stateKey: 'notifications',
+    tableName: 'am_notifications',
+    idFn: (r, i) => String(r?.id || `ntf-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.type || ''),
+      title: String(r?.title || ''),
+      status: r?.read ? 'read' : 'unread',
+      refId: String(r?.targetUserId || ''),
+      dateVal: String(r?.timestamp || r?.date || ''),
+      numericVal: 0,
+    }),
+  },
+  {
+    stateKey: 'channels',
+    tableName: 'am_chat_channels',
+    idFn: (r, i) => String(r?.id || `ch-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.type || 'group'),
+      title: String(r?.name || ''),
+      status: 'active',
+      refId: '',
+      dateVal: '',
+      numericVal: 0,
+    }),
+  },
+  {
+    stateKey: 'messages',
+    tableName: 'am_chat_messages',
+    idFn: (r, i) => String(r?.id || `msg-${i}`),
+    extractCols: (r) => ({
+      code: String(r?.channelId || ''),
+      title: String(r?.senderName || ''),
+      status: 'sent',
+      refId: String(r?.senderId || ''),
+      dateVal: String(r?.timestamp || ''),
+      numericVal: 0,
+    }),
+  },
+];
+
+// Validate table names strictly against our allowlist (defense-in-depth against SQL injection)
+const ALLOWED_TABLES = new Set(ENTITY_TABLE_DEFINITIONS.map((d) => d.tableName));
+
+function escapeSqlLiteral(val: unknown): string {
+  if (val === null || val === undefined) return 'NULL';
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? String(val) : '0';
+  }
+  if (typeof val === 'boolean') {
+    return val ? 'TRUE' : 'FALSE';
+  }
+  const str = String(val).replace(/\0/g, '').replace(/'/g, "''");
+  return `'${str}'`;
+}
+
+/**
+ * Generates a complete, standard, import-ready .sql dump for PostgreSQL or SQLite
+ */
+export function generateEnterpriseSqlDump(
+  state: ServerDatabaseState,
+  dialect: 'postgresql' | 'sqlite' = 'postgresql'
+): string {
+  const isPg = dialect === 'postgresql';
+  const nowIso = new Date().toISOString();
+  const lines: string[] = [];
+
+  lines.push('-- ============================================================================');
+  lines.push(`-- AnbarMeh Enterprise ERP - Official SQL Database Dump (${isPg ? 'PostgreSQL 14+' : 'SQLite 3'})`);
+  lines.push(`-- Exported At: ${nowIso}`);
+  lines.push(`-- Company: ${String(state.companyName || 'AnbarMeh Enterprise').replace(/\r?\n/g, ' ')}`);
+  lines.push(`-- Schema Version: ${state.version || Date.now()}`);
+  lines.push('-- ============================================================================');
+  lines.push('');
+  lines.push('BEGIN;');
+  lines.push('');
+
+  const jsonColType = isPg ? 'JSONB' : 'TEXT';
+  const numColType = isPg ? 'DOUBLE PRECISION' : 'REAL';
+  const tsColType = isPg ? 'TIMESTAMPTZ DEFAULT NOW()' : 'TEXT DEFAULT CURRENT_TIMESTAMP';
+
+  // 1. Metadata & Snapshot table
+  lines.push(`CREATE TABLE IF NOT EXISTS am_system_meta (`);
+  lines.push(`  id INTEGER PRIMARY KEY,`);
+  lines.push(`  version BIGINT NOT NULL,`);
+  lines.push(`  last_updated TEXT NOT NULL,`);
+  lines.push(`  company_name TEXT,`);
+  lines.push(`  is_installed BOOLEAN DEFAULT TRUE,`);
+  lines.push(`  auto_backup_interval_hours INTEGER DEFAULT 24,`);
+  lines.push(`  last_backup_timestamp TEXT,`);
+  lines.push(`  meta_json ${jsonColType} NOT NULL,`);
+  lines.push(`  updated_at ${tsColType}`);
+  lines.push(`);`);
+  lines.push('');
+
+  const metaPayload = {
+    companyName: state.companyName,
+    autoBackupIntervalHours: state.autoBackupIntervalHours,
+    lastBackupTimestamp: state.lastBackupTimestamp,
+    backupHistory: state.backupHistory || [],
+    messengerConfig: state.messengerConfig || null,
+    isInstalled: state.isInstalled !== false,
+  };
+
+  if (isPg) {
+    lines.push(
+      `INSERT INTO am_system_meta (id, version, last_updated, company_name, is_installed, auto_backup_interval_hours, last_backup_timestamp, meta_json) VALUES (` +
+        `1, ${Number(state.version || Date.now())}, ${escapeSqlLiteral(state.lastUpdated || nowIso)}, ${escapeSqlLiteral(state.companyName || '')}, ` +
+        `${state.isInstalled !== false ? 'TRUE' : 'FALSE'}, ${Number(state.autoBackupIntervalHours || 24)}, ${escapeSqlLiteral(state.lastBackupTimestamp || '')}, ` +
+        `${escapeSqlLiteral(JSON.stringify(metaPayload))}::jsonb) ` +
+        `ON CONFLICT (id) DO UPDATE SET version = EXCLUDED.version, last_updated = EXCLUDED.last_updated, company_name = EXCLUDED.company_name, meta_json = EXCLUDED.meta_json;`
+    );
+  } else {
+    lines.push(
+      `INSERT OR REPLACE INTO am_system_meta (id, version, last_updated, company_name, is_installed, auto_backup_interval_hours, last_backup_timestamp, meta_json) VALUES (` +
+        `1, ${Number(state.version || Date.now())}, ${escapeSqlLiteral(state.lastUpdated || nowIso)}, ${escapeSqlLiteral(state.companyName || '')}, ` +
+        `${state.isInstalled !== false ? 1 : 0}, ${Number(state.autoBackupIntervalHours || 24)}, ${escapeSqlLiteral(state.lastBackupTimestamp || '')}, ` +
+        `${escapeSqlLiteral(JSON.stringify(metaPayload))});`
+    );
+  }
+  lines.push('');
+
+  // 2. All 24 normalized entity tables
+  for (const def of ENTITY_TABLE_DEFINITIONS) {
+    lines.push(`-- Table: ${def.tableName} (Source: ${String(def.stateKey)})`);
+    lines.push(`CREATE TABLE IF NOT EXISTS ${def.tableName} (`);
+    lines.push(`  id TEXT PRIMARY KEY,`);
+    lines.push(`  code TEXT,`);
+    lines.push(`  title TEXT,`);
+    lines.push(`  status TEXT,`);
+    lines.push(`  ref_id TEXT,`);
+    lines.push(`  date_val TEXT,`);
+    lines.push(`  numeric_val ${numColType} DEFAULT 0,`);
+    lines.push(`  payload ${jsonColType} NOT NULL,`);
+    lines.push(`  updated_at ${tsColType}`);
+    lines.push(`);`);
+    lines.push(`CREATE INDEX IF NOT EXISTS idx_${def.tableName}_code ON ${def.tableName}(code);`);
+    lines.push(`CREATE INDEX IF NOT EXISTS idx_${def.tableName}_ref ON ${def.tableName}(ref_id);`);
+    lines.push(`CREATE INDEX IF NOT EXISTS idx_${def.tableName}_status ON ${def.tableName}(status);`);
+
+    const rows = Array.isArray((state as any)[def.stateKey]) ? ((state as any)[def.stateKey] as any[]) : [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const id = def.idFn(row, i);
+      const cols = def.extractCols(row);
+      const jsonStr = JSON.stringify(row);
+      if (isPg) {
+        lines.push(
+          `INSERT INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload) VALUES (` +
+            `${escapeSqlLiteral(id)}, ${escapeSqlLiteral(cols.code)}, ${escapeSqlLiteral(cols.title)}, ` +
+            `${escapeSqlLiteral(cols.status)}, ${escapeSqlLiteral(cols.refId)}, ${escapeSqlLiteral(cols.dateVal)}, ` +
+            `${Number.isFinite(cols.numericVal) ? cols.numericVal : 0}, ${escapeSqlLiteral(jsonStr)}::jsonb) ` +
+            `ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code, title = EXCLUDED.title, status = EXCLUDED.status, ref_id = EXCLUDED.ref_id, date_val = EXCLUDED.date_val, numeric_val = EXCLUDED.numeric_val, payload = EXCLUDED.payload;`
+        );
+      } else {
+        lines.push(
+          `INSERT OR REPLACE INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload) VALUES (` +
+            `${escapeSqlLiteral(id)}, ${escapeSqlLiteral(cols.code)}, ${escapeSqlLiteral(cols.title)}, ` +
+            `${escapeSqlLiteral(cols.status)}, ${escapeSqlLiteral(cols.refId)}, ${escapeSqlLiteral(cols.dateVal)}, ` +
+            `${Number.isFinite(cols.numericVal) ? cols.numericVal : 0}, ${escapeSqlLiteral(jsonStr)});`
+        );
+      }
+    }
+    lines.push('');
+  }
+
+  lines.push('COMMIT;');
+  lines.push('');
+  return lines.join('\n');
+}
+
+class EnterprisePostgresManager {
+  private pool: pg.Pool | null = null;
+  private isConnected = false;
+  private serverVersion: string | null = null;
+  private activeDatabaseName: string | null = null;
+  private activeHost: string | null = null;
+  private activePort: number | null = null;
+  private lastSyncedAt: string | null = null;
+  private lastError: string | null = null;
+  private configFilePath: string;
+  private activeConfigSource: 'env_url' | 'env_vars' | 'config_file' | 'none' = 'none';
+  private activeConfig: PostgresConnectionConfig | null = null;
+
+  // Incremental row-level diff cache: tableName -> Map<rowId, serializedJson>
+  private syncedRowHashes = new Map<string, Map<string, string>>();
+  // Sequential async write queue to guarantee ACID ordering under concurrent requests
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  constructor() {
+    const dataDir = resolveCentralDataDir();
+    this.configFilePath = path.join(dataDir, 'postgres_config.json');
+  }
+
+  public loadEffectiveConfig(): { config: PostgresConnectionConfig | null; source: 'env_url' | 'env_vars' | 'config_file' | 'none' } {
+    // Priority 1: DATABASE_URL environment variable
+    if (process.env.DATABASE_URL && process.env.DATABASE_URL.trim().startsWith('postgres')) {
+      try {
+        const parsed = new URL(process.env.DATABASE_URL.trim());
+        return {
+          source: 'env_url',
+          config: {
+            enabled: true,
+            connectionString: process.env.DATABASE_URL.trim(),
+            host: parsed.hostname || '127.0.0.1',
+            port: Number(parsed.port) || 5432,
+            database: parsed.pathname.replace(/^\//, '') || 'anbarmeh_erp',
+            user: decodeURIComponent(parsed.username || 'postgres'),
+            password: decodeURIComponent(parsed.password || ''),
+            ssl: parsed.searchParams.get('sslmode') === 'require' || process.env.PGSSLMODE === 'require',
+          },
+        };
+      } catch {
+        // Invalid URL, fall through
+      }
+    }
+
+    // Priority 2: Individual SQL_* environment variables
+    if (process.env.SQL_HOST && process.env.SQL_DB_NAME && process.env.SQL_USER) {
+      return {
+        source: 'env_vars',
+        config: {
+          enabled: true,
+          host: process.env.SQL_HOST.trim(),
+          port: Number(process.env.SQL_PORT) || 5432,
+          database: process.env.SQL_DB_NAME.trim(),
+          user: process.env.SQL_USER.trim(),
+          password: process.env.SQL_PASSWORD || '',
+          ssl: process.env.SQL_SSL === 'true' || process.env.PGSSLMODE === 'require',
+        },
+      };
+    }
+
+    // Priority 3: On-premise server config file (data/postgres_config.json)
+    try {
+      if (fs.existsSync(this.configFilePath)) {
+        const raw = fs.readFileSync(this.configFilePath, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && parsed.enabled && parsed.host && parsed.database && parsed.user) {
+          return {
+            source: 'config_file',
+            config: {
+              enabled: Boolean(parsed.enabled),
+              host: String(parsed.host).trim(),
+              port: Math.min(65535, Math.max(1, Number(parsed.port) || 5432)),
+              database: String(parsed.database).trim(),
+              user: String(parsed.user).trim(),
+              password: String(parsed.password || ''),
+              ssl: Boolean(parsed.ssl),
+            },
+          };
+        }
+      }
+    } catch (e) {
+      console.warn('[PostgresEngine] Could not read postgres_config.json:', (e as any)?.message);
+    }
+
+    return { source: 'none', config: null };
+  }
+
+  public getPublicConfig(): PostgresPublicConfig {
+    const { config, source } = this.loadEffectiveConfig();
+    if (!config) {
+      return {
+        enabled: false,
+        source: 'none',
+        host: '127.0.0.1',
+        port: 5432,
+        database: 'anbarmeh_erp',
+        user: 'anbarmeh_user',
+        ssl: false,
+        hasPassword: false,
+      };
+    }
+    return {
+      enabled: config.enabled,
+      source,
+      host: config.host,
+      port: config.port,
+      database: config.database,
+      user: config.user,
+      ssl: config.ssl,
+      hasPassword: Boolean(config.password),
+    };
+  }
+
+  private buildPgPool(cfg: PostgresConnectionConfig): pg.Pool {
+    const poolConfig: pg.PoolConfig = cfg.connectionString
+      ? {
+          connectionString: cfg.connectionString,
+          max: 20,
+          idleTimeoutMillis: 30000,
+          connectionTimeoutMillis: 5000,
+          ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
+        }
+      : {
+          host: cfg.host,
+          port: cfg.port || 5432,
+          database: cfg.database,
+          user: cfg.user,
+          password: cfg.password,
+          max: 20,
+          idleTimeoutMillis: 30000,
+          connectionTimeoutMillis: 5000,
+          ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
+        };
+
+    const p = new Pool(poolConfig);
+    p.on('error', (err) => {
+      this.lastError = err?.message || 'Idle pool connection error';
+      console.error('[PostgresEngine] Idle pool error:', this.lastError);
+    });
+    return p;
+  }
+
+  public async testConnection(inputCfg: Partial<PostgresConnectionConfig>): Promise<{
+    success: boolean;
+    serverVersion?: string;
+    database?: string;
+    latencyMs?: number;
+    error?: string;
+  }> {
+    const existing = this.loadEffectiveConfig().config;
+    const host = String(inputCfg.host || existing?.host || '127.0.0.1').trim();
+    const port = Math.min(65535, Math.max(1, Number(inputCfg.port || existing?.port || 5432)));
+    const database = String(inputCfg.database || existing?.database || 'anbarmeh_erp').trim();
+    const user = String(inputCfg.user || existing?.user || 'postgres').trim();
+    const password = inputCfg.password !== undefined && inputCfg.password !== ''
+      ? String(inputCfg.password)
+      : (existing?.password || '');
+    const ssl = inputCfg.ssl !== undefined ? Boolean(inputCfg.ssl) : Boolean(existing?.ssl);
+
+    const testPool = this.buildPgPool({
+      enabled: true,
+      connectionString: inputCfg.connectionString,
+      host,
+      port,
+      database,
+      user,
+      password,
+      ssl,
+    });
+
+    const start = Date.now();
+    try {
+      const res = await testPool.query('SELECT version() AS ver, current_database() AS db');
+      const latencyMs = Date.now() - start;
+      await testPool.end();
+      return {
+        success: true,
+        serverVersion: String(res.rows[0]?.ver || 'PostgreSQL').split(',')[0],
+        database: String(res.rows[0]?.db || database),
+        latencyMs,
+      };
+    } catch (err: any) {
+      try {
+        await testPool.end();
+      } catch {}
+      return {
+        success: false,
+        error: err?.message || 'خطا در برقراری ارتباط با سرور PostgreSQL',
+      };
+    }
+  }
+
+  private async ensureSchema(client: pg.PoolClient): Promise<void> {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS am_system_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version BIGINT NOT NULL,
+        last_updated TEXT NOT NULL,
+        company_name TEXT,
+        is_installed BOOLEAN DEFAULT TRUE,
+        auto_backup_interval_hours INTEGER DEFAULT 24,
+        last_backup_timestamp TEXT,
+        meta_json JSONB NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+
+    for (const def of ENTITY_TABLE_DEFINITIONS) {
+      if (!ALLOWED_TABLES.has(def.tableName)) continue;
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS ${def.tableName} (
+          id TEXT PRIMARY KEY,
+          code TEXT,
+          title TEXT,
+          status TEXT,
+          ref_id TEXT,
+          date_val TEXT,
+          numeric_val DOUBLE PRECISION DEFAULT 0,
+          payload JSONB NOT NULL,
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_${def.tableName}_code ON ${def.tableName}(code);
+        CREATE INDEX IF NOT EXISTS idx_${def.tableName}_ref ON ${def.tableName}(ref_id);
+        CREATE INDEX IF NOT EXISTS idx_${def.tableName}_status ON ${def.tableName}(status);
+      `);
+    }
+  }
+
+  public async connectAndInitialize(overrideCfg?: PostgresConnectionConfig): Promise<boolean> {
+    const resolved = overrideCfg
+      ? { config: overrideCfg, source: 'config_file' as const }
+      : this.loadEffectiveConfig();
+
+    if (!resolved.config || !resolved.config.enabled) {
+      await this.disconnect();
+      this.activeConfigSource = 'none';
+      this.activeConfig = null;
+      return false;
+    }
+
+    await this.disconnect();
+    const cfg = resolved.config;
+    const newPool = this.buildPgPool(cfg);
+
+    try {
+      const client = await newPool.connect();
+      try {
+        const verRes = await client.query('SELECT version() AS ver, current_database() AS db');
+        this.serverVersion = String(verRes.rows[0]?.ver || 'PostgreSQL').split(',')[0];
+        this.activeDatabaseName = String(verRes.rows[0]?.db || cfg.database);
+        await this.ensureSchema(client);
+      } finally {
+        client.release();
+      }
+
+      this.pool = newPool;
+      this.isConnected = true;
+      this.activeConfig = cfg;
+      this.activeConfigSource = resolved.source;
+      this.activeHost = cfg.host;
+      this.activePort = cfg.port;
+      this.lastError = null;
+      this.syncedRowHashes.clear();
+
+      console.log(
+        `[PostgresEngine] Connected to PostgreSQL (${this.serverVersion}) @ ${cfg.host}:${cfg.port}/${this.activeDatabaseName} with ${ENTITY_TABLE_DEFINITIONS.length + 1} ACID tables.`
+      );
+      return true;
+    } catch (err: any) {
+      this.lastError = err?.message || 'Connection failed';
+      this.isConnected = false;
+      try {
+        await newPool.end();
+      } catch {}
+      console.warn(`[PostgresEngine] PostgreSQL unavailable (${this.lastError}). Falling back seamlessly to SQLite WAL.`);
+      return false;
+    }
+  }
+
+  public async disconnect(): Promise<void> {
+    if (this.pool) {
+      try {
+        await this.pool.end();
+      } catch {}
+      this.pool = null;
+    }
+    this.isConnected = false;
+    this.syncedRowHashes.clear();
+  }
+
+  public async saveAndActivateConfig(inputCfg: Partial<PostgresConnectionConfig>): Promise<{
+    success: boolean;
+    connected: boolean;
+    message: string;
+    diagnostics: PostgresDiagnostics;
+  }> {
+    const existing = this.loadEffectiveConfig().config;
+    const enabled = inputCfg.enabled !== undefined ? Boolean(inputCfg.enabled) : true;
+
+    if (!enabled) {
+      try {
+        const dir = path.dirname(this.configFilePath);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(
+          this.configFilePath,
+          JSON.stringify({ ...(existing || {}), enabled: false }, null, 2),
+          { encoding: 'utf-8', mode: 0o600 }
+        );
+      } catch {}
+      await this.disconnect();
+      return {
+        success: true,
+        connected: false,
+        message: 'اتصال PostgreSQL غیرفعال شد و سیستم به موتور داخلی SQLite WAL برگشت.',
+        diagnostics: this.getDiagnostics(),
+      };
+    }
+
+    const host = String(inputCfg.host || existing?.host || '127.0.0.1').trim();
+    const port = Math.min(65535, Math.max(1, Number(inputCfg.port || existing?.port || 5432)));
+    const database = String(inputCfg.database || existing?.database || 'anbarmeh_erp').trim();
+    const user = String(inputCfg.user || existing?.user || 'postgres').trim();
+    const password =
+      inputCfg.password !== undefined && inputCfg.password !== ''
+        ? String(inputCfg.password)
+        : (existing?.password || '');
+    const ssl = inputCfg.ssl !== undefined ? Boolean(inputCfg.ssl) : Boolean(existing?.ssl);
+
+    const candidate: PostgresConnectionConfig = {
+      enabled: true,
+      host,
+      port,
+      database,
+      user,
+      password,
+      ssl,
+    };
+
+    const test = await this.testConnection(candidate);
+    if (!test.success) {
+      return {
+        success: false,
+        connected: false,
+        message: `اتصال به PostgreSQL برقرار نشد: ${test.error}`,
+        diagnostics: this.getDiagnostics(),
+      };
+    }
+
+    // Save securely to server disk (owner read/write only on POSIX)
+    const dir = path.dirname(this.configFilePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(this.configFilePath, JSON.stringify(candidate, null, 2), {
+      encoding: 'utf-8',
+      mode: 0o600,
+    });
+
+    const ok = await this.connectAndInitialize(candidate);
+    return {
+      success: ok,
+      connected: ok,
+      message: ok
+        ? `اتصال به PostgreSQL (${test.serverVersion}) با موفقیت برقرار و جداول رابطه‌ای آماده شدند.`
+        : `خطا در مقداردهی جداول PostgreSQL: ${this.lastError || ''}`,
+      diagnostics: this.getDiagnostics(),
+    };
+  }
+
+  /**
+   * Loads complete state directly from PostgreSQL normalized relational tables
+   */
+  public async loadStateFromPostgres(): Promise<Partial<ServerDatabaseState> | null> {
+    if (!this.isConnected || !this.pool) return null;
+
+    const client = await this.pool.connect();
+    try {
+      const metaRes = await client.query(
+        'SELECT version, last_updated, company_name, is_installed, auto_backup_interval_hours, last_backup_timestamp, meta_json FROM am_system_meta WHERE id = 1'
+      );
+      if (metaRes.rows.length === 0) {
+        return null;
+      }
+
+      const metaRow = metaRes.rows[0];
+      const metaJson = typeof metaRow.meta_json === 'string' ? JSON.parse(metaRow.meta_json) : (metaRow.meta_json || {});
+      const loaded: Record<string, any> = {
+        version: Number(metaRow.version) || Date.now(),
+        lastUpdated: String(metaRow.last_updated || new Date().toISOString()),
+        companyName: String(metaRow.company_name || metaJson.companyName || ''),
+        isInstalled: metaRow.is_installed !== false,
+        autoBackupIntervalHours: Number(metaRow.auto_backup_interval_hours ?? metaJson.autoBackupIntervalHours ?? 24),
+        lastBackupTimestamp: String(metaRow.last_backup_timestamp || metaJson.lastBackupTimestamp || ''),
+        backupHistory: Array.isArray(metaJson.backupHistory) ? metaJson.backupHistory : [],
+        messengerConfig: metaJson.messengerConfig || undefined,
+      };
+
+      this.syncedRowHashes.clear();
+
+      for (const def of ENTITY_TABLE_DEFINITIONS) {
+        if (!ALLOWED_TABLES.has(def.tableName)) continue;
+        const rowsRes = await client.query(`SELECT id, payload FROM ${def.tableName}`);
+        const list: any[] = [];
+        const hashMap = new Map<string, string>();
+        for (const r of rowsRes.rows) {
+          const obj = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
+          list.push(obj);
+          hashMap.set(String(r.id), JSON.stringify(obj));
+        }
+        loaded[def.stateKey] = list;
+        this.syncedRowHashes.set(def.tableName, hashMap);
+      }
+
+      this.lastSyncedAt = new Date().toLocaleString('fa-IR');
+      return loaded as Partial<ServerDatabaseState>;
+    } catch (err: any) {
+      this.lastError = err?.message || 'Error reading state from PostgreSQL';
+      console.error('[PostgresEngine] Error loading state:', this.lastError);
+      return null;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Incremental Row-Level ACID Transaction Sync (Upsert changed rows + Delete removed rows ONLY)
+   */
+  public enqueueDeltaSync(state: ServerDatabaseState, changedKeys?: string[]): Promise<boolean> {
+    if (!this.isConnected || !this.pool) {
+      return Promise.resolve(false);
+    }
+
+    let resultFlag = false;
+    this.writeQueue = this.writeQueue
+      .then(async () => {
+        resultFlag = await this.executeDeltaSync(state, changedKeys);
+      })
+      .catch((err) => {
+        this.lastError = err?.message || 'Queue sync error';
+        console.error('[PostgresEngine] Write queue error:', this.lastError);
+      });
+
+    return this.writeQueue.then(() => resultFlag);
+  }
+
+  private async executeDeltaSync(state: ServerDatabaseState, changedKeys?: string[]): Promise<boolean> {
+    if (!this.isConnected || !this.pool) return false;
+
+    const targetDefs =
+      changedKeys && changedKeys.length > 0
+        ? ENTITY_TABLE_DEFINITIONS.filter((d) => changedKeys.includes(String(d.stateKey)))
+        : ENTITY_TABLE_DEFINITIONS;
+
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const metaPayload = {
+        companyName: state.companyName,
+        autoBackupIntervalHours: state.autoBackupIntervalHours,
+        lastBackupTimestamp: state.lastBackupTimestamp,
+        backupHistory: state.backupHistory || [],
+        messengerConfig: state.messengerConfig || null,
+        isInstalled: state.isInstalled !== false,
+      };
+
+      await client.query(
+        `INSERT INTO am_system_meta (id, version, last_updated, company_name, is_installed, auto_backup_interval_hours, last_backup_timestamp, meta_json, updated_at)
+         VALUES (1, $1, $2, $3, $4, $5, $6, $7::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           version = EXCLUDED.version,
+           last_updated = EXCLUDED.last_updated,
+           company_name = EXCLUDED.company_name,
+           is_installed = EXCLUDED.is_installed,
+           auto_backup_interval_hours = EXCLUDED.auto_backup_interval_hours,
+           last_backup_timestamp = EXCLUDED.last_backup_timestamp,
+           meta_json = EXCLUDED.meta_json,
+           updated_at = NOW()`,
+        [
+          Number(state.version || Date.now()),
+          String(state.lastUpdated || new Date().toISOString()),
+          String(state.companyName || ''),
+          state.isInstalled !== false,
+          Number(state.autoBackupIntervalHours || 24),
+          String(state.lastBackupTimestamp || ''),
+          JSON.stringify(metaPayload),
+        ]
+      );
+
+      for (const def of targetDefs) {
+        if (!ALLOWED_TABLES.has(def.tableName)) continue;
+        const rows = Array.isArray((state as any)[def.stateKey]) ? ((state as any)[def.stateKey] as any[]) : [];
+        const prevMap = this.syncedRowHashes.get(def.tableName) || new Map<string, string>();
+        const nextMap = new Map<string, string>();
+
+        // 1. Upsert ONLY new or modified rows
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          const id = def.idFn(row, i);
+          const serialized = JSON.stringify(row);
+          nextMap.set(id, serialized);
+
+          if (prevMap.get(id) !== serialized) {
+            const cols = def.extractCols(row);
+            await client.query(
+              `INSERT INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW())
+               ON CONFLICT (id) DO UPDATE SET
+                 code = EXCLUDED.code,
+                 title = EXCLUDED.title,
+                 status = EXCLUDED.status,
+                 ref_id = EXCLUDED.ref_id,
+                 date_val = EXCLUDED.date_val,
+                 numeric_val = EXCLUDED.numeric_val,
+                 payload = EXCLUDED.payload,
+                 updated_at = NOW()`,
+              [
+                id,
+                cols.code,
+                cols.title,
+                cols.status,
+                cols.refId,
+                cols.dateVal,
+                Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
+                serialized,
+              ]
+            );
+          }
+        }
+
+        // 2. Delete ONLY rows that were actually removed
+        const idsToDelete: string[] = [];
+        for (const oldId of prevMap.keys()) {
+          if (!nextMap.has(oldId)) {
+            idsToDelete.push(oldId);
+          }
+        }
+        if (idsToDelete.length > 0) {
+          await client.query(`DELETE FROM ${def.tableName} WHERE id = ANY($1::text[])`, [idsToDelete]);
+        }
+
+        this.syncedRowHashes.set(def.tableName, nextMap);
+      }
+
+      await client.query('COMMIT');
+      this.lastSyncedAt = new Date().toLocaleString('fa-IR');
+      this.lastError = null;
+      return true;
+    } catch (err: any) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {}
+      this.lastError = err?.message || 'Transaction sync failed';
+      console.error('[PostgresEngine] Delta sync error:', this.lastError);
+      return false;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Forces a complete transactional migration of all entities to PostgreSQL
+   */
+  public async migrateFullState(state: ServerDatabaseState): Promise<{
+    success: boolean;
+    tablesMigrated: number;
+    totalRows: number;
+    message: string;
+  }> {
+    if (!this.isConnected || !this.pool) {
+      return {
+        success: false,
+        tablesMigrated: 0,
+        totalRows: 0,
+        message: 'ابتدا اتصال به سرور PostgreSQL را پیکربندی و فعال کنید.',
+      };
+    }
+
+    // Clear diff cache so every row is verified and upserted cleanly
+    this.syncedRowHashes.clear();
+
+    const client = await this.pool.connect();
+    let totalRows = 0;
+    try {
+      await client.query('BEGIN');
+      await this.ensureSchema(client);
+
+      for (const def of ENTITY_TABLE_DEFINITIONS) {
+        if (!ALLOWED_TABLES.has(def.tableName)) continue;
+        const rows = Array.isArray((state as any)[def.stateKey]) ? ((state as any)[def.stateKey] as any[]) : [];
+        const keepIds: string[] = [];
+        const nextMap = new Map<string, string>();
+
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          const id = def.idFn(row, i);
+          const cols = def.extractCols(row);
+          const serialized = JSON.stringify(row);
+          keepIds.push(id);
+          nextMap.set(id, serialized);
+
+          await client.query(
+            `INSERT INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW())
+             ON CONFLICT (id) DO UPDATE SET
+               code = EXCLUDED.code,
+               title = EXCLUDED.title,
+               status = EXCLUDED.status,
+               ref_id = EXCLUDED.ref_id,
+               date_val = EXCLUDED.date_val,
+               numeric_val = EXCLUDED.numeric_val,
+               payload = EXCLUDED.payload,
+               updated_at = NOW()`,
+            [
+              id,
+              cols.code,
+              cols.title,
+              cols.status,
+              cols.refId,
+              cols.dateVal,
+              Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
+              serialized,
+            ]
+          );
+          totalRows++;
+        }
+
+        if (keepIds.length === 0) {
+          await client.query(`DELETE FROM ${def.tableName}`);
+        } else {
+          await client.query(`DELETE FROM ${def.tableName} WHERE NOT (id = ANY($1::text[]))`, [keepIds]);
+        }
+
+        this.syncedRowHashes.set(def.tableName, nextMap);
+      }
+
+      const metaPayload = {
+        companyName: state.companyName,
+        autoBackupIntervalHours: state.autoBackupIntervalHours,
+        lastBackupTimestamp: state.lastBackupTimestamp,
+        backupHistory: state.backupHistory || [],
+        messengerConfig: state.messengerConfig || null,
+        isInstalled: state.isInstalled !== false,
+      };
+      await client.query(
+        `INSERT INTO am_system_meta (id, version, last_updated, company_name, is_installed, auto_backup_interval_hours, last_backup_timestamp, meta_json, updated_at)
+         VALUES (1, $1, $2, $3, $4, $5, $6, $7::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           version = EXCLUDED.version,
+           last_updated = EXCLUDED.last_updated,
+           company_name = EXCLUDED.company_name,
+           is_installed = EXCLUDED.is_installed,
+           auto_backup_interval_hours = EXCLUDED.auto_backup_interval_hours,
+           last_backup_timestamp = EXCLUDED.last_backup_timestamp,
+           meta_json = EXCLUDED.meta_json,
+           updated_at = NOW()`,
+        [
+          Number(state.version || Date.now()),
+          String(state.lastUpdated || new Date().toISOString()),
+          String(state.companyName || ''),
+          state.isInstalled !== false,
+          Number(state.autoBackupIntervalHours || 24),
+          String(state.lastBackupTimestamp || ''),
+          JSON.stringify(metaPayload),
+        ]
+      );
+
+      await client.query('COMMIT');
+      this.lastSyncedAt = new Date().toLocaleString('fa-IR');
+      this.lastError = null;
+      return {
+        success: true,
+        tablesMigrated: ENTITY_TABLE_DEFINITIONS.length + 1,
+        totalRows,
+        message: `مهاجرت کامل با موفقیت انجام شد: ${totalRows} رکورد در ${ENTITY_TABLE_DEFINITIONS.length + 1} جدول رابطه‌ای PostgreSQL با تراکنش ACID ثبت گردید.`,
+      };
+    } catch (err: any) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {}
+      this.lastError = err?.message || 'Migration failed';
+      return {
+        success: false,
+        tablesMigrated: 0,
+        totalRows: 0,
+        message: `خطا در مهاجرت به PostgreSQL: ${this.lastError}`,
+      };
+    } finally {
+      client.release();
+    }
+  }
+
+  public isActive(): boolean {
+    return this.isConnected && this.pool !== null;
+  }
+
+  public getDiagnostics(): PostgresDiagnostics {
+    return {
+      connected: this.isConnected,
+      active: this.isActive(),
+      engineName: this.isConnected
+        ? `PostgreSQL Enterprise (${this.serverVersion || 'Active'})`
+        : 'PostgreSQL (غیرفعال — در حال استفاده از SQLite WAL)',
+      serverVersion: this.serverVersion,
+      databaseName: this.activeDatabaseName,
+      host: this.activeHost,
+      port: this.activePort,
+      tablesCount: ENTITY_TABLE_DEFINITIONS.length + 1,
+      lastSyncedAt: this.lastSyncedAt,
+      lastError: this.lastError,
+      poolTotal: this.pool?.totalCount || 0,
+      poolIdle: this.pool?.idleCount || 0,
+      poolWaiting: this.pool?.waitingCount || 0,
+      config: this.getPublicConfig(),
+    };
+  }
+}
+
+export const postgresEngine = new EnterprisePostgresManager();

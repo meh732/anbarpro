@@ -9,6 +9,7 @@ import { execSync } from 'child_process';
 import { resolveCentralDataDir } from './src/server/dataDirResolver.ts';
 import { serverStore, getDefaultServerState } from './src/server/serverStore.ts';
 import { sqliteEngine } from './src/server/sqliteEngine.ts';
+import { postgresEngine, generateEnterpriseSqlDump } from './src/server/postgresEngine.ts';
 import { windowsServiceManager } from './src/server/windowsServiceManager.ts';
 import { 
   dispatchBackupToMessengers, sendTelegramMessage, sendBaleMessage, generateBackupSummary 
@@ -305,6 +306,9 @@ setInterval(() => {
 }, 60000);
 
 async function startServer() {
+  // Initialize PostgreSQL Enterprise engine on startup if configured (falls back seamlessly to SQLite WAL)
+  await serverStore.initPostgresOnBoot();
+
   const app = express();
 
   // 1. Security: Disable X-Powered-By to prevent server stack fingerprinting
@@ -459,7 +463,8 @@ async function startServer() {
       isLicenseActivated: isServerHardwareLicenseValid(),
       lanIps: getDetectedLanIps(),
       securityActive: true,
-      hasPostgreSql: Boolean(process.env.DATABASE_URL),
+      hasPostgreSql: postgresEngine.isActive(),
+      databaseEngine: postgresEngine.isActive() ? 'PostgreSQL' : 'SQLite-WAL',
       hasTelegramBackup: Boolean(state.messengerConfig?.telegram?.enabled),
       hasBaleBackup: Boolean(state.messengerConfig?.bale?.enabled)
     });
@@ -1823,6 +1828,130 @@ async function startServer() {
     }
   });
 
+  // =========================================================================
+  //  ENTERPRISE POSTGRESQL & STANDARD SQL DUMP (.sql / .sqlite) ENDPOINTS
+  // =========================================================================
+
+  // 1. Official Standard SQL Dump Export (.sql compatible with PostgreSQL 14+ & SQLite 3)
+  app.get('/api/backups/export-sql', (req, res) => {
+    try {
+      const rawDialect = String(req.query.dialect || 'postgresql').toLowerCase();
+      const dialect: 'postgresql' | 'sqlite' = rawDialect === 'sqlite' ? 'sqlite' : 'postgresql';
+      const state = serverStore.getState();
+      const sqlContent = generateEnterpriseSqlDump(state, dialect);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
+      const fileName = `AnbarMeh_SQL_Dump_${dialect}_${stamp}.sql`;
+
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      return res.send(sqlContent);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'خطا در تولید خروجی SQL' });
+    }
+  });
+
+  // 2. Direct SQLite binary database download (with strict path confinement)
+  app.get('/api/backups/download-sqlite', (req, res) => {
+    try {
+      const dataDir = path.resolve(resolveCentralDataDir());
+      const dbPath = path.resolve(sqliteEngine.getDbFilePath());
+      if (!dbPath.startsWith(dataDir + path.sep) || !fs.existsSync(dbPath)) {
+        return res.status(404).json({
+          success: false,
+          error: 'فایل پایگاه داده SQLite روی سرور یافت نشد.',
+        });
+      }
+      const stamp = new Date().toISOString().substring(0, 10);
+      res.setHeader('Content-Disposition', `attachment; filename="AnbarMeh_Central_${stamp}.sqlite"`);
+      res.setHeader('Content-Type', 'application/vnd.sqlite3');
+      return res.sendFile(dbPath);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'خطا در دانلود فایل SQLite' });
+    }
+  });
+
+  // 3. Database Engine Status & Diagnostics (never exposes raw credentials)
+  app.get('/api/database/status', (req, res) => {
+    try {
+      const state = serverStore.getState();
+      const pgDiag = postgresEngine.getDiagnostics();
+      const sqliteDiag = sqliteEngine.getDiagnostics(state);
+      return res.json({
+        success: true,
+        primaryEngine: pgDiag.active ? 'postgresql' : 'sqlite',
+        primaryEngineLabel: pgDiag.active
+          ? `PostgreSQL Enterprise (${pgDiag.serverVersion || 'Active'})`
+          : sqliteDiag.engineName,
+        postgresql: pgDiag,
+        sqlite: sqliteDiag,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'خطا در خواندن وضعیت پایگاه داده' });
+    }
+  });
+
+  // 4. Test PostgreSQL Connectivity
+  app.post('/api/database/test-postgres', sensitiveRateLimiter, async (req, res) => {
+    try {
+      const { host, port, database, user, password, ssl, connectionString } = req.body || {};
+      const result = await postgresEngine.testConnection({
+        host: typeof host === 'string' ? host : undefined,
+        port: port !== undefined ? Number(port) : undefined,
+        database: typeof database === 'string' ? database : undefined,
+        user: typeof user === 'string' ? user : undefined,
+        password: typeof password === 'string' ? password : undefined,
+        ssl: Boolean(ssl),
+        connectionString: typeof connectionString === 'string' ? connectionString : undefined,
+      });
+      return res.status(result.success ? 200 : 400).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'خطا در تست اتصال PostgreSQL' });
+    }
+  });
+
+  // 5. Save & Activate PostgreSQL Configuration (+ optional immediate atomic migration)
+  app.post('/api/database/configure-postgres', sensitiveRateLimiter, async (req, res) => {
+    try {
+      const { enabled, host, port, database, user, password, ssl, migrateNow } = req.body || {};
+      const resCfg = await postgresEngine.saveAndActivateConfig({
+        enabled: enabled !== false,
+        host: typeof host === 'string' ? host : undefined,
+        port: port !== undefined ? Number(port) : undefined,
+        database: typeof database === 'string' ? database : undefined,
+        user: typeof user === 'string' ? user : undefined,
+        password: typeof password === 'string' ? password : undefined,
+        ssl: Boolean(ssl),
+      });
+
+      if (!resCfg.success) {
+        return res.status(400).json(resCfg);
+      }
+
+      let migration: { success: boolean; tablesMigrated: number; totalRows: number; message: string } | null = null;
+      if (resCfg.connected && migrateNow !== false) {
+        migration = await postgresEngine.migrateFullState(serverStore.getState());
+      }
+
+      return res.json({
+        ...resCfg,
+        migration,
+        message: migration?.success ? `${resCfg.message} — ${migration.message}` : resCfg.message,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'خطا در ذخیره تنظیمات PostgreSQL' });
+    }
+  });
+
+  // 6. One-Click Full ACID Migration to Active PostgreSQL
+  app.post('/api/database/migrate-to-postgres', sensitiveRateLimiter, async (req, res) => {
+    try {
+      const result = await postgresEngine.migrateFullState(serverStore.getState());
+      return res.status(result.success ? 200 : 400).json(result);
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'خطا در انتقال داده‌ها به PostgreSQL' });
+    }
+  });
+
   // Serve Installer Scripts Download
   app.get('/api/installer/script', (req, res) => {
     const batPath = path.join(__dirname, 'setup.bat');
@@ -2063,6 +2192,9 @@ async function startServer() {
     } catch (err) {
       console.error('[Server] Error during pre-update backup dispatch:', err);
     } finally {
+      try {
+        await postgresEngine.disconnect();
+      } catch {}
       process.exit(0);
     }
   }

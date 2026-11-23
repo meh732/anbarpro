@@ -61,7 +61,43 @@ export const BackupView: React.FC = () => {
   }>>([]);
   const [restoringFileName, setRestoringFileName] = useState<string | null>(null);
 
+  // Enterprise PostgreSQL & SQL Engine State
+  const [dbStatus, setDbStatus] = useState<{
+    primaryEngine: 'postgresql' | 'sqlite';
+    primaryEngineLabel: string;
+    postgresql?: any;
+    sqlite?: any;
+  } | null>(null);
+  const [pgHost, setPgHost] = useState('127.0.0.1');
+  const [pgPort, setPgPort] = useState('5432');
+  const [pgDatabase, setPgDatabase] = useState('anbarmeh_erp');
+  const [pgUser, setPgUser] = useState('anbarmeh_user');
+  const [pgPassword, setPgPassword] = useState('');
+  const [pgSsl, setPgSsl] = useState(false);
+  const [pgBusy, setPgBusy] = useState(false);
+  const [pgFeedback, setPgFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const fetchDatabaseStatus = useCallback(async () => {
+    try {
+      const res = await fetch(getApiUrl('/api/database/status'));
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success) {
+          setDbStatus(data);
+          const cfg = data?.postgresql?.config;
+          if (cfg) {
+            if (cfg.host) setPgHost(cfg.host);
+            if (cfg.port) setPgPort(String(cfg.port));
+            if (cfg.database) setPgDatabase(cfg.database);
+            if (cfg.user) setPgUser(cfg.user);
+            setPgSsl(Boolean(cfg.ssl));
+          }
+        }
+      }
+    } catch {}
+  }, [getApiUrl]);
 
   const fetchServerDiskBackups = useCallback(async () => {
     try {
@@ -76,19 +112,133 @@ export const BackupView: React.FC = () => {
 
   useEffect(() => {
     fetchServerDiskBackups();
-  }, [fetchServerDiskBackups, backupHistory]);
+    fetchDatabaseStatus();
+  }, [fetchServerDiskBackups, fetchDatabaseStatus, backupHistory]);
 
-  const handleDownloadDiskBackup = (fileName: string) => {
-    const dlUrl = getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`);
+  const triggerHiddenDownload = (url: string) => {
     const iframe = document.createElement('iframe');
     iframe.style.display = 'none';
-    iframe.src = dlUrl;
+    iframe.src = url;
     document.body.appendChild(iframe);
     setTimeout(() => {
       try {
         document.body.removeChild(iframe);
       } catch {}
-    }, 8000);
+    }, 10000);
+  };
+
+  const handleDownloadDiskBackup = (fileName: string) => {
+    triggerHiddenDownload(getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`));
+  };
+
+  const handleExportSqlDump = (dialect: 'postgresql' | 'sqlite') => {
+    triggerHiddenDownload(getApiUrl(`/api/backups/export-sql?dialect=${dialect}`));
+    setActionAlert({
+      type: 'success',
+      text: `درحال دریافت فایل خروجی استاندارد SQL (${dialect === 'postgresql' ? 'سازگار با PostgreSQL 14+' : 'سازگار با SQLite 3'})...`,
+    });
+  };
+
+  const handleDownloadSqliteBinary = () => {
+    triggerHiddenDownload(getApiUrl('/api/backups/download-sqlite'));
+  };
+
+  const handleTestPostgres = async () => {
+    setPgBusy(true);
+    setPgFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/database/test-postgres'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: pgHost.trim(),
+          port: Number(pgPort) || 5432,
+          database: pgDatabase.trim(),
+          user: pgUser.trim(),
+          password: pgPassword,
+          ssl: pgSsl,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        setPgFeedback({
+          type: 'success',
+          text: `اتصال به ${json.serverVersion || 'PostgreSQL'} (دیتابیس: ${json.database}) با موفقیت تایید شد (${json.latencyMs ?? 0}ms).`,
+        });
+      } else {
+        setPgFeedback({
+          type: 'error',
+          text: json?.error || 'اتصال به سرور PostgreSQL برقرار نشد. مشخصات سرور و سرویس PostgreSQL را بررسی کنید.',
+        });
+      }
+    } catch {
+      setPgFeedback({ type: 'error', text: 'خطا در ارتباط با سرور جهت تست PostgreSQL.' });
+    } finally {
+      setPgBusy(false);
+    }
+  };
+
+  const handleConnectAndMigratePostgres = async () => {
+    setPgBusy(true);
+    setPgFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/database/configure-postgres'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          host: pgHost.trim(),
+          port: Number(pgPort) || 5432,
+          database: pgDatabase.trim(),
+          user: pgUser.trim(),
+          password: pgPassword,
+          ssl: pgSsl,
+          migrateNow: true,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        setPgPassword('');
+        setPgFeedback({
+          type: 'success',
+          text: json.message || 'PostgreSQL فعال شد و تمامی داده‌ها با تراکنش ACID منتقل گردیدند.',
+        });
+        await fetchDatabaseStatus();
+      } else {
+        setPgFeedback({
+          type: 'error',
+          text: json?.message || json?.error || 'خطا در فعال‌سازی و انتقال به PostgreSQL.',
+        });
+      }
+    } catch {
+      setPgFeedback({ type: 'error', text: 'خطا در ارتباط با سرور هنگام پیکربندی PostgreSQL.' });
+    } finally {
+      setPgBusy(false);
+    }
+  };
+
+  const handleDisablePostgres = async () => {
+    setPgBusy(true);
+    setPgFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/database/configure-postgres'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        setPgFeedback({
+          type: 'success',
+          text: json.message || 'سیستم به موتور داخلی SQLite WAL بازگشت.',
+        });
+        await fetchDatabaseStatus();
+      }
+    } catch {
+      setPgFeedback({ type: 'error', text: 'خطا در تغییر موتور پایگاه داده.' });
+    } finally {
+      setPgBusy(false);
+    }
   };
 
   const handleRestoreDiskBackup = async (fileName: string) => {
@@ -933,6 +1083,174 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
             </div>
           </div>
 
+          {/* Enterprise PostgreSQL Heavy-Scale Database Configuration & Migration Card */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+              <div className="flex items-center gap-3">
+                <div className={`w-12 h-12 rounded-2xl flex items-center justify-center border ${
+                  dbStatus?.primaryEngine === 'postgresql'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    : 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                }`}>
+                  <Database className="w-6 h-6" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="text-base font-black text-slate-900">
+                      موتور پایگاه داده سازمانی PostgreSQL (ویژه دیتای سنگین و عمری)
+                    </h4>
+                    <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                      dbStatus?.primaryEngine === 'postgresql'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                    }`}>
+                      {dbStatus?.primaryEngine === 'postgresql'
+                        ? 'PostgreSQL فعال و متصل'
+                        : 'حالت فعلی: SQLite WAL (آماده ارتقا به PostgreSQL)'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    ذخیره‌سازی تراکنشی ACID ردیف‌به‌ردیف در ۲۴ جدول ایندکس‌شده بدون بازنویسی کل دیتابیس؛ همراه با مهاجرت تک‌کلیک بدون از دست رفتن اطلاعات.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={fetchDatabaseStatus}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>بررسی وضعیت</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">آدرس سرور (Host / IP)</label>
+                <input
+                  type="text"
+                  value={pgHost}
+                  onChange={(e) => setPgHost(e.target.value)}
+                  placeholder="127.0.0.1"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">پورت (Port)</label>
+                <input
+                  type="number"
+                  value={pgPort}
+                  onChange={(e) => setPgPort(e.target.value)}
+                  placeholder="5432"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">نام دیتابیس (Database)</label>
+                <input
+                  type="text"
+                  value={pgDatabase}
+                  onChange={(e) => setPgDatabase(e.target.value)}
+                  placeholder="anbarmeh_erp"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">نام کاربری (User)</label>
+                <input
+                  type="text"
+                  value={pgUser}
+                  onChange={(e) => setPgUser(e.target.value)}
+                  placeholder="anbarmeh_user"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                  رمز عبور {dbStatus?.postgresql?.config?.hasPassword ? '(ذخیره‌شده روی سرور)' : ''}
+                </label>
+                <input
+                  type="password"
+                  value={pgPassword}
+                  onChange={(e) => setPgPassword(e.target.value)}
+                  placeholder={dbStatus?.postgresql?.config?.hasPassword ? '•••••••• (خالی = بدون تغییر)' : 'رمز دیتابیس'}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pgSsl}
+                  onChange={(e) => setPgSsl(e.target.checked)}
+                  className="rounded-sm border-slate-300 text-indigo-600 h-4 w-4 cursor-pointer"
+                />
+                <span>استفاده از ارتباط رمزنگاری‌شده SSL/TLS (مناسب سرورهای ابری یا شبکه بیرونی)</span>
+              </label>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  disabled={pgBusy}
+                  onClick={handleTestPostgres}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
+                >
+                  <Wifi className="w-3.5 h-3.5" />
+                  <span>تست اتصال PostgreSQL</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={pgBusy}
+                  onClick={handleConnectAndMigratePostgres}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow-xs disabled:opacity-50"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>{pgBusy ? 'در حال انتقال ACID...' : 'اتصال و انتقال کل داده‌ها به PostgreSQL'}</span>
+                </button>
+
+                {dbStatus?.primaryEngine === 'postgresql' && (
+                  <button
+                    type="button"
+                    disabled={pgBusy}
+                    onClick={handleDisablePostgres}
+                    className="px-3 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold cursor-pointer transition-all disabled:opacity-50"
+                  >
+                    بازگشت به SQLite WAL
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {pgFeedback && (
+              <div className={`p-3.5 rounded-xl border text-xs font-bold flex items-center gap-2 ${
+                pgFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-rose-50 border-rose-200 text-rose-900'
+              }`}>
+                {pgFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                )}
+                <span>{pgFeedback.text}</span>
+              </div>
+            )}
+
+            <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3.5 text-[11px] text-slate-600 space-y-1">
+              <div className="font-bold text-slate-800">راهنمای استقرار سریع PostgreSQL روی سرور شرکت:</div>
+              <div>
+                • <strong>سرور ویندوز (Electron / Tauri):</strong> فایل <span className="font-mono text-indigo-700">scripts\Install-PostgreSQL-Windows.bat</span> را با دسترسی Administrator اجرا کنید تا PostgreSQL 16، دیتابیس <span className="font-mono">anbarmeh_erp</span> و فایل تنظیمات اتصال به صورت خودکار ساخته شوند.
+              </div>
+              <div>
+                • <strong>سرور لینوکس (Ubuntu / Debian):</strong> دستور <span className="font-mono text-indigo-700">sudo bash scripts/setup-postgres-linux.sh</span> را اجرا کنید.
+              </div>
+            </div>
+          </div>
+
           {/* Client Server Endpoint Configuration Card */}
           <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -1141,6 +1459,27 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                 <Download className="w-4 h-4" />
                 {t('downloadBackup', 'دانلود فایل پشتیبان (JSON) + ذخیره در دیسک سرور')}
               </button>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleExportSqlDump('postgresql')}
+                  className="py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold rounded-xl text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  title="تولید فایل استاندارد SQL Dump شامل CREATE TABLE و INSERT برای ایمپورت مستقیم در PostgreSQL / pgAdmin / DBeaver"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>خروجی استاندارد SQL (.sql)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadSqliteBinary}
+                  className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold rounded-xl text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  title="دانلود مستقیم فایل باینری پایگاه داده مرکزی SQLite (.sqlite)"
+                >
+                  <HardDrive className="w-3.5 h-3.5" />
+                  <span>دانلود دیتابیس SQLite (.sqlite)</span>
+                </button>
+              </div>
             </div>
 
             {/* Restore Backup Upload Card */}
