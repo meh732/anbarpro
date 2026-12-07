@@ -18,7 +18,12 @@ import {
 } from '../types';
 import { resolveCentralDataDir } from './dataDirResolver.ts';
 import { sqliteEngine } from './sqliteEngine.ts';
-import { postgresEngine } from './postgresEngine.ts';
+import {
+  postgresEngine,
+  generateCompressedSqlBackup,
+  parseEnterpriseSqlDump,
+  type SqlDumpOptions,
+} from './postgresEngine.ts';
 
 export interface ServerDatabaseState {
   version: number;
@@ -205,7 +210,7 @@ class ServerStoreManager {
   }
 
   /**
-   * Create an automated timestamped snapshot backup on disk
+   * Create an automated timestamped compact SQL snapshot backup (.sql.gz) on disk
    */
   public createSnapshotBackup(reason: string = 'auto', customState?: ServerDatabaseState): string | null {
     this.ensureDir();
@@ -214,24 +219,35 @@ class ServerStoreManager {
       if (!stateToDump) return null;
       const now = new Date();
       const timeStr = now.toISOString().replace(/[:.]/g, '-');
-      const filename = `backup_${reason}_${timeStr}.json`;
+      const filename = `backup_${reason}_${timeStr}.sql.gz`;
       const targetPath = path.join(this.backupsDir, filename);
-      fs.writeFileSync(targetPath, JSON.stringify(stateToDump, null, 2), 'utf-8');
-      console.log(`[ServerStore] Saved local snapshot backup: ${filename} (Reason: ${reason})`);
+      const { gzBuffer, gzBytes, rawBytes } = generateCompressedSqlBackup(stateToDump, 'postgresql', {
+        includeChats: true,
+        includeAttachments: false,
+      });
+      fs.writeFileSync(targetPath, gzBuffer);
+      console.log(
+        `[ServerStore] Saved compact SQL snapshot backup: ${filename} (${Math.max(1, Math.round(gzBytes / 1024))} KB compressed from ${Math.max(1, Math.round(rawBytes / 1024))} KB, Reason: ${reason})`
+      );
       
-      // Rotate backups to keep max 10 lightweight snapshots
-      this.rotateBackups(10);
+      // Rotate backups to keep max 15 ultra-compact snapshots
+      this.rotateBackups(15);
       return targetPath;
     } catch (err) {
-      console.error('[ServerStore] Error creating snapshot backup:', err);
+      console.error('[ServerStore] Error creating SQL snapshot backup:', err);
       return null;
     }
+  }
+
+  private isBackupFileName(fileName: string): boolean {
+    const lower = fileName.toLowerCase();
+    return lower.endsWith('.sql.gz') || lower.endsWith('.sql') || lower.endsWith('.json');
   }
 
   private rotateBackups(maxFiles: number = 30) {
     try {
       if (!fs.existsSync(this.backupsDir)) return;
-      const files = fs.readdirSync(this.backupsDir).filter(f => f.endsWith('.json'));
+      const files = fs.readdirSync(this.backupsDir).filter((f) => this.isBackupFileName(f));
       if (files.length > maxFiles) {
         files.sort((a, b) => {
           return fs.statSync(path.join(this.backupsDir, a)).mtimeMs - fs.statSync(path.join(this.backupsDir, b)).mtimeMs;
@@ -333,7 +349,7 @@ class ServerStoreManager {
   private tryRecoverFromBackups(): ServerDatabaseState | null {
     try {
       if (!fs.existsSync(this.backupsDir)) return null;
-      const files = fs.readdirSync(this.backupsDir).filter(f => f.endsWith('.json'));
+      const files = fs.readdirSync(this.backupsDir).filter((f) => this.isBackupFileName(f));
       if (files.length === 0) return null;
 
       // Sort newest first
@@ -343,10 +359,16 @@ class ServerStoreManager {
 
       for (const file of files) {
         try {
-          const content = fs.readFileSync(path.join(this.backupsDir, file), 'utf-8');
-          const json = JSON.parse(content);
-          const stateData = json.data ? json.data : json;
-          if (Array.isArray(stateData.items) && stateData.items.length > 0) {
+          const fullPath = path.join(this.backupsDir, file);
+          const rawBuf = fs.readFileSync(fullPath);
+          let stateData: any = null;
+          if (file.toLowerCase().endsWith('.sql.gz') || file.toLowerCase().endsWith('.sql')) {
+            stateData = parseEnterpriseSqlDump(rawBuf);
+          } else {
+            const json = JSON.parse(rawBuf.toString('utf-8'));
+            stateData = json.data ? json.data : json;
+          }
+          if (stateData && Array.isArray(stateData.items) && stateData.items.length > 0) {
             console.log(`[ServerStore] Found valid non-empty backup: ${file} with ${stateData.items.length} items`);
             return {
               ...getDefaultServerState(),
@@ -621,28 +643,31 @@ class ServerStoreManager {
 
   public createOfficialBackupFile(
     type: 'Manual' | 'Auto' = 'Manual',
-    customPayload?: any
+    options?: SqlDumpOptions & { dialect?: 'postgresql' | 'sqlite'; customState?: ServerDatabaseState }
   ): {
     record: { id: string; timestamp: string; fileName: string; sizeKb: number; type: 'Manual' | 'Auto' };
     filePath: string;
-    jsonContent: string;
+    gzBuffer: Buffer;
+    rawBytes: number;
+    gzBytes: number;
   } {
     this.ensureDir();
     const now = new Date();
     const isoStamp = now.toISOString().replace(/[:.]/g, '-').substring(0, 19);
-    const fileName = `AnbarMeh_Backup_${type}_${isoStamp}.json`;
+    const dialect: 'postgresql' | 'sqlite' = options?.dialect === 'sqlite' ? 'sqlite' : 'postgresql';
+    const fileName = `AnbarMeh_SQL_Backup_${type}_${isoStamp}.sql.gz`;
     const filePath = path.join(this.backupsDir, fileName);
 
-    const payloadToSave = customPayload || {
-      ...this.state,
-      exportedAt: now.toISOString(),
-    };
+    const stateToExport = options?.customState || this.state;
+    const { gzBuffer, rawBytes, gzBytes } = generateCompressedSqlBackup(stateToExport, dialect, {
+      includeChats: options?.includeChats !== false,
+      includeAttachments: options?.includeAttachments === true,
+    });
 
-    const jsonContent = JSON.stringify(payloadToSave, null, 2);
-    fs.writeFileSync(filePath, jsonContent, 'utf-8');
+    fs.writeFileSync(filePath, gzBuffer);
     this.rotateBackups(30);
 
-    const sizeKb = Math.max(1, Math.round(Buffer.byteLength(jsonContent, 'utf-8') / 1024));
+    const sizeKb = Math.max(1, Math.round(gzBytes / 1024));
     const faTimestamp =
       now.toLocaleDateString('fa-IR') +
       ' ' +
@@ -664,7 +689,7 @@ class ServerStoreManager {
       backupHistory: updatedHistory,
     });
 
-    return { record, filePath, jsonContent };
+    return { record, filePath, gzBuffer, rawBytes, gzBytes };
   }
 
   public listDiskBackups(): Array<{
@@ -674,15 +699,22 @@ class ServerStoreManager {
     mtimeMs: number;
     timestamp: string;
     type: 'Manual' | 'Auto';
+    format: 'sql.gz' | 'sql' | 'json';
   }> {
     this.ensureDir();
     try {
-      const files = fs.readdirSync(this.backupsDir).filter((f) => f.endsWith('.json'));
+      const files = fs.readdirSync(this.backupsDir).filter((f) => this.isBackupFileName(f));
       const items = files.map((fileName) => {
         const fullPath = path.join(this.backupsDir, fileName);
         const stat = fs.statSync(fullPath);
         const d = new Date(stat.mtimeMs);
-        const isManual = fileName.toLowerCase().includes('manual');
+        const lower = fileName.toLowerCase();
+        const isManual = lower.includes('manual');
+        const format: 'sql.gz' | 'sql' | 'json' = lower.endsWith('.sql.gz')
+          ? 'sql.gz'
+          : lower.endsWith('.sql')
+          ? 'sql'
+          : 'json';
         return {
           fileName,
           filePath: fullPath,
@@ -693,6 +725,7 @@ class ServerStoreManager {
             ' ' +
             d.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }),
           type: (isManual ? 'Manual' : 'Auto') as 'Manual' | 'Auto',
+          format,
         };
       });
       items.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -702,18 +735,60 @@ class ServerStoreManager {
     }
   }
 
+  public restoreFromUploadedBackup(
+    rawBuffer: Buffer,
+    fileName: string = 'backup.sql.gz'
+  ): { state: ServerDatabaseState; format: 'sql.gz' | 'sql' | 'json' } | null {
+    try {
+      if (!rawBuffer || rawBuffer.length === 0) return null;
+      const lower = fileName.toLowerCase();
+      const isGzip = rawBuffer.length >= 2 && rawBuffer[0] === 0x1f && rawBuffer[1] === 0x8b;
+
+      // Primary path: Standard SQL / Compressed SQL (.sql.gz or .sql)
+      if (isGzip || lower.endsWith('.sql.gz') || lower.endsWith('.sql')) {
+        const parsedSqlState = parseEnterpriseSqlDump(rawBuffer);
+        if (!parsedSqlState) return null;
+        this.createSnapshotBackup('before_sql_restore');
+        const restored = this.replaceState(parsedSqlState);
+        return { state: restored, format: isGzip || lower.endsWith('.sql.gz') ? 'sql.gz' : 'sql' };
+      }
+
+      // Check if raw text is SQL even if extension was omitted
+      const asText = rawBuffer.toString('utf-8').trimStart();
+      if (asText.startsWith('--') || asText.startsWith('BEGIN') || asText.includes('INSERT INTO am_') || asText.includes('INSERT OR REPLACE INTO am_')) {
+        const parsedSqlState = parseEnterpriseSqlDump(asText);
+        if (!parsedSqlState) return null;
+        this.createSnapshotBackup('before_sql_restore');
+        const restored = this.replaceState(parsedSqlState);
+        return { state: restored, format: 'sql' };
+      }
+
+      // Legacy fallback: allow restoring pre-existing old JSON archives without data loss
+      if (asText.startsWith('{')) {
+        const parsed = JSON.parse(asText);
+        const actualState = parsed.data || parsed;
+        if (!actualState || typeof actualState !== 'object') return null;
+        this.createSnapshotBackup('before_legacy_restore');
+        const restored = this.replaceState(actualState);
+        return { state: restored, format: 'json' };
+      }
+
+      return null;
+    } catch (e) {
+      console.error('[ServerStore] Failed to restore from uploaded backup:', e);
+      return null;
+    }
+  }
+
   public restoreFromDiskBackup(fileName: string): ServerDatabaseState | null {
     this.ensureDir();
     const safeName = path.basename(fileName);
     const targetPath = path.join(this.backupsDir, safeName);
     if (!fs.existsSync(targetPath)) return null;
     try {
-      this.createSnapshotBackup('before_disk_restore');
-      const raw = fs.readFileSync(targetPath, 'utf-8');
-      const parsed = JSON.parse(raw);
-      const actualState = parsed.data || parsed;
-      if (!actualState || typeof actualState !== 'object') return null;
-      return this.replaceState(actualState);
+      const rawBuf = fs.readFileSync(targetPath);
+      const res = this.restoreFromUploadedBackup(rawBuf, safeName);
+      return res ? res.state : null;
     } catch (e) {
       console.error('[ServerStore] Failed to restore from disk backup:', e);
       return null;

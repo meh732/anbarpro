@@ -72,8 +72,16 @@ const cleanServerCode = originalServerCode.includes(marker)
   ? originalServerCode.slice(originalServerCode.indexOf('// [END_ANBARMEH_EMBEDDED_STATIC_BUNDLE]') + '// [END_ANBARMEH_EMBEDDED_STATIC_BUNDLE]\n'.length)
   : originalServerCode;
 
+const pkgJsonPath = path.resolve(__dirname, '..', 'package.json');
+let appVersion = '1.0.0';
+try {
+  const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf-8'));
+  if (pkg?.version) appVersion = String(pkg.version).trim();
+} catch {}
+
 const headerInjection = [
   marker,
+  `global.__ANBARMEH_APP_VERSION__ = ${JSON.stringify(appVersion)};`,
   `global.__ANBARMEH_EMBEDDED_STATIC__ = ${JSON.stringify(embeddedAssets)};`,
   '// [END_ANBARMEH_EMBEDDED_STATIC_BUNDLE]',
   '',

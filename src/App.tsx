@@ -27,18 +27,83 @@ import { KardexView } from './components/KardexView';
 import { ChatView } from './components/ChatView';
 import { IncomingMessageBanner } from './components/IncomingMessageBanner';
 import { ServerClientSetupModal } from './components/ServerClientSetupModal';
-import { ShieldAlert, Lock } from 'lucide-react';
+import { ShieldAlert, Lock, RefreshCw, X, Sparkles } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 const MainContent: React.FC = () => {
   const { 
     activeTab, setActiveTab, isScannerOpen, setIsScannerOpen, 
     language, isAuthenticated, hasTabPermission, currentUser,
-    isInstalled, isNodeAuthorized, isCheckingLicense, liteMode
+    isInstalled, isNodeAuthorized, isCheckingLicense, liteMode, getApiUrl
   } = useApp();
 
   const [isOpenMobile, setIsOpenMobile] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const initialClientAppVersionRef = React.useRef<string | null>(null);
+  const [clientUpdateNotice, setClientUpdateNotice] = useState<{
+    kind: 'server_reloaded' | 'update_available';
+    versionLabel: string;
+  } | null>(null);
+  const [dismissedNoticeVersion, setDismissedNoticeVersion] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    const isClientDevice = (() => {
+      try {
+        const winAny = window as any;
+        if (winAny.__ANBARMEH_ELECTRON__?.edition === 'client') return true;
+        if (winAny.__ANBARMEH_ELECTRON__?.edition === 'server') return false;
+        if (localStorage.getItem('electro_stock_db_v1_node_mode') === 'client') return true;
+        const h = window.location.hostname;
+        return h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== 'tauri.localhost';
+      } catch {
+        return false;
+      }
+    })();
+
+    if (!isClientDevice) return;
+
+    let cancelled = false;
+    const checkServerVersionForClient = async () => {
+      try {
+        const res = await fetch(getApiUrl('/api/health'));
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => null);
+        if (!data || cancelled) return;
+
+        const liveVer = String(data.appVersion || '').trim();
+        if (liveVer) {
+          if (!initialClientAppVersionRef.current) {
+            initialClientAppVersionRef.current = liveVer;
+          } else if (initialClientAppVersionRef.current !== liveVer) {
+            setClientUpdateNotice({
+              kind: 'server_reloaded',
+              versionLabel: liveVer,
+            });
+            return;
+          }
+        }
+
+        if (data.latestAvailableUpdate?.hasUpdate && data.latestAvailableUpdate?.tagName) {
+          const tag = String(data.latestAvailableUpdate.tagName);
+          if (dismissedNoticeVersion !== tag) {
+            setClientUpdateNotice({
+              kind: 'update_available',
+              versionLabel: tag,
+            });
+          }
+        }
+      } catch {}
+    };
+
+    void checkServerVersionForClient();
+    const timer = setInterval(() => {
+      void checkServerVersionForClient();
+    }, 90000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [getApiUrl, dismissedNoticeVersion]);
 
   React.useEffect(() => {
     if (liteMode) {
@@ -197,6 +262,49 @@ const MainContent: React.FC = () => {
         
         {/* Scrollable View Area */}
         <main className={`flex-1 overflow-y-auto custom-scrollbar ${activeTab === 'chat' ? 'p-0 sm:p-4 md:p-6 lg:p-8 flex flex-col' : 'p-2 sm:p-4 md:p-6 lg:p-8'}`}>
+          {clientUpdateNotice && (
+            <div className="mx-auto w-full max-w-[1500px] mb-3 px-2 sm:px-0">
+              <div className={`px-4 py-2.5 rounded-2xl border shadow-xs flex flex-wrap items-center justify-between gap-3 text-xs ${
+                clientUpdateNotice.kind === 'server_reloaded'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-950'
+              }`}>
+                <div className="flex items-center gap-2 font-bold">
+                  <Sparkles className={`w-4 h-4 shrink-0 ${clientUpdateNotice.kind === 'server_reloaded' ? 'text-emerald-600' : 'text-indigo-600'}`} />
+                  <span>
+                    {clientUpdateNotice.kind === 'server_reloaded'
+                      ? `سرور مرکزی به نسخه جدید (v${clientUpdateNotice.versionLabel}) بروزرسانی شد! برای هماهنگی کلاینت، صفحه را بارگذاری مجدد کنید.`
+                      : `پیام بروزرسانی: نسخه جدید ${clientUpdateNotice.versionLabel} برای سرور مرکزی در گیت‌هاب موجود است.`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {clientUpdateNotice.kind === 'server_reloaded' && (
+                    <button
+                      type="button"
+                      onClick={() => window.location.reload()}
+                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>بارگذاری مجدد</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (clientUpdateNotice.kind === 'update_available') {
+                        setDismissedNoticeVersion(clientUpdateNotice.versionLabel);
+                      }
+                      setClientUpdateNotice(null);
+                    }}
+                    className="p-1 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer"
+                    title="بستن پیام"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
           <div className={`mx-auto w-full ${activeTab === 'chat' ? 'h-full flex-1 pb-18 sm:pb-0' : 'max-w-[1500px] pb-20 sm:pb-24 space-y-4 sm:space-y-6'}`}>
             {renderView()}
           </div>

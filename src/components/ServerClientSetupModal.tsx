@@ -356,6 +356,22 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
       return;
     }
 
+    const parsedActPort = parseInt(serverPortInput.trim(), 10);
+    if (!parsedActPort || parsedActPort < 1024 || parsedActPort > 65535) {
+      setServerStatusMsg({
+        type: 'error',
+        message: 'شماره پورت دلخواه سرور باید عددی بین 1024 تا 65535 باشد (مثلاً 3000، 4500 یا 8080).'
+      });
+      return;
+    }
+    if (parsedActPort === 5432 || parsedActPort === 5439) {
+      setServerStatusMsg({
+        type: 'error',
+        message: 'پورت‌های 5432 و 5439 جهت ایزولاسیون داخلی دیتابیس PostgreSQL رزرو هستند. لطفاً پورت دیگری برای Backend API انتخاب کنید.'
+      });
+      return;
+    }
+
     setActivatingLicense(true);
     setServerStatusMsg(null);
 
@@ -367,7 +383,8 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           activationCode: trimmedCode,
-          clientHardwareCode: currentHardwareCode
+          clientHardwareCode: currentHardwareCode,
+          port: parsedActPort,
         })
       });
 
@@ -375,19 +392,24 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
 
       if ((res && res.ok && data?.success) || isLocallyValid) {
         localStorage.setItem('electro_stock_db_v1_server_activation_code', trimmedCode);
+        localStorage.setItem('electro_stock_db_v1_server_port', String(parsedActPort));
         localStorage.setItem('electro_stock_db_v1_node_mode', 'server');
         setServerUrl('');
 
-        // Also register Tauri Windows background service if in Tauri
         const winAny = window as any;
         if (winAny.__TAURI__?.invoke) {
-          const p = parseInt(serverPortInput, 10) || 3000;
-          winAny.__TAURI__.invoke('install_windows_background_service', { port: p }).catch(() => {});
+          winAny.__TAURI__.invoke('install_windows_background_service', { port: parsedActPort }).catch(() => {});
+        }
+        if (winAny.__ANBARMEH_ELECTRON__?.edition === 'server' && typeof winAny.__ANBARMEH_ELECTRON__.applyNewPort === 'function') {
+          const currentElPort = await winAny.__ANBARMEH_ELECTRON__.getActivePort?.().catch(() => null);
+          if (currentElPort && Number(currentElPort) !== parsedActPort) {
+            winAny.__ANBARMEH_ELECTRON__.applyNewPort(parsedActPort).catch(() => {});
+          }
         }
 
         setServerStatusMsg({
           type: 'success',
-          message: 'قفل سخت‌افزاری با موفقیت تایید شد، دیتابیس سبک SQL و سرویس پس‌زمینه همیشه‌روشن ویندوز روی این سیستم فعال گردید!'
+          message: `قفل سخت‌افزاری با موفقیت تایید شد و سرور مرکزی روی پورت دلخواه ${parsedActPort} فعال گردید!`
         });
         await fetchServerNodeInfo();
         await refreshLicenseAuthorization();
@@ -560,7 +582,14 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
     if (!portNum || portNum < 1024 || portNum > 65535) {
       setServerStatusMsg({
         type: 'error',
-        message: 'شماره پورت باید عددی بین 1024 تا 65535 باشد (پیشنهادی: 3000 یا 4000 یا 8080).'
+        message: 'شماره پورت باید عددی بین 1024 تا 65535 باشد (پیشنهادی: 3000 یا 4500 یا 8080).'
+      });
+      return;
+    }
+    if (portNum === 5432 || portNum === 5439) {
+      setServerStatusMsg({
+        type: 'error',
+        message: 'پورت‌های 5432 و 5439 مخصوص ایزولاسیون داخلی دیتابیس PostgreSQL هستند و نمی‌توانند پورت Backend API باشند.'
       });
       return;
     }
@@ -643,8 +672,11 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
       // 4. Run live verification test (with automatic retry loop)
       await testLocalAndLanPort(portNum, cleanIp);
 
-      // 5. Notify AppContext to immediately sync & reconnect SSE on the new port
+      // 5. Notify AppContext & Electron Server to switch cleanly to the new port
       window.dispatchEvent(new Event('anbarmeh-node-config-changed'));
+      if (winAny.__ANBARMEH_ELECTRON__?.edition === 'server' && typeof winAny.__ANBARMEH_ELECTRON__.applyNewPort === 'function') {
+        await winAny.__ANBARMEH_ELECTRON__.applyNewPort(portNum).catch(() => {});
+      }
       await forceSyncWithServer();
     } catch {
       const newShareUrl = `http://${cleanIp}:${portNum}`;
@@ -1102,34 +1134,53 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
                   )}
                 </div>
 
-                {/* Activation Key Form */}
-                <form onSubmit={handleActivateServerLicense} className="bg-slate-950/90 border border-slate-800 p-3.5 rounded-xl space-y-2.5">
-                  <label className="block text-xs font-bold text-slate-300">
-                    {isServerLicensed ? 'کد فعال‌سازی ثبت شده روی این سرور:' : 'کد فعال‌سازی دریافتی از فروشنده را وارد کنید:'}
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={activationInput}
-                      onChange={(e) => setActivationInput(e.target.value.toUpperCase())}
-                      placeholder="ACT-XXXX-XXXX-XXXX-XXXX"
-                      dir="ltr"
-                      className="flex-1 px-3.5 py-2.5 bg-slate-900 border border-slate-700 rounded-lg text-xs sm:text-sm font-mono text-emerald-300 font-bold tracking-wider focus:outline-none focus:border-emerald-500"
-                    />
+                {/* Activation Key + Custom Port Form */}
+                <form onSubmit={handleActivateServerLicense} className="bg-slate-950/90 border border-slate-800 p-3.5 rounded-xl space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                        {isServerLicensed ? 'کد فعال‌سازی ثبت شده روی این سرور:' : 'کد فعال‌سازی دریافتی از فروشنده را وارد کنید:'}
+                      </label>
+                      <input
+                        type="text"
+                        value={activationInput}
+                        onChange={(e) => setActivationInput(e.target.value.toUpperCase())}
+                        placeholder="ACT-XXXX-XXXX-XXXX-XXXX"
+                        dir="ltr"
+                        className="w-full px-3.5 py-2.5 bg-slate-900 border border-slate-700 rounded-lg text-xs sm:text-sm font-mono text-emerald-300 font-bold tracking-wider focus:outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                        پورت دلخواه API سرور:
+                      </label>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={serverPortInput}
+                        onChange={(e) => setServerPortInput(e.target.value)}
+                        placeholder="مثلاً 4500"
+                        dir="ltr"
+                        className="w-full px-3 py-2.5 bg-slate-900 border border-indigo-500/50 rounded-lg text-xs sm:text-sm font-mono text-indigo-300 font-bold focus:outline-none focus:border-indigo-400"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      {isServerLicensed
+                        ? 'لایسنس سخت‌افزاری این سرور تایید شده و پورت انتخابی از داخل تنظیمات اپ نیز قابل تغییر است.'
+                        : 'پورت انتخاب‌شده هنگام نصب به صورت پیش‌فرض بارگذاری شده و می‌توانید همین‌جا تغییر دهید (پورت‌های 5432/5439 برای ایزولاسیون PostgreSQL رزرو هستند).'}
+                    </p>
                     <button
                       type="submit"
                       disabled={activatingLicense}
-                      className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-black flex items-center gap-1.5 shrink-0 cursor-pointer transition-all disabled:opacity-50"
+                      className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-black flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition-all disabled:opacity-50"
                     >
                       {activatingLicense ? <RefreshCw className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
-                      <span>{isServerLicensed ? 'ثبت مجدد' : 'فعال‌سازی سرور'}</span>
+                      <span>{isServerLicensed ? 'ثبت مجدد و اعمال پورت' : 'فعال‌سازی سرور روی این پورت'}</span>
                     </button>
                   </div>
-                  <p className="text-[10px] text-slate-400">
-                    {isServerLicensed
-                      ? 'لایسنس سخت‌افزاری این سرور تایید شده و دیتابیس مرکزی آماده بهره‌برداری است.'
-                      : 'توجه: تا پیش از وارد کردن کد فعال‌سازی معتبر، امکان ورود به نرم‌افزار و راه‌اندازی سرور وجود ندارد.'}
-                  </p>
                 </form>
               </div>
             </div>

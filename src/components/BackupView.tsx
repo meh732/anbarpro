@@ -13,7 +13,7 @@ import { ServerClientSetupModal } from './ServerClientSetupModal';
 
 export const BackupView: React.FC = () => {
   const { 
-    exportDatabaseJSON, importDatabaseJSON, 
+    exportDatabaseSQL, restoreDatabaseFromSqlFile,
     autoBackupIntervalHours, setAutoBackupIntervalHours, 
     lastBackupTimestamp, backupHistory, t, language,
     serverSyncStatus, lastSyncTime, serverVersion, serverInfo, forceSyncWithServer,
@@ -50,7 +50,9 @@ export const BackupView: React.FC = () => {
   });
 
   const [includeChats, setIncludeChats] = useState(true);
-  const [includeAttachments, setIncludeAttachments] = useState(true);
+  const [includeAttachments, setIncludeAttachments] = useState(false);
+  const [isCreatingSqlBackup, setIsCreatingSqlBackup] = useState(false);
+  const [isUploadingRestore, setIsUploadingRestore] = useState(false);
   const [serverBackupsDir, setServerBackupsDir] = useState<string>('data/backups');
   const [diskBackups, setDiskBackups] = useState<Array<{
     fileName: string;
@@ -58,6 +60,7 @@ export const BackupView: React.FC = () => {
     sizeKb: number;
     timestamp: string;
     type: 'Manual' | 'Auto';
+    format?: 'sql.gz' | 'sql' | 'json';
   }>>([]);
   const [restoringFileName, setRestoringFileName] = useState<string | null>(null);
 
@@ -77,7 +80,122 @@ export const BackupView: React.FC = () => {
   const [pgBusy, setPgBusy] = useState(false);
   const [pgFeedback, setPgFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // In-App Server Backend API Port Management State
+  const [customApiPortInput, setCustomApiPortInput] = useState<string>(() =>
+    String(serverInfo?.configuredPort || serverInfo?.port || 3000)
+  );
+  const [portBusy, setPortBusy] = useState(false);
+  const [portFeedback, setPortFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    shareUrls?: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    const livePort = serverInfo?.configuredPort || serverInfo?.port;
+    if (livePort) {
+      setCustomApiPortInput(String(livePort));
+    }
+  }, [serverInfo?.configuredPort, serverInfo?.port]);
+
+  // Detect whether this browser/app instance is running directly on the Server host vs a Client terminal
+  const isCurrentDeviceServerHost = (() => {
+    try {
+      const winAny = window as any;
+      if (winAny.__ANBARMEH_ELECTRON__?.edition === 'client') return false;
+      if (winAny.__ANBARMEH_ELECTRON__?.edition === 'server') return true;
+      if (localStorage.getItem('electro_stock_db_v1_node_mode') === 'client') return false;
+      const host = window.location.hostname;
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === 'tauri.localhost';
+    } catch {
+      return false;
+    }
+  })();
+
+  // GitHub 1-Click Auto-Update State (Server-Only Configuration, Zero-Data-Loss)
+  const [githubRepoInput, setGithubRepoInput] = useState<string>('');
+  const [githubBranchInput, setGithubBranchInput] = useState<string>('');
+  const [githubTokenInput, setGithubTokenInput] = useState<string>('');
+  const [githubSavingRepo, setGithubSavingRepo] = useState(false);
+  const [githubUpdateStatus, setGithubUpdateStatus] = useState<{
+    currentAppVersion: string;
+    githubRepo?: string;
+    githubBranch?: string;
+    installedCommitSha?: string | null;
+    canBuildFromSource?: boolean;
+    hasEnvToken: boolean;
+    dataDir: string;
+    hasOverrideBundle: boolean;
+    canRollbackBundle: boolean;
+    lastGitHubUpdate?: {
+      updatedAt: string;
+      fromVersion: string;
+      toVersion: string;
+      tagName: string;
+      strategy: string;
+      branch?: string;
+      commitSha?: string | null;
+      backupFile?: string | null;
+    } | null;
+    latestAvailableUpdate?: {
+      tagName: string;
+      version: string;
+      hasUpdate: boolean;
+      checkedAt: string;
+    } | null;
+  } | null>(null);
+  const [githubReleaseCheck, setGithubReleaseCheck] = useState<{
+    repo: string;
+    branch: string;
+    currentVersion: string;
+    installedCommitSha?: string | null;
+    canBuildFromSource?: boolean;
+    hasUpdate: boolean;
+    latestRelease: {
+      tagName: string;
+      version: string;
+      name: string;
+      body: string;
+      publishedAt: string;
+      htmlUrl: string;
+      hotBundleAsset?: { name: string; sizeFormatted: string } | null;
+      windowsInstallerAsset?: { name: string; sizeFormatted: string } | null;
+      recommendedStrategy: 'hot_bundle' | 'windows_installer' | null;
+    } | null;
+    latestCommit?: {
+      branch: string;
+      sha: string;
+      shortSha: string;
+      message: string;
+      authorName: string;
+      committedAt: string;
+      htmlUrl: string;
+      hasNewCommit: boolean;
+    } | null;
+  } | null>(null);
+  const [githubChecking, setGithubChecking] = useState(false);
+  const [githubApplying, setGithubApplying] = useState(false);
+  const [githubFeedback, setGithubFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const fetchGitHubUpdateStatus = useCallback(async () => {
+    try {
+      const res = await fetch(getApiUrl('/api/system/github-update/status'));
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success) {
+          setGithubUpdateStatus(data);
+          if (data.githubRepo) {
+            setGithubRepoInput((prev) => prev || data.githubRepo);
+          }
+          if (data.githubBranch) {
+            setGithubBranchInput((prev) => prev || data.githubBranch);
+          }
+        }
+      }
+    } catch {}
+  }, [getApiUrl]);
 
   const fetchDatabaseStatus = useCallback(async () => {
     try {
@@ -113,7 +231,8 @@ export const BackupView: React.FC = () => {
   useEffect(() => {
     fetchServerDiskBackups();
     fetchDatabaseStatus();
-  }, [fetchServerDiskBackups, fetchDatabaseStatus, backupHistory]);
+    fetchGitHubUpdateStatus();
+  }, [fetchServerDiskBackups, fetchDatabaseStatus, fetchGitHubUpdateStatus, backupHistory]);
 
   const triggerHiddenDownload = (url: string) => {
     const iframe = document.createElement('iframe');
@@ -131,11 +250,19 @@ export const BackupView: React.FC = () => {
     triggerHiddenDownload(getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`));
   };
 
-  const handleExportSqlDump = (dialect: 'postgresql' | 'sqlite') => {
-    triggerHiddenDownload(getApiUrl(`/api/backups/export-sql?dialect=${dialect}`));
+  const handleExportSqlDump = (dialect: 'postgresql' | 'sqlite', compressed = true) => {
+    const params = new URLSearchParams({
+      dialect,
+      compressed: compressed ? 'true' : 'false',
+      includeChats: includeChats ? 'true' : 'false',
+      includeAttachments: includeAttachments ? 'true' : 'false',
+    });
+    triggerHiddenDownload(getApiUrl(`/api/backups/export-sql?${params.toString()}`));
     setActionAlert({
       type: 'success',
-      text: `درحال دریافت فایل خروجی استاندارد SQL (${dialect === 'postgresql' ? 'سازگار با PostgreSQL 14+' : 'سازگار با SQLite 3'})...`,
+      text: compressed
+        ? `درحال دانلود بکاپ کامل و فشرده SQL (${dialect === 'postgresql' ? 'PostgreSQL 14+' : 'SQLite 3'} — فرمت .sql.gz با فشرده‌سازی سطح ۹ و کاهش ۸۸ تا ۹۵ درصدی حجم)...`
+        : `درحال دریافت فایل خروجی خام SQL (${dialect === 'postgresql' ? 'سازگار با PostgreSQL 14+' : 'سازگار با SQLite 3'})...`,
     });
   };
 
@@ -238,6 +365,284 @@ export const BackupView: React.FC = () => {
       setPgFeedback({ type: 'error', text: 'خطا در تغییر موتور پایگاه داده.' });
     } finally {
       setPgBusy(false);
+    }
+  };
+
+  const handleChangeServerPort = async () => {
+    const portNum = parseInt(customApiPortInput.trim(), 10);
+    if (!portNum || isNaN(portNum) || portNum < 1024 || portNum > 65535) {
+      setPortFeedback({
+        type: 'error',
+        text: 'شماره پورت باید عددی معتبر بین 1024 تا 65535 باشد (مثلاً 3000، 4500 یا 8080).',
+      });
+      return;
+    }
+    if (portNum === 5432 || portNum === 5439) {
+      setPortFeedback({
+        type: 'error',
+        text: 'پورت‌های 5432 و 5439 جهت ایزولاسیون داخلی دیتابیس PostgreSQL رزرو هستند و نمی‌توانند پورت Backend API باشند.',
+      });
+      return;
+    }
+
+    setPortBusy(true);
+    setPortFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/system/configure-port'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port: portNum }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        try {
+          localStorage.setItem('electro_stock_db_v1_server_port', String(portNum));
+        } catch {}
+
+        // Trigger Windows Firewall opening for the new port automatically
+        fetch(getApiUrl('/api/system/open-firewall'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ port: portNum }),
+        }).catch(() => {});
+
+        setPortFeedback({
+          type: 'success',
+          text:
+            json.message ||
+            `پورت سرویس سرور مرکزی با موفقیت روی ${portNum} تغییر یافت و ذخیره شد.`,
+          shareUrls: Array.isArray(json.shareUrls) ? json.shareUrls : undefined,
+        });
+
+        // If inside Electron Server Edition, switch main window & tray cleanly onto the new port
+        const winAny = window as any;
+        if (winAny.__ANBARMEH_ELECTRON__?.edition === 'server' && typeof winAny.__ANBARMEH_ELECTRON__.applyNewPort === 'function') {
+          setTimeout(() => {
+            void winAny.__ANBARMEH_ELECTRON__.applyNewPort(portNum);
+          }, 900);
+        } else {
+          await forceSyncWithServer();
+        }
+      } else {
+        setPortFeedback({
+          type: 'error',
+          text: json?.error || `امکان تغییر پورت سرور به ${portNum} وجود ندارد.`,
+        });
+      }
+    } catch {
+      setPortFeedback({
+        type: 'error',
+        text: 'خطا در برقراری ارتباط با سرور جهت تغییر پورت.',
+      });
+    } finally {
+      setPortBusy(false);
+    }
+  };
+
+  const handleOpenServerFirewall = async () => {
+    const portNum = parseInt(customApiPortInput.trim(), 10) || serverInfo?.configuredPort || serverInfo?.port || 3000;
+    setPortBusy(true);
+    try {
+      const res = await fetch(getApiUrl('/api/system/open-firewall'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port: portNum }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        setPortFeedback({
+          type: 'success',
+          text: json.message || `درخواست بازگشایی پورت ${portNum} در فایروال ویندوز ارسال شد.`,
+        });
+      } else {
+        setPortFeedback({
+          type: 'error',
+          text: json?.error || 'خطا در بازگشایی پورت فایروال.',
+        });
+      }
+    } catch {
+      setPortFeedback({ type: 'error', text: 'خطا در ارتباط با سرور جهت تنظیم فایروال.' });
+    } finally {
+      setPortBusy(false);
+    }
+  };
+
+  const handleSaveGitHubRepo = async () => {
+    setGithubSavingRepo(true);
+    setGithubFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/system/github-update/config'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo: githubRepoInput.trim(),
+          branch: githubBranchInput.trim() || 'main',
+          requestedByUserId: currentUser?.id,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        if (typeof json.githubRepo === 'string') {
+          setGithubRepoInput(json.githubRepo);
+        }
+        if (typeof json.githubBranch === 'string') {
+          setGithubBranchInput(json.githubBranch);
+        }
+        setGithubReleaseCheck(null);
+        await fetchGitHubUpdateStatus();
+        setGithubFeedback({
+          type: 'success',
+          text: json.message || 'لینک مخزن گیت‌هاب سرور با موفقیت ذخیره شد.',
+        });
+      } else {
+        setGithubFeedback({
+          type: 'error',
+          text: json?.error || 'خطا در ذخیره لینک مخزن گیت‌هاب.',
+        });
+      }
+    } catch {
+      setGithubFeedback({ type: 'error', text: 'خطا در ارتباط با سرور جهت ذخیره لینک مخزن.' });
+    } finally {
+      setGithubSavingRepo(false);
+    }
+  };
+
+  const handleCheckGitHubUpdates = async () => {
+    if (!githubRepoInput.trim()) {
+      setGithubFeedback({ type: 'error', text: 'لطفاً آدرس مخزن گیت‌هاب را وارد کنید (مثلاً username/anbarmeh-erp).' });
+      return;
+    }
+    setGithubChecking(true);
+    setGithubFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/system/github-update/check'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo: githubRepoInput.trim(),
+          branch: githubBranchInput.trim() || 'main',
+          token: githubTokenInput.trim() || undefined,
+          saveRepo: true,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        setGithubReleaseCheck(json);
+        if (json.repo) setGithubRepoInput(json.repo);
+        if (json.branch) setGithubBranchInput(json.branch);
+        await fetchGitHubUpdateStatus();
+        const latestLabel = json.latestCommit
+          ? `برنچ ${json.latestCommit.branch} (${json.latestCommit.shortSha})`
+          : json.latestRelease?.tagName || `v${json.currentVersion}`;
+        setGithubFeedback({
+          type: 'success',
+          text: json.hasUpdate
+            ? `تغییرات جدید در گیت‌هاب یافت شد (${latestLabel}) و آماده اعمال داخل الکترون است.`
+            : `نرم‌افزار شما روی آخرین وضعیت (${latestLabel}) به‌روز است.`,
+        });
+      } else {
+        setGithubReleaseCheck(null);
+        setGithubFeedback({ type: 'error', text: json?.error || 'خطا در بررسی نسخه جدید از گیت‌هاب.' });
+      }
+    } catch {
+      setGithubFeedback({ type: 'error', text: 'خطا در ارتباط با سرور جهت بررسی گیت‌هاب.' });
+    } finally {
+      setGithubChecking(false);
+    }
+  };
+
+  const handleApplyGitHubUpdate = async (
+    preferredStrategy?: 'hot_bundle' | 'windows_installer' | 'source_branch'
+  ) => {
+    if (!githubRepoInput.trim()) return;
+    setGithubApplying(true);
+    setGithubFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/system/github-update/apply'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo: githubRepoInput.trim(),
+          branch: githubBranchInput.trim() || 'main',
+          strategy: preferredStrategy,
+          token: githubTokenInput.trim() || undefined,
+          requestedByUserId: currentUser?.id,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        setGithubFeedback({ type: 'error', text: json?.error || 'خطا در دانلود یا نصب بروزرسانی از گیت‌هاب.' });
+        return;
+      }
+
+      setGithubTokenInput('');
+      await fetchGitHubUpdateStatus();
+      await fetchServerDiskBackups();
+
+      const elBridge = (window as any).__ANBARMEH_ELECTRON__;
+      if (json.strategy === 'hot_bundle' || json.strategy === 'source_branch') {
+        if (elBridge?.edition === 'server' && typeof elBridge.applyHotBundleRestart === 'function') {
+          setGithubFeedback({
+            type: 'success',
+            text: `${json.message} در حال بارگذاری مجدد خودکار برنامه...`,
+          });
+          setTimeout(() => {
+            void elBridge.applyHotBundleRestart();
+          }, 900);
+        } else {
+          setGithubFeedback({
+            type: 'success',
+            text: `${json.message} (نسخه جدید در مسیر updates/server.cjs آماده شد و در ری‌استارت بعدی سرویس اجرا می‌شود).`,
+          });
+        }
+      } else if (json.strategy === 'windows_installer') {
+        if (elBridge?.edition === 'server' && typeof elBridge.launchInstallerUpgrade === 'function') {
+          setGithubFeedback({
+            type: 'success',
+            text: json.message,
+          });
+          setTimeout(() => {
+            void elBridge.launchInstallerUpgrade(json.stagedPath);
+          }, 900);
+        } else {
+          setGithubFeedback({
+            type: 'success',
+            text: `فایل نصاب جدید در مسیر سرور ذخیره شد: ${json.stagedPath}`,
+          });
+        }
+      }
+    } catch {
+      setGithubFeedback({ type: 'error', text: 'خطا در ارتباط با سرور هنگام نصب بروزرسانی.' });
+    } finally {
+      setGithubApplying(false);
+    }
+  };
+
+  const handleRollbackGitHubUpdate = async () => {
+    setGithubApplying(true);
+    setGithubFeedback(null);
+    try {
+      const res = await fetch(getApiUrl('/api/system/github-update/rollback'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestedByUserId: currentUser?.id }),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.success) {
+        const elBridge = (window as any).__ANBARMEH_ELECTRON__;
+        setGithubFeedback({ type: 'success', text: json.message });
+        if (elBridge?.edition === 'server' && typeof elBridge.applyHotBundleRestart === 'function') {
+          setTimeout(() => {
+            void elBridge.applyHotBundleRestart();
+          }, 900);
+        }
+      } else {
+        setGithubFeedback({ type: 'error', text: json?.error || 'امکان بازگشت به نسخه قبلی وجود ندارد.' });
+      }
+    } catch {
+      setGithubFeedback({ type: 'error', text: 'خطا در ارتباط با سرور هنگام بازگشت نسخه.' });
+    } finally {
+      setGithubApplying(false);
     }
   };
 
@@ -644,30 +1049,53 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
     downloadFile(fixContent, 'fix-502-bad-gateway.sh', 'application/x-sh');
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleCreateAndDownloadSqlBackup = async () => {
+    setIsCreatingSqlBackup(true);
+    setActionAlert(null);
+    try {
+      const result = await exportDatabaseSQL('Manual', { includeChats, includeAttachments });
+      await fetchServerDiskBackups();
+      if (result.success) {
+        setActionAlert({
+          type: 'success',
+          text: `بکاپ کامل و فشرده SQL («${result.fileName}» — حجم ${result.sizeKb ?? 1} KB) روی دیسک سرور ذخیره و دانلود شد.`,
+        });
+      } else {
+        setActionAlert({
+          type: 'error',
+          text: result.error || 'خطا در تهیه فایل پشتیبان SQL.',
+        });
+      }
+    } finally {
+      setIsCreatingSqlBackup(false);
+    }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const content = event.target?.result as string;
-      if (content) {
-        const success = importDatabaseJSON(content);
-        if (success) {
-          setUploadStatus({
-            type: 'success',
-            message: t('restoreSuccessMsg', 'داده‌های سیستم با موفقیت بازیابی و اعمال شدند.')
-          });
-        } else {
-          setUploadStatus({
-            type: 'error',
-            message: t('restoreErrorMsg', 'فایل انتخاب‌شده ساختار معتبر JSON داده‌های سامانه را ندارد.')
-          });
-        }
+    setIsUploadingRestore(true);
+    setUploadStatus({ type: null, message: '' });
+    try {
+      const result = await restoreDatabaseFromSqlFile(file);
+      if (result.success) {
+        setUploadStatus({
+          type: 'success',
+          message: result.message || 'پایگاه داده با موفقیت کامل از فایل SQL بازیابی و همگام‌سازی شد.',
+        });
+        await fetchServerDiskBackups();
+        await fetchDatabaseStatus();
+      } else {
+        setUploadStatus({
+          type: 'error',
+          message: result.message || 'فایل انتخاب‌شده ساختار معتبر بکاپ SQL (.sql.gz / .sql) سامانه را ندارد.',
+        });
       }
-    };
-    reader.readAsText(file);
-    if (fileInputRef.current) fileInputRef.current.value = '';
+    } finally {
+      setIsUploadingRestore(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const handleExecuteModalAction = async () => {
@@ -1071,17 +1499,394 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
               <div className="p-4 bg-slate-50 border border-slate-200/80 rounded-xl">
                 <div className="text-xs text-slate-500 font-bold mb-1 flex items-center gap-1.5">
                   <Globe className="w-4 h-4 text-indigo-500" />
-                  پورت شبکه سرویس:
+                  پورت شبکه Backend API:
                 </div>
                 <div className="text-sm font-black text-slate-900">
-                  Port {serverInfo?.port || serverInfo?.configuredPort || 3000} (0.0.0.0)
+                  Port {serverInfo?.configuredPort || serverInfo?.port || 3000} (0.0.0.0)
                 </div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
-                  قابل دسترسی از تمام رایانه‌ها و موبایل‌های شبکه
+                  قابل تغییر در هر زمان از کادر زیر
                 </div>
               </div>
             </div>
+
+            {/* Live Server Backend API Port Configuration Panel */}
+            <div className="pt-4 border-t border-slate-100 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h5 className="text-xs font-black text-slate-900 flex items-center gap-1.5">
+                    <Network className="w-4 h-4 text-indigo-600" />
+                    <span>تغییر پورت دلخواه سرویس سرور مرکزی (Backend API Port)</span>
+                  </h5>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    پورت اتصال کلاینت‌های ویندوز، وب و موبایل را هر زمان می‌توانید تغییر دهید (پورت PostgreSQL روی 127.0.0.1 کاملاً ایزوله می‌ماند).
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={customApiPortInput}
+                    onChange={(e) => setCustomApiPortInput(e.target.value)}
+                    placeholder="مثلاً 4500"
+                    className="w-28 px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 dir-ltr text-center focus:outline-none focus:bg-white focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={portBusy}
+                    onClick={handleChangeServerPort}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{portBusy ? 'در حال اعمال...' : 'ذخیره و تغییر فوری پورت'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={portBusy}
+                    onClick={handleOpenServerFirewall}
+                    className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
+                    title="بازگشایی فقط همین پورت Backend API در فایروال ویندوز"
+                  >
+                    <Shield className="w-3.5 h-3.5" />
+                    <span>باز کردن فایروال پورت</span>
+                  </button>
+                </div>
+              </div>
+
+              {portFeedback && (
+                <div className={`p-3 rounded-xl text-xs border space-y-1.5 ${
+                  portFeedback.type === 'success'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                }`}>
+                  <div className="flex items-center gap-2 font-semibold">
+                    {portFeedback.type === 'success'
+                      ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      : <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />}
+                    <span>{portFeedback.text}</span>
+                  </div>
+                  {portFeedback.shareUrls && portFeedback.shareUrls.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <span className="text-[11px] font-bold">آدرس جدید برای کلاینت‌ها:</span>
+                      {portFeedback.shareUrls.map((u) => (
+                        <button
+                          key={u}
+                          type="button"
+                          onClick={() => handleCopy(u, `port-url-${u}`)}
+                          className="px-2.5 py-1 bg-white border border-emerald-300 rounded-lg font-mono text-[11px] text-emerald-900 hover:bg-emerald-100 flex items-center gap-1.5 cursor-pointer dir-ltr"
+                        >
+                          <span>{u}</span>
+                          {copiedKey === `port-url-${u}` ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
+
+          {/* Server-Only 1-Click GitHub Auto-Update OR Client Notification-Only Card */}
+          {isCurrentDeviceServerHost ? (
+            <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-slate-900 text-white flex items-center justify-center shrink-0">
+                    <RefreshCw className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="text-base font-black text-slate-900">
+                        بروزرسانی و ارتقای خودکار سرور از گیت‌هاب (فقط روی سرور)
+                      </h4>
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        نسخه فعلی سرور: v{githubUpdateStatus?.currentAppVersion || serverInfo?.appVersion || '1.0.0'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      مخصوص نسخه سرور: لینک مخزن گیت‌هاب همیشه قابل تغییر است و پیش از نصب آپدیت، بکاپ کامل <span className="font-mono">.sql.gz</span> در سیستم و ربات‌های تلگرام/بله ارسال می‌شود.
+                    </p>
+                  </div>
+                </div>
+
+                {githubUpdateStatus?.canRollbackBundle && (
+                  <button
+                    type="button"
+                    disabled={githubApplying}
+                    onClick={handleRollbackGitHubUpdate}
+                    className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all disabled:opacity-50 self-start sm:self-auto"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>بازگشت به نسخه قبلی (Rollback)</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Database Preservation Guarantee Banner */}
+              <div className="p-3.5 rounded-xl bg-emerald-50/80 border border-emerald-200 text-xs text-emerald-950 space-y-1">
+                <div className="font-bold flex items-center gap-1.5 text-emerald-900">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>تضمین امنیت کامل داده‌ها، بکاپ‌ها و ارسال خودکار به ربات‌ها قبل از آپدیت:</span>
+                </div>
+                <p className="text-[11px] text-emerald-900 leading-relaxed">
+                  دیتابیس PostgreSQL و آرشیو بکاپ‌ها در مسیر جداگانه <span className="font-mono font-bold dir-ltr inline-block">{githubUpdateStatus?.dataDir || '%APPDATA%\\AnbarMeh Enterprise Server\\data'}</span> قرار دارند و در هیچ آپدیتی پاک نمی‌شوند. هنگام زدن دکمه بروزرسانی، ابتدا بکاپ فشرده <span className="font-mono font-bold">.sql.gz</span> روی سرور ذخیره و به بات‌های تلگرام/بله ارسال می‌شود، سپس نسخه جدید اعمال می‌گردد. کلاینت‌ها نیز فقط پیام آماده بودن آپدیت را دریافت می‌کنند.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                <div className="md:col-span-4">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    لینک / مخزن گیت‌هاب (قابل تغییر در هر زمان)
+                  </label>
+                  <input
+                    type="text"
+                    value={githubRepoInput}
+                    onChange={(e) => setGithubRepoInput(e.target.value)}
+                    placeholder="https://github.com/username/repo یا username/repo"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    برنچ گیت‌هاب (Branch)
+                  </label>
+                  <input
+                    type="text"
+                    value={githubBranchInput}
+                    onChange={(e) => setGithubBranchInput(e.target.value)}
+                    placeholder="main"
+                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    توکن {githubUpdateStatus?.hasEnvToken ? '(تنظیم‌شده روی سرور)' : '(Private)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={githubTokenInput}
+                    onChange={(e) => setGithubTokenInput(e.target.value)}
+                    placeholder="ghp_... (اختیاری)"
+                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="md:col-span-2">
+                  <button
+                    type="button"
+                    disabled={githubSavingRepo || githubChecking || githubApplying}
+                    onClick={handleSaveGitHubRepo}
+                    className="w-full px-3 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 disabled:opacity-50 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>{githubSavingRepo ? 'ذخیره...' : 'ذخیره لینک'}</span>
+                  </button>
+                </div>
+
+                <div className="md:col-span-2">
+                  <button
+                    type="button"
+                    disabled={githubChecking || githubApplying}
+                    onClick={handleCheckGitHubUpdates}
+                    className="w-full px-3 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${githubChecking ? 'animate-spin' : ''}`} />
+                    <span>{githubChecking ? 'بررسی...' : 'بررسی آپدیت'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {githubFeedback && (
+                <div className={`p-3.5 rounded-xl border text-xs font-bold flex items-center gap-2 ${
+                  githubFeedback.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}>
+                  {githubFeedback.type === 'success'
+                    ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    : <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />}
+                  <span>{githubFeedback.text}</span>
+                </div>
+              )}
+
+              {githubReleaseCheck && (
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-black text-slate-900">
+                        {githubReleaseCheck.latestRelease?.name ||
+                          githubReleaseCheck.latestRelease?.tagName ||
+                          `کدهای برنچ ${githubReleaseCheck.branch}`}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                        githubReleaseCheck.hasUpdate
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                          : 'bg-slate-200 text-slate-700 border-slate-300'
+                      }`}>
+                        {githubReleaseCheck.hasUpdate ? 'آپدیت جدید موجود است' : 'هم‌نسخه / به‌روز'}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-slate-500 font-mono">
+                      {(githubReleaseCheck.latestCommit?.committedAt || githubReleaseCheck.latestRelease?.publishedAt)
+                        ? new Date(
+                            githubReleaseCheck.latestCommit?.committedAt ||
+                              githubReleaseCheck.latestRelease?.publishedAt ||
+                              ''
+                          ).toLocaleString('fa-IR')
+                        : ''}
+                    </span>
+                  </div>
+
+                  {githubReleaseCheck.latestCommit && (
+                    <div className="p-3 bg-white border border-indigo-100 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono font-bold text-[11px]">
+                            {githubReleaseCheck.latestCommit.branch} @ {githubReleaseCheck.latestCommit.shortSha}
+                          </span>
+                          <span className="font-bold text-slate-900">
+                            {githubReleaseCheck.latestCommit.message || 'آخرین کامیت گیت‌هاب'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          ثبت‌کننده: {githubReleaseCheck.latestCommit.authorName}
+                          {githubReleaseCheck.installedCommitSha
+                            ? ` | کامیت فعلی سرور: ${githubReleaseCheck.installedCommitSha.slice(0, 7)}`
+                            : ''}
+                        </div>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                        githubReleaseCheck.latestCommit.hasNewCommit
+                          ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                          : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      }`}>
+                        {githubReleaseCheck.latestCommit.hasNewCommit ? 'کامیت جدید آماده اجرا' : 'مطابق با سرور'}
+                      </span>
+                    </div>
+                  )}
+
+                  {githubReleaseCheck.latestRelease?.body && (
+                    <pre className="p-3 bg-white border border-slate-200 rounded-xl text-[11px] text-slate-700 whitespace-pre-wrap max-h-36 overflow-y-auto font-vazir">
+                      {githubReleaseCheck.latestRelease.body}
+                    </pre>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {githubReleaseCheck.latestRelease?.hotBundleAsset && (
+                      <button
+                        type="button"
+                        disabled={githubApplying}
+                        onClick={() => handleApplyGitHubUpdate('hot_bundle')}
+                        className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-all shadow-xs"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        <span>
+                          {githubApplying
+                            ? 'در حال بکاپ‌گیری و اعمال آپدیت...'
+                            : `بکاپ + آپدیت ۲ ثانیه‌ای از بیلد آماده گیت‌هاب (${githubReleaseCheck.latestRelease.hotBundleAsset.sizeFormatted})`}
+                        </span>
+                      </button>
+                    )}
+
+                    {githubReleaseCheck.canBuildFromSource && githubReleaseCheck.latestCommit && (
+                      <button
+                        type="button"
+                        disabled={githubApplying}
+                        onClick={() => handleApplyGitHubUpdate('source_branch')}
+                        className="px-4 py-2.5 bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-all shadow-xs"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${githubApplying ? 'animate-spin' : ''}`} />
+                        <span>
+                          {githubApplying
+                            ? 'در حال بکاپ، دریافت کدها و کامپایل داخل الکترون...'
+                            : `بکاپ + دریافت مستقیم کد برنچ ${githubReleaseCheck.latestCommit.branch} و اجرای فوری در الکترون`}
+                        </span>
+                      </button>
+                    )}
+
+                    {githubReleaseCheck.latestRelease?.windowsInstallerAsset && (
+                      <button
+                        type="button"
+                        disabled={githubApplying}
+                        onClick={() => handleApplyGitHubUpdate('windows_installer')}
+                        className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-all shadow-xs"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>
+                          {githubApplying
+                            ? 'در حال بکاپ‌گیری و دانلود نصاب...'
+                            : `بکاپ + آپدیت کامل با Setup ویندوز (${githubReleaseCheck.latestRelease.windowsInstallerAsset.sizeFormatted})`}
+                        </span>
+                      </button>
+                    )}
+
+                    {!githubReleaseCheck.latestRelease?.hotBundleAsset &&
+                      !githubReleaseCheck.latestRelease?.windowsInstallerAsset &&
+                      !(githubReleaseCheck.canBuildFromSource && githubReleaseCheck.latestCommit) && (
+                        <span className="text-xs font-semibold text-amber-700">
+                          برای آپدیت فوری روی این سیستم یا Node.js/npm نصب باشد و یا فایل{' '}
+                          <span className="font-mono">.github/workflows/release-server-update.yml</span> بیلد{' '}
+                          <span className="font-mono">live-latest</span> را روی گیت‌هاب آماده کرده باشد.
+                        </span>
+                      )}
+                  </div>
+                </div>
+              )}
+
+              {githubUpdateStatus?.lastGitHubUpdate && (
+                <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-3 pt-1 border-t border-slate-100">
+                  <span>
+                    آخرین عملیات آپدیت: <strong>{githubUpdateStatus.lastGitHubUpdate.tagName}</strong> ({githubUpdateStatus.lastGitHubUpdate.updatedAt})
+                  </span>
+                  {githubUpdateStatus.lastGitHubUpdate.backupFile && (
+                    <span className="font-mono text-emerald-700">
+                      بکاپ قبل از آپدیت: {githubUpdateStatus.lastGitHubUpdate.backupFile}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-700 flex items-center justify-center shrink-0">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="text-sm font-black text-slate-900">
+                      وضعیت نسخه و بروزرسانی کلاینت
+                    </h4>
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                      v{githubUpdateStatus?.currentAppVersion || serverInfo?.appVersion || '1.0.0'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    تنظیمات و اجرای بروزرسانی گیت‌هاب منحصراً روی سرور مرکزی انجام می‌شود؛ کلاینت‌ها پس از ارتقای سرور تنها با یک بار رفرش به‌صورت خودکار به‌روز می‌شوند.
+                  </p>
+                  {githubUpdateStatus?.latestAvailableUpdate?.hasUpdate && (
+                    <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        نسخه جدید {githubUpdateStatus.latestAvailableUpdate.tagName} برای سرور مرکزی در دسترس است.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 self-start sm:self-auto"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>بارگذاری مجدد کلاینت</span>
+              </button>
+            </div>
+          )}
 
           {/* Enterprise PostgreSQL Heavy-Scale Database Configuration & Migration Card */}
           <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-2xs space-y-5">
@@ -1387,8 +2192,8 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                   <Download className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">{t('manualBackup', 'پشتیبان‌گیری دستی')}</h3>
-                  <p className="text-xs text-slate-500">استخراج فوری تمام اطلاعات سامانه، کالاها، پروژه‌ها و مستندات در قالب یک فایل JSON جامع</p>
+                  <h3 className="text-sm font-bold text-slate-900">{t('manualBackup', 'پشتیبان‌گیری کامل SQL (.sql.gz)')}</h3>
+                  <p className="text-xs text-slate-500">استخراج کامل تمامی جداول سامانه در قالب فایل استاندارد SQL فشرده (Gzip سطح ۹ — تا ۹۵٪ کم‌حجم‌تر و سازگار با PostgreSQL)</p>
                 </div>
               </div>
 
@@ -1403,7 +2208,7 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
               <div className="border-t border-slate-100 pt-3.5 space-y-3 bg-indigo-50/20 -mx-5 px-5 py-3 border-b">
                 <div className="text-xs font-bold text-slate-700 flex items-center gap-1.5 mb-1">
                   <span className="text-indigo-600">⚙️</span>
-                  <span>فیلترهای حریم‌خصوصی و محتوای چت:</span>
+                  <span>فیلترهای بهینه‌سازی حجم بکاپ SQL:</span>
                 </div>
                 
                 {/* Checkbox 1: Include Chats */}
@@ -1424,7 +2229,7 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                       شامل تاریخچه پیام‌ها و گفتگوها (Chats)
                     </span>
                     <p className="text-[10px] text-slate-500 leading-normal">
-                      اگر مایلید گفتگوهای کانال‌ها و پیام‌های پیام‌رسان داخلی نیز در فایل ذخیره شود، این گزینه را فعال کنید.
+                      ذخیره متن گفتگوهای کانال‌ها و پیام‌رسان داخلی در فایل SQL (حجم بسیار ناچیز پس از فشرده‌سازی).
                     </p>
                   </div>
                 </label>
@@ -1440,35 +2245,38 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                   />
                   <div className="space-y-0.5 select-none">
                     <span className="text-xs font-semibold text-slate-800 group-hover:text-indigo-600 transition-colors">
-                      شامل فایل‌ها و پیوست‌های داخل گفتگو (Attachments)
+                      شامل فایل‌ها و پیوست‌های حجیم چت (Attachments — اختیاری)
                     </span>
                     <p className="text-[10px] text-slate-500 leading-normal">
-                      شامل ارجاعات، فایل‌ها و پیوست‌های سیستمی رد و بدل شده در چت‌ها.
+                      برای کم‌حجم ماندن بکاپ SQL در طولانی‌مدت، پیش‌فرض غیرفعال است.
                     </p>
                   </div>
                 </label>
               </div>
 
               <button
-                onClick={() => {
-                  exportDatabaseJSON('Manual', { includeChats, includeAttachments });
-                  setTimeout(fetchServerDiskBackups, 600);
-                }}
-                className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-2xs cursor-pointer"
+                type="button"
+                disabled={isCreatingSqlBackup}
+                onClick={handleCreateAndDownloadSqlBackup}
+                className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-2xs cursor-pointer"
               >
-                <Download className="w-4 h-4" />
-                {t('downloadBackup', 'دانلود فایل پشتیبان (JSON) + ذخیره در دیسک سرور')}
+                <Database className="w-4 h-4 shrink-0" />
+                <span>
+                  {isCreatingSqlBackup
+                    ? 'درحال تولید و فشرده‌سازی بکاپ SQL...'
+                    : 'تهیه بکاپ کامل SQL فشرده (.sql.gz) + ذخیره در سرور'}
+                </span>
               </button>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => handleExportSqlDump('postgresql')}
-                  className="py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold rounded-xl text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-                  title="تولید فایل استاندارد SQL Dump شامل CREATE TABLE و INSERT برای ایمپورت مستقیم در PostgreSQL / pgAdmin / DBeaver"
+                  onClick={() => handleExportSqlDump('postgresql', false)}
+                  className="py-2 px-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold rounded-xl text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  title="دانلود نسخه متنی خام SQL بدون فشرده‌سازی جهت باز کردن مستقیم در pgAdmin یا DBeaver"
                 >
-                  <Database className="w-3.5 h-3.5" />
-                  <span>خروجی استاندارد SQL (.sql)</span>
+                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                  <span>خروجی SQL خام (.sql)</span>
                 </button>
                 <button
                   type="button"
@@ -1476,7 +2284,7 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                   className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 font-bold rounded-xl text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
                   title="دانلود مستقیم فایل باینری پایگاه داده مرکزی SQLite (.sqlite)"
                 >
-                  <HardDrive className="w-3.5 h-3.5" />
+                  <HardDrive className="w-3.5 h-3.5 shrink-0" />
                   <span>دانلود دیتابیس SQLite (.sqlite)</span>
                 </button>
               </div>
@@ -1489,8 +2297,8 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                   <Upload className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">{t('restoreBackup', 'بازیابی داده‌های پایگاه داده')}</h3>
-                  <p className="text-xs text-slate-500">بارگذاری فایل پشتیبان JSON و جایگزینی کامل اطلاعات سیستم</p>
+                  <h3 className="text-sm font-bold text-slate-900">{t('restoreBackup', 'بازیابی پایگاه داده از فایل SQL')}</h3>
+                  <p className="text-xs text-slate-500">بارگذاری فایل پشتیبان فشرده (.sql.gz) یا خام (.sql) و جایگزینی کامل و تراکنشی تمامی جداول سیستم</p>
                 </div>
               </div>
 
@@ -1499,16 +2307,22 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                 type="file"
                 ref={fileInputRef}
                 onChange={handleFileUpload}
-                accept=".json"
+                accept=".sql,.gz,.sql.gz"
                 className="hidden"
               />
 
               <button
+                type="button"
+                disabled={isUploadingRestore}
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-2xs cursor-pointer"
+                className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-semibold rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-2xs cursor-pointer"
               >
-                <Upload className="w-4 h-4" />
-                {t('uploadBackupFile', 'بارگذاری و بازیابی فایل JSON')}
+                <Upload className="w-4 h-4 shrink-0" />
+                <span>
+                  {isUploadingRestore
+                    ? 'درحال پردازش و بازیابی فایل SQL...'
+                    : 'بارگذاری و بازیابی فایل بکاپ SQL (.sql.gz / .sql)'}
+                </span>
               </button>
 
               {uploadStatus.type && (
@@ -1531,8 +2345,8 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                 <Clock className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-sm font-bold text-slate-900">{t('autoBackupSettings', 'تنظیمات پشتیبان‌گیری خودکار')}</h3>
-                <p className="text-xs text-slate-500">تعیین فواصل زمانی منظم جهت تهیه و دانلود خودکار نسخه پشتیبان</p>
+                <h3 className="text-sm font-bold text-slate-900">{t('autoBackupSettings', 'تنظیمات پشتیبان‌گیری خودکار SQL')}</h3>
+                <p className="text-xs text-slate-500">تعیین فواصل زمانی منظم جهت تهیه خودکار فایل فشرده SQL (.sql.gz) روی دیسک سرور</p>
               </div>
             </div>
 
@@ -1553,11 +2367,11 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
               </div>
 
               <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-xl text-xs flex flex-col justify-center">
-                <span className="text-slate-500 text-[11px] mb-1">وضعیت سرویس پشتیبان خودکار:</span>
+                <span className="text-slate-500 text-[11px] mb-1">وضعیت سرویس پشتیبان خودکار SQL:</span>
                 {autoBackupIntervalHours > 0 ? (
                   <span className="text-emerald-600 font-bold flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
-                    فعال - هر {autoBackupIntervalHours} ساعت یک بار دانلود خودکار انجام می‌شود.
+                    فعال - هر {autoBackupIntervalHours} ساعت بکاپ فشرده SQL (.sql.gz) ذخیره می‌شود.
                   </span>
                 ) : (
                   <span className="text-slate-500 font-semibold">
@@ -1576,10 +2390,10 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
               </div>
               <div>
                 <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                  ارسال خودکار فایل پشتیبان به تلگرام و بله (Messenger Offsite Backup)
+                  ارسال خودکار فایل بکاپ SQL به تلگرام و بله (Messenger Offsite Backup)
                 </h4>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  ارسال مستقیم نسخه کامل دیتابیس JSON به اکانت ادمین در تلگرام و بازوبند بله جهت جلوگیری از هرگونه فقدان اطلاعات.
+                  ارسال مستقیم فایل کامل و فشرده SQL (.sql.gz) به اکانت ادمین در تلگرام و بازوبند بله جهت آرشیو مطمئن و فوق‌کم‌حجم.
                 </p>
               </div>
             </div>

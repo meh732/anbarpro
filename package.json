@@ -14,7 +14,8 @@
       "target": [
         "nsis"
       ],
-      "icon": "public/favicon.ico"
+      "icon": "public/favicon.ico",
+      "signAndEditExecutable": false
     },
     "nsis": {
       "oneClick": false,
@@ -54,8 +55,11 @@
     "prebuild": "node scripts/generate-tauri-icons.cjs && (node scripts/prebuild-backup.cjs || true)",
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --external:vite --sourcemap --outfile=dist/server.cjs && node scripts/embed-dist-into-server.cjs",
     "start": "node dist/server.cjs",
-    "electron:dev": "electron .",
-    "electron:build": "npm run build && electron-builder --win",
+    "electron:dev": "electron electron/main.cjs",
+    "electron:dev:client": "electron electron/main-client.cjs",
+    "electron:build": "node scripts/build-windows-electron.cjs server",
+    "electron:build:server": "node scripts/build-windows-electron.cjs server",
+    "electron:build:client": "node scripts/build-windows-electron.cjs client",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",

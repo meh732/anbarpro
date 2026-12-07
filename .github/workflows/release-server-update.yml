@@ -1,0 +1,70 @@
+name: Auto-Build & Release AnbarMeh Server Bundle
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.0.1 or live-latest)'
+        required: true
+        default: 'live-latest'
+
+permissions:
+  contents: write
+
+jobs:
+  build-hot-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Build standalone Server + UI bundle (server.cjs)
+        run: |
+          npm run build
+          gzip -9 -c dist/server.cjs > dist/server.cjs.gz
+          ls -lh dist/server.cjs dist/server.cjs.gz
+
+      - name: Determine Release Tag & Title
+        id: rel
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.tag_name }}" >> "$GITHUB_OUTPUT"
+            echo "title=AnbarMeh Enterprise Server ${{ github.event.inputs.tag_name }} (${SHORT_SHA})" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "title=AnbarMeh Enterprise Server ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=live-latest" >> "$GITHUB_OUTPUT"
+            echo "title=AnbarMeh Live Update (${GITHUB_REF_NAME} @ ${SHORT_SHA})" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release with compiled server.cjs & server.cjs.gz
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: ${{ steps.rel.outputs.title }}
+          prerelease: ${{ steps.rel.outputs.prerelease }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/server.cjs
+            dist/server.cjs.gz

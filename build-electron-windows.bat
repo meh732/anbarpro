@@ -48,7 +48,8 @@ if %ERRORLEVEL% NEQ 0 (
 
 echo.
 echo [4/4] ساخت فایل نصبی رسمی ویندوز (AnbarMeh Enterprise Setup .exe)...
-call npx electron-builder --win nsis
+set CSC_IDENTITY_AUTO_DISCOVERY=false
+call npx electron-builder --win nsis -c.win.signAndEditExecutable=false
 if %ERRORLEVEL% NEQ 0 (
     color 0C
     echo [ERROR] خطا در ساخت فایل نصبی Electron.

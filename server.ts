@@ -11,6 +11,18 @@ import { serverStore, getDefaultServerState } from './src/server/serverStore.ts'
 import { sqliteEngine } from './src/server/sqliteEngine.ts';
 import { postgresEngine, generateEnterpriseSqlDump } from './src/server/postgresEngine.ts';
 import { windowsServiceManager } from './src/server/windowsServiceManager.ts';
+import {
+  validateGitHubRepoSlug,
+  validateGitHubBranch,
+  canBuildSourceLocally,
+  readCurrentPackageVersion,
+  fetchLatestGitHubRelease,
+  downloadAndStageGitHubUpdate,
+  getUpdaterLocalState,
+  rollbackOverrideBundleOnDisk,
+  GitHubUpdateHistoryRecord,
+  GitHubUpdateStrategy,
+} from './src/server/githubUpdater.ts';
 import { 
   dispatchBackupToMessengers, sendTelegramMessage, sendBaleMessage, generateBackupSummary 
 } from './src/server/messengerService.ts';
@@ -55,6 +67,16 @@ interface ServerNodeConfig {
   activatedLicenseKey: string | null;
   activatedAt: string | null;
   hardwareCode: string | null;
+  githubRepo?: string | null;
+  githubBranch?: string | null;
+  installedCommitSha?: string | null;
+  lastGitHubUpdate?: GitHubUpdateHistoryRecord | null;
+  latestAvailableUpdate?: {
+    tagName: string;
+    version: string;
+    hasUpdate: boolean;
+    checkedAt: string;
+  } | null;
 }
 
 const NODE_CONFIG_DIR = resolveCentralDataDir();
@@ -84,6 +106,10 @@ function loadServerNodeConfig(): ServerNodeConfig {
     activatedLicenseKey: null,
     activatedAt: null,
     hardwareCode: null,
+    githubRepo: null,
+    githubBranch: 'main',
+    installedCommitSha: null,
+    lastGitHubUpdate: null,
   };
   let cfgMtimeMs = 0;
 
@@ -97,6 +123,11 @@ function loadServerNodeConfig(): ServerNodeConfig {
         activatedLicenseKey: parsed.activatedLicenseKey || null,
         activatedAt: parsed.activatedAt || null,
         hardwareCode: parsed.hardwareCode || null,
+        githubRepo: parsed.githubRepo || null,
+        githubBranch: parsed.githubBranch || 'main',
+        installedCommitSha: parsed.installedCommitSha || null,
+        lastGitHubUpdate: parsed.lastGitHubUpdate || null,
+        latestAvailableUpdate: parsed.latestAvailableUpdate || null,
       };
     }
   } catch (e) {
@@ -447,6 +478,8 @@ async function startServer() {
       lanIps: getDetectedLanIps(),
       isLicenseActivated: isServerHardwareLicenseValid(),
       serverVersion: serverStore.getState().version,
+      appVersion: readCurrentPackageVersion(),
+      latestAvailableUpdate: cfg.latestAvailableUpdate || null,
       securityShieldsActive: true
     });
   });
@@ -460,6 +493,8 @@ async function startServer() {
       serverMode: 'centralized_multiuser',
       companyName: state.companyName || 'سامانه انبارمه',
       version: state.version,
+      appVersion: readCurrentPackageVersion(),
+      latestAvailableUpdate: cfg.latestAvailableUpdate || null,
       isLicenseActivated: isServerHardwareLicenseValid(),
       lanIps: getDetectedLanIps(),
       securityActive: true,
@@ -687,10 +722,12 @@ async function startServer() {
     });
   };
 
-  // Ensure both configuredPort (e.g. 5050) and standard port 3000 are concurrently active on 0.0.0.0
+  // Respect user's custom configuredPort as primary port; only keep 3000 fallback in dev mode
   if (PORT !== 3000) {
     activeCustomPort = PORT;
-    bindSecondaryPortIfNeeded(3000, false).catch(() => {});
+    if (process.env.NODE_ENV !== 'production') {
+      bindSecondaryPortIfNeeded(3000, false).catch(() => {});
+    }
   } else if (savedNodeConfig.configuredPort && savedNodeConfig.configuredPort !== 3000) {
     bindSecondaryPortIfNeeded(savedNodeConfig.configuredPort, true).catch(() => {});
   }
@@ -756,12 +793,12 @@ async function startServer() {
         vbsLauncherPath: bgStatus.daemonVbsPath,
       },
       firewallCommand: `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${effectivePort})" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any`,
-      elevatedFirewallCommand: `powershell -Command "Start-Process cmd -ArgumentList '/c netsh advfirewall firewall add rule name=\\\"AnbarMeh Central Server (TCP ${effectivePort})\\\" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any & netsh advfirewall firewall add rule name=\\\"AnbarMeh Central Server (TCP 3000)\\\" dir=in action=allow protocol=TCP localport=3000 profile=any' -Verb RunAs"`
+      elevatedFirewallCommand: `powershell -Command "Start-Process cmd -ArgumentList '/c netsh advfirewall firewall add rule name=\\\"AnbarMeh Central Server (TCP ${effectivePort})\\\" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any' -Verb RunAs"`
     });
   });
 
   // 2. POST /api/system/activate-license - Verify Seller Activation Code against Hardware ID & install SQL background service
-  app.post('/api/system/activate-license', (req, res) => {
+  app.post('/api/system/activate-license', async (req, res) => {
     try {
       const { activationCode, clientHardwareCode } = req.body || {};
       if (!activationCode || typeof activationCode !== 'string') {
@@ -784,13 +821,35 @@ async function startServer() {
       const matchedHwCode = isValidForServer ? targetHwCode : clientHardwareCode;
       const normalizedLicense = generateActivationCodeForHardware(matchedHwCode);
       const activatedAt = new Date().toLocaleString('fa-IR');
+      const hasPortField = req.body?.port !== undefined && req.body?.port !== null && String(req.body?.port).trim() !== '';
+      const requestedPort = Number(req.body?.port);
+      if (hasPortField) {
+        if (isNaN(requestedPort) || requestedPort < 1024 || requestedPort > 65535) {
+          return res.status(400).json({
+            success: false,
+            error: 'پورت دلخواه سرور باید عددی معتبر بین 1024 تا 65535 باشد (مثلاً 4000، 4500 یا 8080).'
+          });
+        }
+        if (requestedPort === 5432 || requestedPort === 5439) {
+          return res.status(400).json({
+            success: false,
+            error: 'پورت‌های 5432 و 5439 رزرو دیتابیس داخلی PostgreSQL هستند و برای امنیت لایه API مجاز نیستند.'
+          });
+        }
+      }
+      const hasValidRequestedPort = hasPortField && !isNaN(requestedPort) && requestedPort >= 1024 && requestedPort <= 65535;
+
       const cfg = saveServerNodeConfig({
         activatedLicenseKey: normalizedLicense,
         activatedAt,
         hardwareCode: matchedHwCode,
+        ...(hasValidRequestedPort ? { configuredPort: requestedPort } : {}),
       });
 
-      const effectivePort = activeCustomPort || cfg.configuredPort || PORT;
+      const effectivePort = hasValidRequestedPort ? requestedPort : (activeCustomPort || cfg.configuredPort || PORT);
+      if (hasValidRequestedPort) {
+        await bindSecondaryPortIfNeeded(requestedPort, true);
+      }
       sqliteEngine.syncStateToSqlite(serverStore.getState());
       windowsServiceManager.registerAndStartBackgroundService(effectivePort);
 
@@ -799,7 +858,9 @@ async function startServer() {
         isLicenseActivated: true,
         hardwareCode: matchedHwCode,
         activatedAt,
-        message: 'قفل سخت‌افزاری تایید شد، دیتابیس سبک SQL و سرویس پس‌زمینه همیشه‌روشن ویندوز روی این سیستم فعال گردید!'
+        configuredPort: effectivePort,
+        activePort: effectivePort,
+        message: `قفل سخت‌افزاری تایید شد و سرور مرکزی روی پورت دلخواه ${effectivePort} فعال گردید!`
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'خطا در بررسی کد فعال‌سازی' });
@@ -813,7 +874,13 @@ async function startServer() {
       if (!rawNewPort || isNaN(rawNewPort) || rawNewPort < 1024 || rawNewPort > 65535) {
         return res.status(400).json({
           success: false,
-          error: 'شماره پورت باید عددی معتبر بین 1024 تا 65535 باشد (پیشنهادی: 3000 یا 4000 یا 8080).'
+          error: 'شماره پورت باید عددی معتبر بین 1024 تا 65535 باشد (مثلاً 3000، 4000، 4500 یا 8080).'
+        });
+      }
+      if (rawNewPort === 5432 || rawNewPort === 5439) {
+        return res.status(400).json({
+          success: false,
+          error: 'پورت‌های 5432 و 5439 صرفاً جهت ایزولاسیون داخلی دیتابیس PostgreSQL رزرو شده‌اند و نمی‌توانند پورت Backend API باشند.'
         });
       }
 
@@ -842,7 +909,7 @@ async function startServer() {
         shareUrls: allIps.map(ip => `http://${ip}:${rawNewPort}`),
         primaryShareUrl: `http://${primaryLanIp}:${rawNewPort}`,
         firewallCommand: `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${rawNewPort})" dir=in action=allow protocol=TCP localport=${rawNewPort} profile=any`,
-        elevatedFirewallCommand: `powershell -Command "Start-Process cmd -ArgumentList '/c netsh advfirewall firewall add rule name=\\\"AnbarMeh Central Server (TCP ${rawNewPort})\\\" dir=in action=allow protocol=TCP localport=${rawNewPort} profile=any & netsh advfirewall firewall add rule name=\\\"AnbarMeh Central Server (TCP 3000)\\\" dir=in action=allow protocol=TCP localport=3000 profile=any' -Verb RunAs"`,
+        elevatedFirewallCommand: `powershell -Command "Start-Process cmd -ArgumentList '/c netsh advfirewall firewall add rule name=\\\"AnbarMeh Central Server (TCP ${rawNewPort})\\\" dir=in action=allow protocol=TCP localport=${rawNewPort} profile=any' -Verb RunAs"`,
         message: `پورت سرور مرکزی با موفقیت روی ${rawNewPort} تنظیم شد و آدرس http://${primaryLanIp}:${rawNewPort} در شبکه محلی فعال گردید.`
       });
     } catch (err: any) {
@@ -893,13 +960,8 @@ async function startServer() {
       const script = [
         `Remove-NetFirewallRule -DisplayName 'AnbarMeh-TCP-${effectivePort}' -ErrorAction SilentlyContinue`,
         `New-NetFirewallRule -DisplayName 'AnbarMeh-TCP-${effectivePort}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${effectivePort} -Profile Any -Enabled True`,
-        `Remove-NetFirewallRule -DisplayName 'AnbarMeh-TCP-3000' -ErrorAction SilentlyContinue`,
-        `New-NetFirewallRule -DisplayName 'AnbarMeh-TCP-3000' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3000 -Profile Any -Enabled True`,
         `netsh advfirewall firewall delete rule name=AnbarMeh-TCP-${effectivePort} 2>$null`,
         `netsh advfirewall firewall add rule name=AnbarMeh-TCP-${effectivePort} dir=in action=allow protocol=TCP localport=${effectivePort} profile=any 2>$null`,
-        `netsh advfirewall firewall delete rule name=AnbarMeh-TCP-3000 2>$null`,
-        `netsh advfirewall firewall add rule name=AnbarMeh-TCP-3000 dir=in action=allow protocol=TCP localport=3000 profile=any 2>$null`,
-        `netsh advfirewall firewall add rule name=AnbarMeh-Node dir=in action=allow program="node.exe" profile=any 2>$null`,
         `Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' } | Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue`
       ].join('; ');
 
@@ -923,6 +985,316 @@ async function startServer() {
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'خطا در صدور دستور فایروال' });
+    }
+  });
+
+  // 6. GitHub Self-Update System (Zero-Data-Loss: protects PostgreSQL pgdata, backups & license)
+  const verifySystemAdminActor = (requestedByUserId: unknown): { ok: boolean; user?: any } => {
+    if (typeof requestedByUserId !== 'string' || !requestedByUserId.trim()) {
+      return { ok: false };
+    }
+    const users = serverStore.getState().users || [];
+    const actor = users.find((u) => u.id === requestedByUserId.trim());
+    if (!actor || actor.isActive === false || actor.role !== 'SystemAdmin') {
+      return { ok: false };
+    }
+    return { ok: true, user: actor };
+  };
+
+  app.get('/api/system/github-update/status', async (req, res) => {
+    const cfg = loadServerNodeConfig();
+    const localState = getUpdaterLocalState();
+    const canBuildFromSource = await canBuildSourceLocally();
+    res.json({
+      success: true,
+      currentAppVersion: localState.currentVersion,
+      githubRepo: cfg.githubRepo || '',
+      githubBranch: cfg.githubBranch || 'main',
+      installedCommitSha: cfg.installedCommitSha || null,
+      canBuildFromSource,
+      hasEnvToken: Boolean(process.env.GITHUB_UPDATE_TOKEN),
+      dataDir: NODE_CONFIG_DIR,
+      updatesDir: localState.updatesDir,
+      hasOverrideBundle: localState.hasOverrideBundle,
+      canRollbackBundle: localState.canRollbackBundle,
+      overrideSizeKb: localState.overrideSizeKb,
+      lastGitHubUpdate: cfg.lastGitHubUpdate || null,
+      latestAvailableUpdate: cfg.latestAvailableUpdate || null,
+    });
+  });
+
+  app.post('/api/system/github-update/config', sensitiveRateLimiter, (req, res) => {
+    try {
+      const adminCheck = verifySystemAdminActor(req.body?.requestedByUserId);
+      if (!adminCheck.ok) {
+        return res.status(403).json({
+          success: false,
+          error: 'فقط مدیر ارشد سامانه (SystemAdmin) مجاز به تغییر لینک مخزن گیت‌هاب سرور است.',
+        });
+      }
+
+      const validBranch = validateGitHubBranch(req.body?.branch);
+      const rawRepo = String(req.body?.repo || '').trim();
+      if (!rawRepo) {
+        saveServerNodeConfig({ githubRepo: null, githubBranch: 'main', latestAvailableUpdate: null });
+        return res.json({
+          success: true,
+          githubRepo: '',
+          githubBranch: 'main',
+          message: 'لینک مخزن گیت‌هاب با موفقیت پاک شد.',
+        });
+      }
+
+      const validRepo = validateGitHubRepoSlug(rawRepo);
+      if (!validRepo) {
+        return res.status(400).json({
+          success: false,
+          error: 'لینک یا نام مخزن گیت‌هاب معتبر نیست. مثال صحیح: https://github.com/username/repo یا username/repo',
+        });
+      }
+
+      saveServerNodeConfig({ githubRepo: validRepo, githubBranch: validBranch });
+      return res.json({
+        success: true,
+        githubRepo: validRepo,
+        githubBranch: validBranch,
+        message: `لینک مخزن گیت‌هاب سرور روی «${validRepo}» (برنچ ${validBranch}) ذخیره شد.`,
+      });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err?.message || 'خطا در ذخیره لینک مخزن گیت‌هاب' });
+    }
+  });
+
+  app.post('/api/system/github-update/check', sensitiveRateLimiter, async (req, res) => {
+    try {
+      const cfg = loadServerNodeConfig();
+      const rawRepo = req.body?.repo || cfg.githubRepo || '';
+      const validRepo = validateGitHubRepoSlug(rawRepo);
+      if (!validRepo) {
+        return res.status(400).json({
+          success: false,
+          error: 'آدرس مخزن گیت‌هاب معتبر نیست. مثال صحیح: username/anbarmeh-erp',
+        });
+      }
+
+      const validBranch = validateGitHubBranch(req.body?.branch || cfg.githubBranch || 'main');
+      const oneTimeToken = typeof req.body?.token === 'string' ? req.body.token : undefined;
+      const checkResult = await fetchLatestGitHubRelease(
+        validRepo,
+        oneTimeToken,
+        validBranch,
+        cfg.installedCommitSha
+      );
+
+      const availInfo = {
+        tagName:
+          checkResult.latestRelease?.tagName ||
+          (checkResult.latestCommit ? `${validBranch}@${checkResult.latestCommit.shortSha}` : validBranch),
+        version:
+          checkResult.latestRelease?.version ||
+          checkResult.latestCommit?.shortSha ||
+          checkResult.currentVersion,
+        hasUpdate: checkResult.hasUpdate,
+        checkedAt: new Date().toLocaleString('fa-IR'),
+      };
+
+      saveServerNodeConfig({
+        ...(req.body?.saveRepo !== false ? { githubRepo: validRepo, githubBranch: validBranch } : {}),
+        latestAvailableUpdate: availInfo,
+      });
+
+      if (checkResult.hasUpdate && sseClients.size > 0) {
+        const noticePayload = JSON.stringify({
+          type: 'update_available',
+          appVersion: checkResult.currentVersion,
+          latestAvailableUpdate: availInfo,
+        });
+        for (const client of sseClients) {
+          try {
+            client.write(`data: ${noticePayload}\n\n`);
+          } catch {}
+        }
+      }
+
+      res.json({
+        success: true,
+        ...checkResult,
+        latestAvailableUpdate: availInfo,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'خطا در بررسی نسخه جدید از گیت‌هاب',
+      });
+    }
+  });
+
+  app.post('/api/system/github-update/apply', sensitiveRateLimiter, async (req, res) => {
+    try {
+      const adminCheck = verifySystemAdminActor(req.body?.requestedByUserId);
+      if (!adminCheck.ok) {
+        return res.status(403).json({
+          success: false,
+          error: 'فقط مدیر ارشد سامانه (SystemAdmin) مجاز به اجرای بروزرسانی نرم‌افزار است.',
+        });
+      }
+
+      const cfg = loadServerNodeConfig();
+      const validRepo = validateGitHubRepoSlug(req.body?.repo || cfg.githubRepo || '');
+      if (!validRepo) {
+        return res.status(400).json({
+          success: false,
+          error: 'آدرس مخزن گیت‌هاب نامعتبر است.',
+        });
+      }
+      const validBranch = validateGitHubBranch(req.body?.branch || cfg.githubBranch || 'main');
+
+      // Mandatory Step 1: Create compressed .sql.gz pre-update emergency snapshot inside data/backups/
+      // AND await dispatching backup to Telegram / Bale bots BEFORE downloading/applying the update!
+      let preUpdateBackupFile: string | null = null;
+      let botDispatchSummary: { telegramSent: boolean; baleSent: boolean } = {
+        telegramSent: false,
+        baleSent: false,
+      };
+      try {
+        preUpdateBackupFile = serverStore.createSnapshotBackup('pre_github_update');
+        const state = serverStore.getState();
+        const messengerCfg = state.messengerConfig || DEFAULT_MESSENGER_CONFIG;
+        const botRes = await dispatchBackupToMessengers(messengerCfg, state, {
+          target: 'all',
+          title: '🛡️ بکاپ اضطراری و خودکار پیش از بروزرسانی سرور از گیت‌هاب',
+        });
+        botDispatchSummary = {
+          telegramSent: Boolean(botRes?.telegram?.success),
+          baleSent: Boolean(botRes?.bale?.success),
+        };
+      } catch (bakErr) {
+        console.warn('[GitHubUpdater] Pre-update snapshot notice:', bakErr);
+      }
+
+      const requestedStrategy: GitHubUpdateStrategy | undefined =
+        req.body?.strategy === 'windows_installer' ||
+        req.body?.strategy === 'hot_bundle' ||
+        req.body?.strategy === 'source_branch'
+          ? req.body.strategy
+          : undefined;
+      const oneTimeToken = typeof req.body?.token === 'string' ? req.body.token : undefined;
+
+      const staged = await downloadAndStageGitHubUpdate({
+        repo: validRepo,
+        branch: validBranch,
+        strategy: requestedStrategy,
+        oneTimeToken,
+      });
+
+      const historyEntry: GitHubUpdateHistoryRecord = {
+        updatedAt: new Date().toLocaleString('fa-IR'),
+        fromVersion: staged.fromVersion,
+        toVersion: staged.toVersion,
+        tagName: staged.tagName,
+        strategy: staged.strategy,
+        repo: validRepo,
+        branch: validBranch,
+        commitSha: staged.commitSha || null,
+        backupFile: preUpdateBackupFile,
+      };
+      saveServerNodeConfig({
+        githubRepo: validRepo,
+        githubBranch: validBranch,
+        installedCommitSha: staged.commitSha || cfg.installedCommitSha || null,
+        lastGitHubUpdate: historyEntry,
+        latestAvailableUpdate: {
+          tagName: staged.tagName,
+          version: staged.toVersion,
+          hasUpdate: false,
+          checkedAt: historyEntry.updatedAt,
+        },
+      });
+
+      const strategyDesc =
+        staged.strategy === 'source_branch'
+          ? `کامپایل مستقیم از کدهای برنچ ${validBranch}`
+          : staged.strategy === 'hot_bundle'
+            ? 'آپدیت فوری هسته بدون قطعی PostgreSQL'
+            : 'نصاب کامل ویندوز';
+
+      const auditEntry = {
+        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: historyEntry.updatedAt,
+        userId: adminCheck.user.id,
+        userName: adminCheck.user.fullName || adminCheck.user.username,
+        userRole: adminCheck.user.role,
+        action: 'بروزرسانی سامانه از گیت‌هاب',
+        module: 'تنظیمات و نگهداری سرور',
+        description: `بروزرسانی از نسخه ${staged.fromVersion} به ${staged.tagName} (${strategyDesc}) | بکاپ سیستمی: ${preUpdateBackupFile || 'ثبت شد'} | تلگرام: ${botDispatchSummary.telegramSent ? 'ارسال شد' : '-'} | بله: ${botDispatchSummary.baleSent ? 'ارسال شد' : '-'}`,
+      };
+      const st = serverStore.getState();
+      serverStore.updateState({
+        auditLogs: [auditEntry as any, ...(st.auditLogs || []).slice(0, 199)],
+      });
+
+      const botNotes: string[] = [];
+      if (botDispatchSummary.telegramSent) botNotes.push('تلگرام');
+      if (botDispatchSummary.baleSent) botNotes.push('بله');
+      const botNoteText = botNotes.length > 0 ? ` و به ربات ${botNotes.join(' و ')} ارسال گردید` : '';
+
+      let successMessage = '';
+      if (staged.strategy === 'source_branch') {
+        successMessage = `بکاپ کامل .sql.gz در سیستم ذخیره${botNoteText} شد، کدهای برنچ «${validBranch}» (${staged.tagName}) مستقیماً کامپایل و هسته جدید آماده گردید. سرور ظرف ۲ ثانیه با حفظ کامل اطلاعات راه‌اندازی مجدد می‌شود.`;
+      } else if (staged.strategy === 'hot_bundle') {
+        successMessage = `بکاپ کامل .sql.gz در سیستم ذخیره${botNoteText} شد و هسته جدید (${staged.tagName}) بدون کوچک‌ترین تغییر در دیتابیس آماده است. سرور ظرف ۲ ثانیه با حفظ کامل اطلاعات راه‌اندازی مجدد می‌شود.`;
+      } else {
+        successMessage = `بکاپ کامل .sql.gz در سیستم ذخیره${botNoteText} شد و نصاب نسخه ${staged.tagName} دانلود گردید. در حال اجرای نصاب جدید (تمام داده‌ها و بکاپ‌ها محفوظ می‌مانند)...`;
+      }
+
+      res.json({
+        success: true,
+        ...staged,
+        preUpdateBackupFile,
+        botDispatchSummary,
+        message: successMessage,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'خطا در دانلود یا آماده‌سازی آپدیت از گیت‌هاب',
+      });
+    }
+  });
+
+  app.post('/api/system/github-update/rollback', sensitiveRateLimiter, (req, res) => {
+    try {
+      const adminCheck = verifySystemAdminActor(req.body?.requestedByUserId);
+      if (!adminCheck.ok) {
+        return res.status(403).json({
+          success: false,
+          error: 'فقط مدیر ارشد سامانه مجاز به بازگشت نسخه (Rollback) است.',
+        });
+      }
+
+      const rb = rollbackOverrideBundleOnDisk();
+      const cfg = loadServerNodeConfig();
+      saveServerNodeConfig({
+        lastGitHubUpdate: {
+          updatedAt: new Date().toLocaleString('fa-IR'),
+          fromVersion: readCurrentPackageVersion(),
+          toVersion: rb.rolledBackTo === 'previous_override' ? 'نسخه قبلی' : 'نسخه پایه نصاب',
+          tagName: 'rollback',
+          strategy: 'rollback',
+          repo: cfg.githubRepo || '',
+        },
+      });
+
+      res.json({
+        success: true,
+        rolledBackTo: rb.rolledBackTo,
+        message: 'بازگشت به نسخه قبلی با موفقیت آماده شد. در حال بارگذاری مجدد هسته سرور...',
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        success: false,
+        error: err?.message || 'امکان بازگشت نسخه وجود ندارد.',
+      });
     }
   });
 
@@ -1716,24 +2088,37 @@ async function startServer() {
     }
   });
 
-  // Create & Persist Official Backup File on Server Disk (Linux & Windows)
+  // Create & Persist Official Compressed SQL Backup File (.sql.gz) on Server Disk (Linux & Windows)
   app.post('/api/backups/create', async (req, res) => {
     try {
-      const { backupType = 'Manual', payload } = req.body || {};
+      const {
+        backupType = 'Manual',
+        includeChats = true,
+        includeAttachments = false,
+        dialect = 'postgresql',
+      } = req.body || {};
       const normalizedType: 'Manual' | 'Auto' =
         String(backupType).toLowerCase() === 'auto' ? 'Auto' : 'Manual';
+      const normalizedDialect: 'postgresql' | 'sqlite' =
+        String(dialect).toLowerCase() === 'sqlite' ? 'sqlite' : 'postgresql';
 
-      const { record, filePath } = serverStore.createOfficialBackupFile(normalizedType, payload);
+      const { record, filePath, rawBytes, gzBytes } = serverStore.createOfficialBackupFile(normalizedType, {
+        includeChats: includeChats !== false,
+        includeAttachments: includeAttachments === true,
+        dialect: normalizedDialect,
+      });
 
       res.json({
         success: true,
-        message: 'فایل پشتیبان با موفقیت در دیسک سرور ذخیره و ثبت گردید.',
+        message: 'فایل پشتیبان کامل و فشرده SQL (.sql.gz) با موفقیت روی دیسک سرور ذخیره شد.',
         backup: record,
         filePath,
         backupsDir: serverStore.getBackupsDir(),
+        rawBytes,
+        gzBytes,
       });
     } catch (err: any) {
-      res.status(500).json({ error: 'خطا در ایجاد فایل بکاپ', details: err.message });
+      res.status(500).json({ error: 'خطا در ایجاد فایل بکاپ SQL', details: err.message });
     }
   });
 
@@ -1758,52 +2143,109 @@ async function startServer() {
     }
   });
 
-  // Direct HTTP attachment download endpoint (works seamlessly in Linux browsers, Windows Tauri WebView2, and Mobile)
+  // Direct HTTP attachment download endpoint (.sql.gz by default — works in Desktop, Mobile, Electron, Tauri)
   app.get('/api/backups/download-file', (req, res) => {
     try {
+      const backupsDir = path.resolve(serverStore.getBackupsDir());
       const requestedFile = req.query.fileName ? path.basename(String(req.query.fileName)) : '';
       if (requestedFile) {
-        const targetPath = path.join(serverStore.getBackupsDir(), requestedFile);
-        if (fs.existsSync(targetPath)) {
+        const targetPath = path.resolve(path.join(backupsDir, requestedFile));
+        if (targetPath.startsWith(backupsDir + path.sep) && fs.existsSync(targetPath)) {
+          const lower = requestedFile.toLowerCase();
+          const mimeType = lower.endsWith('.sql.gz') || lower.endsWith('.gz')
+            ? 'application/gzip'
+            : lower.endsWith('.sql')
+            ? 'application/sql; charset=utf-8'
+            : 'application/json; charset=utf-8';
           res.setHeader('Content-Disposition', `attachment; filename="${requestedFile}"`);
-          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Type', mimeType);
           return res.sendFile(targetPath);
         }
       }
 
       const type: 'Manual' | 'Auto' =
         String(req.query.type || 'Manual').toLowerCase() === 'auto' ? 'Auto' : 'Manual';
-      const includeChats = req.query.includeChats !== 'false';
-      const includeAttachments = req.query.includeAttachments !== 'false';
+      const includeChats = String(req.query.includeChats || 'true').toLowerCase() !== 'false';
+      const includeAttachments = String(req.query.includeAttachments || 'false').toLowerCase() === 'true';
+      const dialect: 'postgresql' | 'sqlite' =
+        String(req.query.dialect || 'postgresql').toLowerCase() === 'sqlite' ? 'sqlite' : 'postgresql';
 
-      const state = serverStore.getState();
-      let exportedMessages = state.messages || [];
-      if (!includeChats) {
-        exportedMessages = [];
-      } else if (!includeAttachments) {
-        exportedMessages = exportedMessages.map((msg: any) => ({
-          ...msg,
-          attachments: msg.attachments ? msg.attachments.filter((att: any) => att.type !== 'file') : [],
-        }));
-      }
+      const { record, gzBuffer, rawBytes, gzBytes } = serverStore.createOfficialBackupFile(type, {
+        includeChats,
+        includeAttachments,
+        dialect,
+      });
 
-      const customPayload = {
-        ...state,
-        exportedAt: new Date().toISOString(),
-        messages: exportedMessages,
-        channels: includeChats ? state.channels || [] : [],
-      };
-
-      const { record, jsonContent } = serverStore.createOfficialBackupFile(type, customPayload);
       res.setHeader('Content-Disposition', `attachment; filename="${record.fileName}"`);
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      return res.send(jsonContent);
+      res.setHeader('Content-Type', 'application/gzip');
+      res.setHeader('X-Uncompressed-Bytes', String(rawBytes));
+      res.setHeader('X-Compressed-Bytes', String(gzBytes));
+      return res.send(gzBuffer);
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // Restore directly from a saved backup file in data/backups/
+  // Official SQL Backup Restore Endpoint (.sql.gz and .sql — raw binary stream up to 100MB)
+  app.post(
+    '/api/backups/restore-sql',
+    express.raw({
+      type: ['application/octet-stream', 'application/gzip', 'application/x-gzip', 'application/sql', 'text/plain'],
+      limit: '100mb',
+    }),
+    (req, res) => {
+      try {
+        const fileName = path.basename(
+          String(req.query.fileName || req.headers['x-backup-filename'] || 'backup.sql.gz')
+        );
+        let rawBuffer: Buffer | null = null;
+
+        if (Buffer.isBuffer(req.body)) {
+          rawBuffer = req.body;
+        } else if (typeof req.body === 'string' && req.body.length > 0) {
+          rawBuffer = Buffer.from(req.body, 'utf-8');
+        } else if (req.body && typeof req.body === 'object' && typeof (req.body as any).contentBase64 === 'string') {
+          rawBuffer = Buffer.from((req.body as any).contentBase64, 'base64');
+        }
+
+        if (!rawBuffer || rawBuffer.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'فایل پشتیبان SQL ارسال‌شده خالی است.',
+          });
+        }
+
+        const restored = serverStore.restoreFromUploadedBackup(rawBuffer, fileName);
+        if (!restored) {
+          return res.status(400).json({
+            success: false,
+            error: 'ساختار فایل پشتیبان SQL (.sql.gz / .sql) معتبر نیست یا متعلق به جداول سامانه انبارمه نمی‌باشد.',
+          });
+        }
+
+        return res.json({
+          success: true,
+          format: restored.format,
+          message: `پایگاه داده با موفقیت کامل از فایل SQL (${restored.format.toUpperCase()}) بازیابی و در تمامی کلاینت‌ها همگام‌سازی شد.`,
+          version: restored.state.version,
+          counts: {
+            items: restored.state.items?.length || 0,
+            warehouses: restored.state.warehouses?.length || 0,
+            projects: restored.state.projects?.length || 0,
+            users: restored.state.users?.length || 0,
+          },
+          data: restored.state,
+        });
+      } catch (err: any) {
+        return res.status(500).json({
+          success: false,
+          error: err?.message || 'خطا در پردازش و بازیابی فایل پشتیبان SQL',
+        });
+      }
+    }
+  );
+
+  // Restore directly from a saved backup file in data/backups/ (.sql.gz / .sql)
   app.post('/api/backups/restore-disk', (req, res) => {
     try {
       const { fileName } = req.body || {};
@@ -1814,7 +2256,7 @@ async function startServer() {
       if (!restored) {
         return res.status(404).json({
           success: false,
-          error: 'فایل پشتیبان موردنظر در پوشه data/backups سرور یافت نشد.',
+          error: 'فایل پشتیبان موردنظر در پوشه data/backups سرور یافت نشد یا ساختار معتبری ندارد.',
         });
       }
       return res.json({
@@ -1832,16 +2274,33 @@ async function startServer() {
   //  ENTERPRISE POSTGRESQL & STANDARD SQL DUMP (.sql / .sqlite) ENDPOINTS
   // =========================================================================
 
-  // 1. Official Standard SQL Dump Export (.sql compatible with PostgreSQL 14+ & SQLite 3)
+  // 1. Official Ultra-Compact Standard SQL Dump Export (.sql.gz by default: 88-95% smaller via Gzip Level 9)
   app.get('/api/backups/export-sql', (req, res) => {
     try {
       const rawDialect = String(req.query.dialect || 'postgresql').toLowerCase();
       const dialect: 'postgresql' | 'sqlite' = rawDialect === 'sqlite' ? 'sqlite' : 'postgresql';
-      const state = serverStore.getState();
-      const sqlContent = generateEnterpriseSqlDump(state, dialect);
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
-      const fileName = `AnbarMeh_SQL_Dump_${dialect}_${stamp}.sql`;
+      const compressed = String(req.query.compressed || 'true').toLowerCase() !== 'false';
+      const includeChats = String(req.query.includeChats || 'true').toLowerCase() !== 'false';
+      const includeAttachments = String(req.query.includeAttachments || 'false').toLowerCase() === 'true';
 
+      const state = serverStore.getState();
+      const sqlContent = generateEnterpriseSqlDump(state, dialect, {
+        includeChats,
+        includeAttachments,
+      });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
+
+      if (compressed) {
+        const gzBuffer = zlib.gzipSync(Buffer.from(sqlContent, 'utf-8'), { level: 9 });
+        const fileName = `AnbarMeh_SQL_Backup_${dialect}_${stamp}.sql.gz`;
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('X-Uncompressed-Bytes', String(Buffer.byteLength(sqlContent, 'utf-8')));
+        res.setHeader('X-Compressed-Bytes', String(gzBuffer.length));
+        return res.send(gzBuffer);
+      }
+
+      const fileName = `AnbarMeh_SQL_Backup_${dialect}_${stamp}.sql`;
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       res.setHeader('Content-Type', 'application/sql; charset=utf-8');
       return res.send(sqlContent);

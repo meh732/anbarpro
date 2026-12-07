@@ -11,4 +11,8 @@ data/server_database.json*
 data/backups/
 backups/
 *.tar.gz
+vendor/
+dist-electron/
+dist-electron-server/
+dist-electron-client/
 

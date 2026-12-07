@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>اتصال کلاینت به سرور مرکزی — سامانه انبارمه</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', Tahoma, sans-serif;
+      background: radial-gradient(circle at top left, #1e1b4b 0%, #0f172a 45%, #020617 100%);
+      color: #f8fafc;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      user-select: none;
+    }
+    .card {
+      width: 100%;
+      max-width: 500px;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      border-radius: 24px;
+      padding: 30px;
+      box-shadow: 0 25px 65px rgba(0, 0, 0, 0.55);
+      position: relative;
+      overflow: hidden;
+    }
+    .top-bar {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 5px;
+      background: linear-gradient(90deg, #6366f1, #0ea5e9, #10b981);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #38bdf8;
+      font-size: 11px;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+    h1 {
+      font-size: 19px;
+      font-weight: 800;
+      color: #fff;
+      margin-bottom: 6px;
+    }
+    .subtitle {
+      font-size: 12px;
+      color: #94a3b8;
+      line-height: 1.75;
+      margin-bottom: 22px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 120px;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #cbd5e1;
+      margin-bottom: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 12px;
+      border: 1px solid #334155;
+      background: #020617;
+      color: #f8fafc;
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      direction: ltr;
+      text-align: left;
+      outline: none;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    input:focus {
+      border-color: #6366f1;
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.22);
+    }
+    .hint {
+      font-size: 11px;
+      color: #64748b;
+      margin-bottom: 16px;
+      line-height: 1.65;
+    }
+    .btn-row {
+      display: flex;
+      gap: 10px;
+      margin-top: 8px;
+    }
+    button {
+      flex: 1;
+      padding: 12px 16px;
+      border-radius: 14px;
+      border: none;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 800;
+      cursor: pointer;
+      transition: transform 0.15s, opacity 0.2s, background 0.2s;
+    }
+    button:active { transform: scale(0.98); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: linear-gradient(135deg, #4f46e5, #0ea5e9);
+      color: #fff;
+      box-shadow: 0 10px 25px rgba(79, 70, 229, 0.35);
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-secondary {
+      flex: 0 0 auto;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+    }
+    .btn-secondary:hover:not(:disabled) { background: #334155; }
+    .alert {
+      display: none;
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      font-size: 12px;
+      line-height: 1.7;
+      font-weight: 600;
+    }
+    .alert.show { display: block; }
+    .alert.error {
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.4);
+      color: #fda4af;
+    }
+    .alert.success {
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #6ee7b7;
+    }
+    .security-box {
+      margin-top: 20px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: rgba(2, 6, 23, 0.72);
+      border: 1px solid rgba(51, 65, 85, 0.8);
+      font-size: 11px;
+      color: #94a3b8;
+      line-height: 1.75;
+    }
+    .security-box strong { color: #34d399; }
+    code {
+      font-family: Consolas, monospace;
+      background: rgba(99, 102, 241, 0.16);
+      color: #a5b4fc;
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="top-bar"></div>
+    <div class="badge">CLIENT EDITION • اتصال امن از طریق Backend API</div>
+    <h1>تنظیمات اتصال به سرور مرکزی انبارمه</h1>
+    <p class="subtitle">
+      این نسخه مخصوص <strong>سیستم‌های کلاینت (کاربران)</strong> است و فاقد دیتابیس محلی می‌باشد.
+      لطفاً پیش از ورود به سامانه (لاگین)، آدرس IP یا دامنه سرور مرکزی را وارد کنید.
+    </p>
+
+    <form id="connectForm">
+      <div class="grid">
+        <div>
+          <label for="hostInput">آدرس IP یا دامنه سرور مرکزی:</label>
+          <input id="hostInput" type="text" placeholder="192.168.1.10 یا https://erp.company.ir" autocomplete="off" required />
+        </div>
+        <div>
+          <label for="portInput">پورت دلخواه API سرور:</label>
+          <input id="portInput" type="text" value="3000" placeholder="مثلاً 3000 یا 8080" autocomplete="off" />
+        </div>
+      </div>
+
+      <p class="hint">
+        مثال شبکه داخلی (LAN): آدرس <code>192.168.1.10</code> و پورت انتخاب‌شده هنگام نصب سرور (مثلاً <code>3000</code> یا <code>4500</code> یا <code>8080</code>)<br />
+        مثال اینترنت/دامنه: <code>https://anbar.company.ir</code> (پورت را خالی بگذارید)
+      </p>
+
+      <div class="btn-row">
+        <button type="button" id="testBtn" class="btn-secondary">تست اتصال</button>
+        <button type="submit" id="connectBtn" class="btn-primary">ذخیره اتصال و ورود به صفحه لاگین</button>
+      </div>
+    </form>
+
+    <div id="alertBox" class="alert"></div>
+
+    <div class="security-box">
+      <strong>معماری امن ۳ لایه (Zero Direct DB Access):</strong>
+      این کلاینت هرگز مستقیماً به پورت دیتابیس PostgreSQL (پورت <code>5432</code>) متصل نمی‌شود.
+      تمامی درخواست‌ها صرفاً از طریق <strong>لایه Backend API سرور مرکزی</strong> (پیش‌فرض پورت <code>3000</code>) انجام می‌پذیرد.
+    </div>
+  </div>
+
+  <script>
+    const hostInput = document.getElementById('hostInput');
+    const portInput = document.getElementById('portInput');
+    const testBtn = document.getElementById('testBtn');
+    const connectBtn = document.getElementById('connectBtn');
+    const alertBox = document.getElementById('alertBox');
+    const form = document.getElementById('connectForm');
+
+    function showAlert(type, msg) {
+      alertBox.className = 'alert show ' + type;
+      alertBox.textContent = msg;
+    }
+
+    function buildTargetUrl() {
+      const rawHost = hostInput.value.trim().replace(/\/+$/, '');
+      const rawPort = portInput.value.trim();
+      if (!rawHost) return '';
+      if (/^https?:\/\//i.test(rawHost)) {
+        try {
+          const u = new URL(rawHost);
+          if (rawPort && !u.port && rawPort !== '80' && rawPort !== '443') {
+            u.port = rawPort;
+          }
+          return u.origin;
+        } catch {
+          return rawHost;
+        }
+      }
+      const hasPort = /:\d+$/.test(rawHost);
+      const portPart = !hasPort && rawPort ? ':' + rawPort : '';
+      return 'http://' + rawHost + portPart;
+    }
+
+    function checkBlockedPgPort(urlStr) {
+      try {
+        const u = new URL(urlStr);
+        if (u.port === '5432' || u.port === '5439') {
+          showAlert(
+            'error',
+            'خطای معماری امنیتی: اتصال مستقیم کلاینت به پورت دیتابیس PostgreSQL (' +
+              u.port +
+              ') مجاز نیست! لطفاً پورت لایه Backend API سرور مرکزی (پیش‌فرض 3000) را وارد کنید.'
+          );
+          return true;
+        }
+      } catch {}
+      return false;
+    }
+
+    async function loadSavedConfig() {
+      if (!window.__ANBARMEH_ELECTRON__?.getConfig) return;
+      const cfg = await window.__ANBARMEH_ELECTRON__.getConfig();
+      if (cfg?.serverUrl) {
+        try {
+          const u = new URL(cfg.serverUrl);
+          hostInput.value = u.protocol === 'https:' ? u.origin : u.hostname;
+          portInput.value = u.port || (u.protocol === 'https:' ? '' : '3000');
+        } catch {
+          hostInput.value = cfg.serverUrl;
+        }
+      }
+      if (cfg?.lastError) {
+        showAlert('error', cfg.lastError);
+      }
+    }
+
+    testBtn.addEventListener('click', async () => {
+      const targetUrl = buildTargetUrl();
+      if (!targetUrl) {
+        showAlert('error', 'لطفاً آدرس IP یا دامنه سرور مرکزی را وارد کنید.');
+        return;
+      }
+      if (checkBlockedPgPort(targetUrl)) return;
+
+      testBtn.disabled = true;
+      connectBtn.disabled = true;
+      showAlert('success', 'در حال بررسی ارتباط با لایه Backend API سرور مرکزی...');
+
+      const res = await window.__ANBARMEH_ELECTRON__.testServer(targetUrl);
+      testBtn.disabled = false;
+      connectBtn.disabled = false;
+
+      if (res?.success) {
+        showAlert(
+          'success',
+          'اتصال به Backend API سرور مرکزی برقرار شد (' +
+            res.latencyMs +
+            'ms) — نسخه سرور: ' +
+            (res.version || 'فعال') +
+            '. آماده ورود به صفحه لاگین هستید.'
+        );
+      } else {
+        showAlert('error', res?.message || 'سرور مرکزی در این آدرس پاسخ نداد.');
+      }
+    });
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const targetUrl = buildTargetUrl();
+      if (!targetUrl) {
+        showAlert('error', 'لطفاً آدرس IP یا دامنه سرور مرکزی را وارد کنید.');
+        return;
+      }
+      if (checkBlockedPgPort(targetUrl)) return;
+
+      testBtn.disabled = true;
+      connectBtn.disabled = true;
+      showAlert('success', 'در حال اتصال امن به سرور مرکزی و باز کردن صفحه ورود...');
+
+      const res = await window.__ANBARMEH_ELECTRON__.saveAndConnect(targetUrl);
+      if (!res?.success) {
+        testBtn.disabled = false;
+        connectBtn.disabled = false;
+        showAlert('error', res?.message || 'اتصال به سرور مرکزی برقرار نشد.');
+      }
+    });
+
+    loadSavedConfig();
+  </script>
+</body>
+</html>

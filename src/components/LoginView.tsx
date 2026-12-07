@@ -119,11 +119,22 @@ export const LoginView: React.FC = () => {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowNetworkModal(true)}
+            onClick={() => {
+              const elBridge = (window as any).__ANBARMEH_ELECTRON__;
+              if (elBridge?.edition === 'client' && typeof elBridge.openServerSettings === 'function') {
+                void elBridge.openServerSettings();
+                return;
+              }
+              setShowNetworkModal(true);
+            }}
             className="glass-btn-dark !rounded-xl text-[11px] px-3 py-1.5 flex items-center gap-1.5 border border-indigo-500/40 text-indigo-300 hover:bg-indigo-600/20 cursor-pointer"
           >
             <Network className="w-3.5 h-3.5 text-indigo-400" />
-            <span>{isFa ? 'تنظیمات سرور / کلاینت' : 'Server / Client Setup'}</span>
+            <span>
+              {(window as any).__ANBARMEH_ELECTRON__?.edition === 'client'
+                ? (isFa ? 'تغییر آدرس سرور مرکزی' : 'Change Server URL')
+                : (isFa ? 'تنظیمات سرور / کلاینت' : 'Server / Client Setup')}
+            </span>
           </button>
           <PWAInstallPrompt variant="button" className="hidden sm:flex" />
           <button

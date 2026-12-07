@@ -3,6 +3,7 @@ import https from 'https';
 import { URL } from 'url';
 import { MessengerBackupConfig, TelegramConfig, BaleConfig } from '../types';
 import { normalizeDigits, cleanBotToken, cleanChatId, escapeHtml, stripHtml } from '../utils/messengerUtils';
+import { generateCompressedSqlBackup } from './postgresEngine.ts';
 
 export { normalizeDigits, cleanBotToken, cleanChatId, escapeHtml, stripHtml };
 
@@ -133,7 +134,7 @@ function buildMultipartPayload(
 /**
  * Format human-readable Persian summary of current database state
  */
-export function generateBackupSummary(state: any, customTitle?: string): string {
+export function generateBackupSummary(state: any, customTitle?: string, compressedSizeKb?: number): string {
   const now = new Date();
   const dateFa = now.toLocaleDateString('fa-IR', { year: 'numeric', month: 'long', day: 'numeric' });
   const timeFa = now.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
@@ -150,17 +151,20 @@ export function generateBackupSummary(state: any, customTitle?: string): string 
   const messagesCount = (state.messages || []).length;
   const channelsCount = (state.channels || []).length;
 
-  const totalRawJson = JSON.stringify(state);
-  const sizeKb = Math.round(totalRawJson.length / 1024);
+  const sizeKb =
+    typeof compressedSizeKb === 'number' && compressedSizeKb > 0
+      ? compressedSizeKb
+      : Math.max(1, Math.round(JSON.stringify(state).length / 1024));
 
-  const safeTitle = escapeHtml(customTitle || 'پشتیبان خودکار پایگاه داده سامانه انبارمه');
+  const safeTitle = escapeHtml(customTitle || 'پشتیبان خودکار SQL پایگاه داده سامانه انبارمه');
   const safeCompany = escapeHtml(state.companyName || 'سامانه جامع مدیریت انبار و تولید');
 
   return `📦 <b>${safeTitle}</b>
 
 🏢 <b>شرکت/سازمان:</b> ${safeCompany}
 📅 <b>تاریخ:</b> ${dateFa} | ⏰ <b>ساعت:</b> ${timeFa}
-💾 <b>حجم فایل پشتیبان:</b> ${sizeKb} کیلوبایت
+🗄️ <b>فرمت فایل:</b> استاندارد SQL فشرده (.sql.gz — سازگار با PostgreSQL)
+💾 <b>حجم فایل فشرده:</b> ${sizeKb.toLocaleString('fa-IR')} کیلوبایت
 
 📊 <b>خلاصه آماری اطلاعات سیستم:</b>
   • 👥 <b>کاربران و پرسنل:</b> ${usersCount.toLocaleString('fa-IR')} حساب کاربری فعال
@@ -324,15 +328,15 @@ export async function sendTelegramMessage(
 }
 
 /**
- * Send backup JSON document to Telegram
+ * Send compressed SQL backup document (.sql.gz) to Telegram
  */
 export async function sendTelegramDocument(
   botToken: string, 
   chatId: string, 
   filename: string, 
-  jsonContent: string, 
+  content: string | Buffer, 
   caption: string,
-  options?: { apiBaseUrl?: string; proxyUrl?: string }
+  options?: { apiBaseUrl?: string; proxyUrl?: string; contentType?: string }
 ): Promise<SendResult> {
   const timestamp = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
   const cleanToken = cleanBotToken(botToken);
@@ -356,8 +360,8 @@ export async function sendTelegramDocument(
       {
         name: 'document',
         filename: filename,
-        content: jsonContent,
-        contentType: 'application/json'
+        content: content,
+        contentType: options?.contentType || 'application/gzip'
       }
     );
 
@@ -505,15 +509,15 @@ export async function sendBaleMessage(
 }
 
 /**
- * Send backup JSON document to Bale Messenger (پیام‌رسان بله)
+ * Send compressed SQL backup document (.sql.gz) to Bale Messenger (پیام‌رسان بله)
  */
 export async function sendBaleDocument(
   botToken: string, 
   chatId: string, 
   filename: string, 
-  jsonContent: string, 
+  content: string | Buffer, 
   caption: string,
-  options?: { apiBaseUrl?: string }
+  options?: { apiBaseUrl?: string; contentType?: string }
 ): Promise<SendResult> {
   const timestamp = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
   const cleanToken = cleanBotToken(botToken);
@@ -539,8 +543,8 @@ export async function sendBaleDocument(
       {
         name: 'document',
         filename: filename,
-        content: jsonContent,
-        contentType: 'application/json'
+        content: content,
+        contentType: options?.contentType || 'application/gzip'
       }
     );
 
@@ -596,20 +600,14 @@ export async function dispatchBackupToMessengers(
 
   const dateStr = new Date().toISOString().slice(0, 10);
   const timeStr = new Date().toISOString().slice(11, 16).replace(':', '-');
-  const filename = `anbarmeh_backup_${dateStr}_${timeStr}.json`;
-  
-  const payload = {
-    meta: {
-      exportedAt: new Date().toISOString(),
-      companyName: databaseState.companyName,
-      version: databaseState.version,
-      source: 'AnbarMeh Enterprise Automated Messenger Dispatcher',
-    },
-    data: databaseState,
-  };
+  const filename = `AnbarMeh_SQL_Backup_${dateStr}_${timeStr}.sql.gz`;
 
-  const jsonContent = JSON.stringify(payload, null, 2);
-  const caption = generateBackupSummary(databaseState, customTitle);
+  const { gzBuffer, gzBytes } = generateCompressedSqlBackup(databaseState, 'postgresql', {
+    includeChats: true,
+    includeAttachments: false,
+  });
+  const compressedSizeKb = Math.max(1, Math.round(gzBytes / 1024));
+  const caption = generateBackupSummary(databaseState, customTitle, compressedSizeKb);
 
   const results: { telegram?: SendResult; bale?: SendResult; summary: string } = {
     summary: caption,
@@ -628,18 +626,19 @@ export async function dispatchBackupToMessengers(
   const baleApiBase = config.bale?.apiBaseUrl || process.env.BALE_API_BASE_URL || '';
   const baleEnabled = config.bale?.enabled ?? Boolean(baleToken && baleChatId);
 
-  // Dispatch to Telegram
+  // Dispatch compressed SQL backup (.sql.gz) to Telegram
   if ((target === 'all' || target === 'telegram') && tgEnabled && tgToken && tgChatId) {
     try {
       results.telegram = await sendTelegramDocument(
         tgToken,
         tgChatId,
         filename,
-        jsonContent,
+        gzBuffer,
         caption,
         {
           apiBaseUrl: tgApiBase,
-          proxyUrl: tgProxy
+          proxyUrl: tgProxy,
+          contentType: 'application/gzip'
         }
       );
     } catch (err: any) {
@@ -651,17 +650,18 @@ export async function dispatchBackupToMessengers(
     }
   }
 
-  // Dispatch to Bale
+  // Dispatch compressed SQL backup (.sql.gz) to Bale
   if ((target === 'all' || target === 'bale') && baleEnabled && baleToken && baleChatId) {
     try {
       results.bale = await sendBaleDocument(
         baleToken,
         baleChatId,
         filename,
-        jsonContent,
+        gzBuffer,
         caption,
         {
-          apiBaseUrl: baleApiBase
+          apiBaseUrl: baleApiBase,
+          contentType: 'application/gzip'
         }
       );
     } catch (err: any) {

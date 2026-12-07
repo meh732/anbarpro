@@ -309,6 +309,8 @@ interface AppContextType {
   clearNotification: (id: string) => void;
   clearAllUserNotifications: () => void;
   resetToInitialData: () => void;
+  exportDatabaseSQL: (type?: 'Manual' | 'Auto', options?: { includeChats?: boolean; includeAttachments?: boolean; dialect?: 'postgresql' | 'sqlite' }) => Promise<{ success: boolean; fileName?: string; sizeKb?: number; error?: string }>;
+  restoreDatabaseFromSqlFile: (file: File) => Promise<{ success: boolean; message: string }>;
   exportDatabaseJSON: (type?: 'Manual' | 'Auto', options?: { includeChats?: boolean; includeAttachments?: boolean }) => void;
   importDatabaseJSON: (jsonStr: string) => boolean;
   
@@ -4787,147 +4789,188 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const triggerServerDownload = (url: string) => {
+    const iframe = document.createElement('iframe');
+    iframe.style.display = 'none';
+    iframe.src = url;
+    document.body.appendChild(iframe);
+    setTimeout(() => {
+      try {
+        document.body.removeChild(iframe);
+      } catch {}
+    }, 10000);
+  };
+
+  const exportDatabaseSQL = async (
+    type: 'Manual' | 'Auto' = 'Manual',
+    options?: { includeChats?: boolean; includeAttachments?: boolean; dialect?: 'postgresql' | 'sqlite' }
+  ): Promise<{ success: boolean; fileName?: string; sizeKb?: number; error?: string }> => {
+    const includeChats = options?.includeChats !== false;
+    const includeAttachments = options?.includeAttachments === true;
+    const dialect = options?.dialect === 'sqlite' ? 'sqlite' : 'postgresql';
+
+    try {
+      // 1. Create & persist official ultra-compact SQL (.sql.gz) backup on Central Server disk
+      const res = await fetch(getApiUrl('/api/backups/create'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          backupType: type,
+          includeChats,
+          includeAttachments,
+          dialect,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success || !data?.backup?.fileName) {
+        return { success: false, error: data?.error || 'خطا در تولید فایل بکاپ SQL روی سرور مرکزی.' };
+      }
+
+      const fileName: string = data.backup.fileName;
+      const sizeKb: number = Number(data.backup.sizeKb || 1);
+
+      // 2. Download the exact compressed .sql.gz file from server (works on Desktop, Mobile, Electron, Tauri)
+      if (type === 'Manual' || !isTauriRuntime()) {
+        triggerServerDownload(getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`));
+      }
+
+      // 3. Update local backup history & timestamp
+      const nowStr =
+        data.backup.timestamp ||
+        new Date().toLocaleDateString('fa-IR') +
+          ' ' +
+          new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
+      setLastBackupTimestamp(nowStr);
+      localStorage.setItem(`${STORAGE_KEY}_lastBackupTime`, nowStr);
+
+      const newHistoryItem = {
+        id: data.backup.id || `bk-${Date.now()}`,
+        timestamp: nowStr,
+        fileName,
+        sizeKb,
+        type,
+      };
+
+      setBackupHistory((prev) => {
+        const updated = [newHistoryItem, ...prev.filter((h) => h.fileName !== fileName)].slice(0, 50);
+        localStorage.setItem(`${STORAGE_KEY}_backupHistory`, JSON.stringify(updated));
+        return updated;
+      });
+
+      addAudit(
+        type === 'Auto' ? 'پشتیبان‌گیری خودکار SQL' : 'پشتیبان‌گیری دستی SQL (.sql.gz)',
+        'System',
+        'SQL_GZ',
+        `تهیه فایل پشتیبان کامل و فشرده SQL (${sizeKb} KB) در دیسک سرور - گفتگوها: ${includeChats ? 'بله' : 'خیر'}، پیوست‌ها: ${includeAttachments ? 'بله' : 'خیر'}`
+      );
+
+      return { success: true, fileName, sizeKb };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'خطا در برقراری ارتباط با سرور جهت تهیه بکاپ SQL.' };
+    }
+  };
+
+  // Backward-compatible alias routed exclusively to official compressed SQL (.sql.gz)
   const exportDatabaseJSON = (
     type: 'Manual' | 'Auto' = 'Manual',
     options?: { includeChats?: boolean; includeAttachments?: boolean }
   ) => {
-    const includeChats = options?.includeChats !== false;
-    const includeAttachments = options?.includeAttachments !== false;
-
-    // Filter messages and channels if requested
-    let exportedMessages = messages;
-    if (!includeChats) {
-      exportedMessages = [];
-    } else if (!includeAttachments) {
-      exportedMessages = messages.map(msg => ({
-        ...msg,
-        attachments: msg.attachments ? msg.attachments.filter(att => att.type !== 'file') : []
-      }));
-    }
-
-    const exportedChannels = includeChats ? channels : [];
-
-    const fullDb = {
-      // Identity & Status
-      companyName,
-      isInstalled,
-      version: Date.now(),
-      exportedAt: new Date().toISOString(),
-
-      // Core System Tables (Complete Backup)
-      users,
-      items,
-      itemGroups,
-      warehouses,
-      contractors,
-      contractorContracts,
-      contractorTransactions,
-      inventory,
-      boms,
-      projects,
-      operators,
-      stockCountings,
-      stockInDocs,
-      stockOutDocs,
-      transfers,
-      purchaseRequests,
-      productionLogs,
-      materialHandovers,
-      notifications,
-      traceabilityEvents,
-      auditLogs,
-      fiscalYears,
-
-      // Chat Data (Filtered based on options)
-      messages: exportedMessages,
-      channels: exportedChannels,
-    };
-
-    const jsonContent = JSON.stringify(fullDb, null, 2);
-    const sizeKb = Math.max(1, Math.round(jsonContent.length / 1024));
-    const nowIso = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
-    const fileName = `AnbarMeh_Backup_${type}_${nowIso}.json`;
-
-    // 1. Always persist official backup copy on the Central Server disk (Linux & Windows data/backups/)
-    fetch(getApiUrl('/api/backups/create'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        backupType: type,
-        payload: fullDb,
-      }),
-    })
-      .then((r) => r.json())
-      .then((res) => {
-        if (res?.success && res?.backup?.fileName && isTauriRuntime() && type === 'Manual') {
-          // In Windows Tauri WebView2, trigger native HTTP attachment download from server
-          const dlUrl = getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(res.backup.fileName)}`);
-          const iframe = document.createElement('iframe');
-          iframe.style.display = 'none';
-          iframe.src = dlUrl;
-          document.body.appendChild(iframe);
-          setTimeout(() => {
-            try {
-              document.body.removeChild(iframe);
-            } catch {}
-          }, 8000);
-        }
-      })
-      .catch(() => {});
-
-    // 2. In standard browser (or manual trigger), also trigger immediate Blob download
-    if (!isTauriRuntime() || type === 'Manual') {
-      try {
-        const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 2000);
-      } catch {}
-    }
-
-    // Save backup metadata & timestamp
-    const nowStr = new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
-    setLastBackupTimestamp(nowStr);
-    localStorage.setItem(`${STORAGE_KEY}_lastBackupTime`, nowStr);
-
-    const newHistoryItem = {
-      id: `bk-${Date.now()}`,
-      timestamp: nowStr,
-      fileName,
-      sizeKb,
-      type
-    };
-
-    setBackupHistory(prev => {
-      const updated = [newHistoryItem, ...prev.filter(h => h.fileName !== fileName)].slice(0, 50);
-      localStorage.setItem(`${STORAGE_KEY}_backupHistory`, JSON.stringify(updated));
-      return updated;
-    });
-
-    addAudit(
-      type === 'Auto' ? 'پشتیبان‌گیری خودکار زمان‌بندی شده' : 'پشتیبان‌گیری دستی از داده‌ها', 
-      'System', 
-      'JSON', 
-      `تهیه فایل پشتیبان کامل (${sizeKb} KB) در دیسک سرور و دانلود - شامل گفتگوها: ${includeChats ? 'بله' : 'خیر'}، پیوست‌ها: ${includeAttachments ? 'بله' : 'خیر'}`
-    );
+    void exportDatabaseSQL(type, options);
   };
 
-  // Auto-backup interval scheduler timer
+  // Official SQL (.sql.gz / .sql) file restore via server binary upload
+  const restoreDatabaseFromSqlFile = async (file: File): Promise<{ success: boolean; message: string }> => {
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      const res = await fetch(
+        getApiUrl(`/api/backups/restore-sql?fileName=${encodeURIComponent(file.name)}`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Backup-Filename': encodeURIComponent(file.name),
+          },
+          body: arrayBuf,
+        }
+      );
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success || !json?.data) {
+        return {
+          success: false,
+          message: json?.error || 'فایل انتخاب‌شده ساختار معتبر بکاپ SQL (.sql.gz / .sql) سامانه را ندارد.',
+        };
+      }
+
+      const data = json.data;
+      isRemoteUpdatingRef.current = true;
+      if (Array.isArray(data.items)) setItems(data.items);
+      if (Array.isArray(data.itemGroups)) setItemGroups(data.itemGroups);
+      if (Array.isArray(data.warehouses)) setWarehouses(data.warehouses);
+      if (Array.isArray(data.inventory)) setInventory(data.inventory);
+      if (Array.isArray(data.boms)) setBoms(data.boms);
+      if (Array.isArray(data.projects)) setProjects(data.projects);
+      if (Array.isArray(data.operators)) setOperators(data.operators);
+      if (Array.isArray(data.contractors)) setContractors(data.contractors);
+      if (Array.isArray(data.contractorContracts)) setContractorContracts(data.contractorContracts);
+      if (Array.isArray(data.contractorTransactions)) setContractorTransactions(data.contractorTransactions);
+      if (Array.isArray(data.stockCountings)) setStockCountings(data.stockCountings);
+      if (Array.isArray(data.stockInDocs)) setStockInDocs(data.stockInDocs);
+      if (Array.isArray(data.stockOutDocs)) setStockOutDocs(data.stockOutDocs);
+      if (Array.isArray(data.transfers)) setTransfers(data.transfers);
+      if (Array.isArray(data.purchaseRequests)) setPurchaseRequests(data.purchaseRequests);
+      if (Array.isArray(data.productionLogs)) setProductionLogs(data.productionLogs);
+      if (Array.isArray(data.materialHandovers)) setMaterialHandovers(data.materialHandovers);
+      if (Array.isArray(data.notifications)) setNotifications(data.notifications);
+      if (Array.isArray(data.messages)) setMessages(data.messages);
+      if (Array.isArray(data.channels)) setChannels(data.channels);
+      if (Array.isArray(data.users) && data.users.length > 0) setUsers(data.users);
+      if (data.companyName) setCompanyName(data.companyName);
+      if (data.messengerConfig) setMessengerConfigState(data.messengerConfig);
+      if (Array.isArray(data.traceabilityEvents)) setTraceabilityEvents(data.traceabilityEvents);
+      if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
+      if (Array.isArray(data.fiscalYears) && data.fiscalYears.length > 0) setFiscalYears(data.fiscalYears);
+      if (Array.isArray(data.backupHistory)) setBackupHistory(data.backupHistory);
+
+      if (json.version) {
+        serverVersionRef.current = json.version;
+        setServerVersion(json.version);
+      }
+
+      addAudit(
+        'بازیابی کامل پایگاه داده از فایل SQL',
+        'System',
+        'SQL_RESTORE',
+        `بازیابی کامل تمامی جداول از فایل «${file.name}» و همگام‌سازی سراسری`
+      );
+
+      setTimeout(() => {
+        isRemoteUpdatingRef.current = false;
+      }, 500);
+
+      return {
+        success: true,
+        message: json.message || 'پایگاه داده با موفقیت کامل از فایل پشتیبان SQL بازیابی و همگام‌سازی شد.',
+      };
+    } catch (err: any) {
+      isRemoteUpdatingRef.current = false;
+      return {
+        success: false,
+        message: err?.message || 'خطا در ارسال و بازیابی فایل پشتیبان SQL.',
+      };
+    }
+  };
+
+  // Auto-backup interval scheduler timer (SQL .sql.gz)
   useEffect(() => {
     if (autoBackupIntervalHours <= 0) return;
 
     const intervalMs = autoBackupIntervalHours * 60 * 60 * 1000;
     const timer = setInterval(() => {
-      exportDatabaseJSON('Auto');
+      void exportDatabaseSQL('Auto');
     }, intervalMs);
 
     return () => clearInterval(timer);
-  }, [autoBackupIntervalHours, items, warehouses, inventory]);
+  }, [autoBackupIntervalHours]);
 
   const importDatabaseJSON = (jsonStr: string): boolean => {
     try {
@@ -5123,7 +5166,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       registerProduction,
       getItemQuantityInWarehouse, getTotalItemQuantity,
       markNotificationAsRead, markAllNotificationsAsRead, clearNotification, clearAllUserNotifications,
-      resetToInitialData, exportDatabaseJSON, importDatabaseJSON,
+      resetToInitialData, exportDatabaseSQL, restoreDatabaseFromSqlFile, exportDatabaseJSON, importDatabaseJSON,
       language, setLanguage, t,
       autoBackupIntervalHours, setAutoBackupIntervalHours,
       lastBackupTimestamp, backupHistory,

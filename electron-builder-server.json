@@ -1,0 +1,48 @@
+{
+  "appId": "com.anbarmeh.enterprise.server",
+  "productName": "AnbarMeh Enterprise Server",
+  "directories": {
+    "output": "dist-electron-server"
+  },
+  "extraMetadata": {
+    "main": "electron/main.cjs"
+  },
+  "win": {
+    "target": [
+      "nsis"
+    ],
+    "icon": "public/favicon.ico",
+    "signAndEditExecutable": false
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "AnbarMeh Enterprise Server",
+    "uninstallDisplayName": "AnbarMeh Enterprise Server (PostgreSQL + Backend API)",
+    "include": "electron/installer-server.nsh"
+  },
+  "files": [
+    "electron/main.cjs",
+    "electron/preload.cjs",
+    "electron/server-splash.html",
+    "public/favicon.ico",
+    "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": "dist/server.cjs",
+      "to": "dist/server.cjs"
+    },
+    {
+      "from": "vendor/pgsql",
+      "to": "pgsql"
+    },
+    {
+      "from": "public/favicon.ico",
+      "to": "public/favicon.ico"
+    }
+  ]
+}
