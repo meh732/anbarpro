@@ -20,7 +20,12 @@
 
   !macro customInit
     StrCpy $AnbarMehPort "3000"
-    StrCpy $AnbarMehDataDir "$COMMONAPPDATA\AnbarMeh Enterprise Server\data"
+    ExpandEnvStrings $0 "%ProgramData%"
+    ${If} $0 == ""
+    ${OrIf} $0 == "%ProgramData%"
+      StrCpy $0 "C:\ProgramData"
+    ${EndIf}
+    StrCpy $AnbarMehDataDir "$0\AnbarMeh Enterprise Server\data"
 
     ; Resolve authoritative data dir (existing pointer -> legacy APPDATA -> ProgramData)
     nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; $$ptr = Join-Path $$pd 'data_path.txt'; $$legacy = Join-Path $$env:APPDATA 'AnbarMeh Enterprise Server\data'; $$fresh = Join-Path $$pd 'data'; $$chosen = $$fresh; if (Test-Path $$ptr) { $$t = (Get-Content $$ptr -Raw).Trim(); if ($$t) { $$chosen = $$t } } elseif ((Test-Path (Join-Path $$legacy 'pgdata')) -or (Test-Path (Join-Path $$legacy 'server_database.json'))) { $$chosen = $$legacy }; [Console]::Write($$chosen)"`
@@ -32,7 +37,7 @@
       ${EndIf}
     ${EndIf}
 
-    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$file = Join-Path '${AnbarMehDataDir}' 'server_node_config.json'; if (Test-Path $$file) { try { $$c = Get-Content $$file -Raw | ConvertFrom-Json; if ($$c.configuredPort -ge 1024 -and $$c.configuredPort -le 65535 -and $$c.configuredPort -ne 5432 -and $$c.configuredPort -ne 5439) { [Console]::Write([string]$$c.configuredPort) } } catch {} }"`
+    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$file = Join-Path '$AnbarMehDataDir' 'server_node_config.json'; if (Test-Path $$file) { try { $$c = Get-Content $$file -Raw | ConvertFrom-Json; if ($$c.configuredPort -ge 1024 -and $$c.configuredPort -le 65535 -and $$c.configuredPort -ne 5432 -and $$c.configuredPort -ne 5439) { [Console]::Write([string]$$c.configuredPort) } } catch {} }"`
     Pop $0
     Pop $1
     ${If} $0 == 0
