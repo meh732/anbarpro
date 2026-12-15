@@ -1,14 +1,16 @@
 /**
- * Rasterizes the exact Web App SVG Icon (public/icon.svg) into:
- *   - public/icon-512.png, public/icon-192.png, public/maskable-icon-512.png, public/favicon.ico
- *   - src-tauri/icons/icon.ico, 32x32.png, 128x128.png, 128x128@2x.png, icon.png
- * Guarantees 100% identical visual appearance between Web and Windows Tauri Desktop.
+ * High-precision zero-dependency PNG/ICO icon pipeline.
+ * Reads the official AnbarMeh brand logo PNG (`public/assets/aistudio/Gemini_Generated_Image_y6zvuvy6zvuvy6zv_d56fd61c.png`
+ * or `public/app-logo.png`), trims transparent margins cleanly, downsamples with area-weighted box filtering,
+ * and emits identical icons for:
+ *   - Web & PWA: public/app-logo.png, public/icon-192.png, public/icon-512.png, public/maskable-icon-512.png, public/favicon.ico
+ *   - Electron (Server & Client): public/favicon.ico (multi-size 16/32/48/64/256), public/app-logo.png
+ *   - Tauri (Server & Client): src-tauri/icons/32x32.png, 128x128.png, 128x128@2x.png, icon.png, icon.ico
  */
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-// CRC32 Table for PNG chunks
 const crcTable = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
   let c = n;
@@ -36,177 +38,228 @@ function makePngChunk(type, data) {
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
 
-// Signed distance to a rounded rectangle [x, y, w, h, rx]
-function sdRoundedRect(px, py, x, y, w, h, r) {
-  const cx = x + w * 0.5;
-  const cy = y + h * 0.5;
-  const hx = w * 0.5 - r;
-  const hy = h * 0.5 - r;
-  const qx = Math.abs(px - cx) - hx;
-  const qy = Math.abs(py - cy) - hy;
-  const outDist = Math.hypot(Math.max(qx, 0), Math.max(qy, 0));
-  const inDist = Math.min(Math.max(qx, qy), 0);
-  return outDist + inDist - r;
-}
-
-// Point-in-polygon check for convex/isometric faces
-function pointInPoly(px, py, pts) {
-  let inside = false;
-  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-    const xi = pts[i][0], yi = pts[i][1];
-    const xj = pts[j][0], yj = pts[j][1];
-    const intersect = ((yi > py) !== (yj > py)) &&
-      (px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi);
-    if (intersect) inside = !inside;
-  }
-  return inside;
-}
-
-function blend(dstR, dstG, dstB, srcR, srcG, srcB, alpha) {
-  const a = Math.max(0, Math.min(1, alpha));
-  return [
-    Math.round(dstR * (1 - a) + srcR * a),
-    Math.round(dstG * (1 - a) + srcG * a),
-    Math.round(dstB * (1 - a) + srcB * a)
-  ];
-}
-
-// Isometric warehouse box polygons from public/icon.svg
-const TOP_FACE = [[256, 208], [308, 238], [256, 268], [204, 238]];
-const LEFT_FACE = [[204, 246], [256, 276], [256, 316], [204, 286]];
-const RIGHT_FACE = [[256, 276], [308, 246], [308, 286], [256, 316]];
-const PIN_POS = [180, 220, 260, 300];
-
-/**
- * Evaluates exact RGBA color of public/icon.svg in 512x512 coordinate space
- */
-function sampleWebIconSvg(u, v) {
-  // 1. Background rounded rect: width=512, height=512, rx=112
-  const dBg = sdRoundedRect(u, v, 0, 0, 512, 512, 112);
-  if (dBg > 0.8) {
-    return [0, 0, 0, 0];
-  }
-  const bgAlpha = dBg > -0.8 ? (0.8 - dBg) / 1.6 : 1.0;
-
-  // bg-grad: (0,0)->(512,512): 0% #312e81 (49,46,129), 50% #4f46e5 (79,70,229), 100% #0f172a (15,23,42)
-  const tBg = Math.max(0, Math.min(1, (u + v) / 1024));
-  let r, g, b;
-  if (tBg < 0.5) {
-    const k = tBg * 2;
-    r = 49 * (1 - k) + 79 * k;
-    g = 46 * (1 - k) + 70 * k;
-    b = 129 * (1 - k) + 229 * k;
-  } else {
-    const k = (tBg - 0.5) * 2;
-    r = 79 * (1 - k) + 15 * k;
-    g = 70 * (1 - k) + 23 * k;
-    b = 229 * (1 - k) + 42 * k;
+function decodePngRgba(pngBuffer) {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (pngBuffer.length < 24 || !pngBuffer.subarray(0, 8).equals(signature)) {
+    throw new Error('Invalid PNG signature');
   }
 
-  // accent-grad: 0% #38bdf8 (56,189,248) -> 100% #6366f1 (99,102,241)
-  const ar = 56 * (1 - tBg) + 99 * tBg;
-  const ag = 189 * (1 - tBg) + 102 * tBg;
-  const ab = 248 * (1 - tBg) + 241 * tBg;
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatChunks = [];
 
-  // 2. Subtle inner grid lines (160, 256, 352) between 64..448
-  if (u >= 64 && u <= 448 && v >= 64 && v <= 448) {
-    if (
-      Math.abs(u - 160) <= 1.2 || Math.abs(u - 256) <= 1.2 || Math.abs(u - 352) <= 1.2 ||
-      Math.abs(v - 160) <= 1.2 || Math.abs(v - 256) <= 1.2 || Math.abs(v - 352) <= 1.2
-    ) {
-      [r, g, b] = blend(r, g, b, 255, 255, 255, 0.07);
+  while (pos + 8 <= pngBuffer.length) {
+    const len = pngBuffer.readUInt32BE(pos);
+    const type = pngBuffer.subarray(pos + 4, pos + 8).toString('ascii');
+    const data = pngBuffer.subarray(pos + 8, pos + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
     }
+    pos += 12 + len;
   }
 
-  // 3. Electronic Pins (Left, Right, Top, Bottom) fill="#38bdf8" (56, 189, 248)
-  for (let i = 0; i < 4; i++) {
-    const p = PIN_POS[i];
-    const dLeft = sdRoundedRect(u, v, 96, p, 40, 16, 6);
-    const dRight = sdRoundedRect(u, v, 376, p, 40, 16, 6);
-    const dTop = sdRoundedRect(u, v, p, 96, 16, 40, 6);
-    const dBottom = sdRoundedRect(u, v, p, 376, 16, 40, 6);
-    const dPin = Math.min(dLeft, dRight, dTop, dBottom);
-    if (dPin < 0.8) {
-      const cov = dPin < -0.8 ? 1 : (0.8 - dPin) / 1.6;
-      [r, g, b] = blend(r, g, b, 56, 189, 248, cov);
-    }
+  if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) {
+    throw new Error(`Unsupported PNG format (bitDepth=${bitDepth}, colorType=${colorType})`);
   }
 
-  // 4. Central Chip Body: x=144, y=144, w=224, h=224, rx=36, fill=#1e1b4b (30,27,75), stroke=8 accent-grad
-  const dChip = sdRoundedRect(u, v, 144, 144, 224, 224, 36);
-  if (dChip < 4.5) {
-    if (dChip < -4.0) {
-      [r, g, b] = [30, 27, 75];
-    } else {
-      // Stroke region around dChip == 0 (width 8 -> -4..+4)
-      const strokeCov = 1 - Math.max(0, Math.abs(dChip) - 3.2) / 1.3;
-      if (dChip < 0) {
-        [r, g, b] = [30, 27, 75];
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  const stride = width * bpp;
+  const unfiltered = new Uint8Array(height * stride);
+
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const rowIn = y * (stride + 1) + 1;
+    const rowOut = y * stride;
+    const prevOut = (y - 1) * stride;
+
+    for (let i = 0; i < stride; i++) {
+      const x = raw[rowIn + i];
+      const a = i >= bpp ? unfiltered[rowOut + i - bpp] : 0;
+      const b = y > 0 ? unfiltered[prevOut + i] : 0;
+      const c = (y > 0 && i >= bpp) ? unfiltered[prevOut + i - bpp] : 0;
+      let val = x;
+      if (filter === 1) val = (x + a) & 0xff;
+      else if (filter === 2) val = (x + b) & 0xff;
+      else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        val = (x + (pa <= pb && pa <= pc ? a : (pb <= pc ? b : c))) & 0xff;
       }
-      [r, g, b] = blend(r, g, b, ar, ag, ab, strokeCov);
+      unfiltered[rowOut + i] = val;
     }
   }
 
-  // 5. Chip Inner Core: x=184, y=184, w=144, h=144, rx=20, fill=accent-grad (0.25), stroke=#38bdf8 width=4
-  const dCore = sdRoundedRect(u, v, 184, 184, 144, 144, 20);
-  if (dCore < 2.5) {
-    if (dCore < 0) {
-      [r, g, b] = blend(r, g, b, ar, ag, ab, 0.25);
-    }
-    if (Math.abs(dCore) <= 2.5) {
-      const sc = 1 - Math.max(0, Math.abs(dCore) - 1.5) / 1.0;
-      [r, g, b] = blend(r, g, b, 56, 189, 248, sc);
-    }
+  if (bpp === 4) {
+    return { width, height, rgba: unfiltered };
   }
 
-  // 6. Isometric 3D Warehouse Box inside Chip
-  if (u >= 200 && u <= 312 && v >= 204 && v <= 320) {
-    if (pointInPoly(u, v, TOP_FACE)) {
-      [r, g, b] = [56, 189, 248]; // #38bdf8
-    } else if (pointInPoly(u, v, LEFT_FACE)) {
-      [r, g, b] = [2, 132, 199];  // #0284c7
-    } else if (pointInPoly(u, v, RIGHT_FACE)) {
-      [r, g, b] = [3, 105, 161];  // #0369a1
-    }
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0, j = 0; i < unfiltered.length; i += 3, j += 4) {
+    rgba[j] = unfiltered[i];
+    rgba[j + 1] = unfiltered[i + 1];
+    rgba[j + 2] = unfiltered[i + 2];
+    rgba[j + 3] = 255;
   }
-
-  // 7. Active Status LED: cx=210, cy=210, r=10, fill=#10b981 (16, 185, 129)
-  const dLed = Math.hypot(u - 210, v - 210) - 10;
-  if (dLed < 0.8) {
-    const cov = dLed < -0.8 ? 1 : (0.8 - dLed) / 1.6;
-    [r, g, b] = blend(r, g, b, 16, 185, 129, cov);
-  }
-
-  return [Math.round(r), Math.round(g), Math.round(b), Math.round(bgAlpha * 255)];
+  return { width, height, rgba };
 }
 
 /**
- * Renders the Web Icon at any resolution (width x height) with 2x2 supersampling anti-aliasing
+ * Crops the transparent outer margin tightly into a centered square with balanced padding
  */
-function renderWebIconRgba(size) {
-  const rgba = new Uint8Array(size * size * 4);
-  const scale = 512 / size;
-  const subOffsets = [0.25, 0.75];
+function cropSquareWithPadding(img, padRatio = 0.08) {
+  const { width, height, rgba } = img;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
 
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      let rSum = 0, gSum = 0, bSum = 0, aSum = 0;
-      for (const oy of subOffsets) {
-        for (const ox of subOffsets) {
-          const u = (x + ox) * scale;
-          const v = (y + oy) * scale;
-          const [r, g, b, a] = sampleWebIconSvg(u, v);
-          rSum += r;
-          gSum += g;
-          bSum += b;
-          aSum += a;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const a = rgba[(y * width + x) * 4 + 3];
+      if (a > 12) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    return img;
+  }
+
+  const contentW = maxX - minX + 1;
+  const contentH = maxY - minY + 1;
+  const baseSide = Math.max(contentW, contentH);
+  const squareSide = Math.round(baseSide * (1 + padRatio * 2));
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const startX = Math.round(cx - squareSide * 0.5);
+  const startY = Math.round(cy - squareSide * 0.5);
+
+  const out = new Uint8Array(squareSide * squareSide * 4);
+  for (let y = 0; y < squareSide; y++) {
+    const sy = startY + y;
+    if (sy < 0 || sy >= height) continue;
+    for (let x = 0; x < squareSide; x++) {
+      const sx = startX + x;
+      if (sx < 0 || sx >= width) continue;
+      const srcIdx = (sy * width + sx) * 4;
+      const dstIdx = (y * squareSide + x) * 4;
+      out[dstIdx] = rgba[srcIdx];
+      out[dstIdx + 1] = rgba[srcIdx + 1];
+      out[dstIdx + 2] = rgba[srcIdx + 2];
+      out[dstIdx + 3] = rgba[srcIdx + 3];
+    }
+  }
+
+  return { width: squareSide, height: squareSide, rgba: out };
+}
+
+/**
+ * High-quality premultiplied-alpha area-averaging downsample
+ */
+function resizeRgba(img, targetSize) {
+  const { width, height, rgba } = img;
+  if (width === targetSize && height === targetSize) {
+    return img;
+  }
+
+  const out = new Uint8Array(targetSize * targetSize * 4);
+  const scaleX = width / targetSize;
+  const scaleY = height / targetSize;
+
+  for (let ty = 0; ty < targetSize; ty++) {
+    const y0 = ty * scaleY;
+    const y1 = Math.min(height, (ty + 1) * scaleY);
+    const iy0 = Math.floor(y0);
+    const iy1 = Math.min(height - 1, Math.floor(y1 - 1e-6));
+
+    for (let tx = 0; tx < targetSize; tx++) {
+      const x0 = tx * scaleX;
+      const x1 = Math.min(width, (tx + 1) * scaleX);
+      const ix0 = Math.floor(x0);
+      const ix1 = Math.min(width - 1, Math.floor(x1 - 1e-6));
+
+      let prSum = 0;
+      let pgSum = 0;
+      let pbSum = 0;
+      let aSum = 0;
+      let wSum = 0;
+
+      for (let sy = iy0; sy <= iy1; sy++) {
+        const wy = Math.min(sy + 1, y1) - Math.max(sy, y0);
+        if (wy <= 0) continue;
+        for (let sx = ix0; sx <= ix1; sx++) {
+          const wx = Math.min(sx + 1, x1) - Math.max(sx, x0);
+          if (wx <= 0) continue;
+          const weight = wx * wy;
+          const idx = (sy * width + sx) * 4;
+          const a = rgba[idx + 3] / 255;
+          prSum += rgba[idx] * a * weight;
+          pgSum += rgba[idx + 1] * a * weight;
+          pbSum += rgba[idx + 2] * a * weight;
+          aSum += rgba[idx + 3] * weight;
+          wSum += weight;
         }
       }
-      const idx = (y * size + x) * 4;
-      rgba[idx] = rSum >> 2;
-      rgba[idx + 1] = gSum >> 2;
-      rgba[idx + 2] = bSum >> 2;
-      rgba[idx + 3] = aSum >> 2;
+
+      const dstIdx = (ty * targetSize + tx) * 4;
+      if (wSum > 0 && aSum > 0) {
+        const avgA = aSum / wSum;
+        const normA = avgA / 255;
+        out[dstIdx] = Math.min(255, Math.round(prSum / wSum / normA));
+        out[dstIdx + 1] = Math.min(255, Math.round(pgSum / wSum / normA));
+        out[dstIdx + 2] = Math.min(255, Math.round(pbSum / wSum / normA));
+        out[dstIdx + 3] = Math.min(255, Math.round(avgA));
+      }
+    }
+  }
+
+  return { width: targetSize, height: targetSize, rgba: out };
+}
+
+/**
+ * Generates a clean maskable PWA icon (logo centered at 74% scale over soft slate-white backdrop)
+ */
+function buildMaskableIcon(squareImg, size = 512) {
+  const innerSize = Math.round(size * 0.74);
+  const fg = resizeRgba(squareImg, innerSize);
+  const offset = Math.round((size - innerSize) * 0.5);
+  const rgba = new Uint8Array(size * size * 4);
+
+  // Clean crisp soft off-white background (#f8fafc)
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 248;
+    rgba[i + 1] = 250;
+    rgba[i + 2] = 252;
+    rgba[i + 3] = 255;
+  }
+
+  for (let y = 0; y < innerSize; y++) {
+    for (let x = 0; x < innerSize; x++) {
+      const sIdx = (y * innerSize + x) * 4;
+      const dIdx = ((y + offset) * size + (x + offset)) * 4;
+      const alpha = fg.rgba[sIdx + 3] / 255;
+      rgba[dIdx] = Math.round(rgba[dIdx] * (1 - alpha) + fg.rgba[sIdx] * alpha);
+      rgba[dIdx + 1] = Math.round(rgba[dIdx + 1] * (1 - alpha) + fg.rgba[sIdx + 1] * alpha);
+      rgba[dIdx + 2] = Math.round(rgba[dIdx + 2] * (1 - alpha) + fg.rgba[sIdx + 2] * alpha);
+      rgba[dIdx + 3] = 255;
     }
   }
 
@@ -286,19 +339,18 @@ function createDibEntryFromImage(img) {
   return buf;
 }
 
-function createWindowsIco() {
+function createWindowsIco(squareImg) {
   const sizes = [16, 32, 48, 64];
-  const entries = sizes.map(sz => ({
+  const entries = sizes.map((sz) => ({
     width: sz,
     height: sz,
-    data: createDibEntryFromImage(renderWebIconRgba(sz))
+    data: createDibEntryFromImage(resizeRgba(squareImg, sz)),
   }));
 
-  const img256 = renderWebIconRgba(256);
   entries.push({
     width: 0,
     height: 0,
-    data: encodeRgbaToPngBuffer(img256)
+    data: encodeRgbaToPngBuffer(resizeRgba(squareImg, 256)),
   });
 
   const count = entries.length;
@@ -323,39 +375,56 @@ function createWindowsIco() {
     currentOffset += entry.data.length;
   });
 
-  return Buffer.concat([header, dirEntries, ...entries.map(e => e.data)]);
+  return Buffer.concat([header, dirEntries, ...entries.map((e) => e.data)]);
 }
 
-function syncAllWebAndTauriIcons() {
-  const iconsDir = path.join(process.cwd(), 'src-tauri', 'icons');
+function syncAllWebElectronAndTauriIcons() {
+  const root = process.cwd();
+  const sourceCandidates = [
+    path.join(root, 'public', 'assets', 'aistudio', 'Gemini_Generated_Image_y6zvuvy6zvuvy6zv_d56fd61c.png'),
+    path.join(root, 'public', 'app-logo.png'),
+    path.join(root, 'public', 'icon-512.png'),
+  ];
+
+  const srcPath = sourceCandidates.find((p) => fs.existsSync(p));
+  if (!srcPath) {
+    console.warn('[AppIcons] Source logo PNG not found; keeping existing icons.');
+    return;
+  }
+
+  const decoded = decodePngRgba(fs.readFileSync(srcPath));
+  const squareBase = cropSquareWithPadding(decoded, 0.08);
+
+  const png32 = encodeRgbaToPngBuffer(resizeRgba(squareBase, 32));
+  const png128 = encodeRgbaToPngBuffer(resizeRgba(squareBase, 128));
+  const png192 = encodeRgbaToPngBuffer(resizeRgba(squareBase, 192));
+  const png256 = encodeRgbaToPngBuffer(resizeRgba(squareBase, 256));
+  const png512 = encodeRgbaToPngBuffer(resizeRgba(squareBase, 512));
+  const maskable512 = encodeRgbaToPngBuffer(buildMaskableIcon(squareBase, 512));
+  const icoBuf = createWindowsIco(squareBase);
+
+  // 1. Write Tauri icons (src-tauri/icons/*) for Tauri Server & Client
+  const iconsDir = path.join(root, 'src-tauri', 'icons');
   if (!fs.existsSync(iconsDir)) {
     fs.mkdirSync(iconsDir, { recursive: true });
   }
-
-  const png32 = encodeRgbaToPngBuffer(renderWebIconRgba(32));
-  const png128 = encodeRgbaToPngBuffer(renderWebIconRgba(128));
-  const png192 = encodeRgbaToPngBuffer(renderWebIconRgba(192));
-  const png256 = encodeRgbaToPngBuffer(renderWebIconRgba(256));
-  const png512 = encodeRgbaToPngBuffer(renderWebIconRgba(512));
-  const icoBuf = createWindowsIco();
-
-  // 1. Write Tauri icons (src-tauri/icons/*)
   fs.writeFileSync(path.join(iconsDir, '32x32.png'), png32);
   fs.writeFileSync(path.join(iconsDir, '128x128.png'), png128);
   fs.writeFileSync(path.join(iconsDir, '128x128@2x.png'), png256);
   fs.writeFileSync(path.join(iconsDir, 'icon.png'), png512);
   fs.writeFileSync(path.join(iconsDir, 'icon.ico'), icoBuf);
 
-  // 2. Write Web & Electron icons (public/*) so Web, PWA, Electron, and Tauri all share the exact same icon
-  const publicDir = path.join(process.cwd(), 'public');
+  // 2. Write Web, PWA & Electron icons (public/*)
+  const publicDir = path.join(root, 'public');
   if (fs.existsSync(publicDir)) {
+    fs.writeFileSync(path.join(publicDir, 'app-logo.png'), png512);
     fs.writeFileSync(path.join(publicDir, 'icon-192.png'), png192);
     fs.writeFileSync(path.join(publicDir, 'icon-512.png'), png512);
-    fs.writeFileSync(path.join(publicDir, 'maskable-icon-512.png'), png512);
+    fs.writeFileSync(path.join(publicDir, 'maskable-icon-512.png'), maskable512);
     fs.writeFileSync(path.join(publicDir, 'favicon.ico'), icoBuf);
   }
 
-  console.log('[TauriIcons] Successfully generated identical Web & Tauri Windows icons from public/icon.svg design.');
+  console.log(`[AppIcons] Synced unified brand icons (Web, PWA, Electron Server/Client & Tauri) from ${path.basename(srcPath)}.`);
 }
 
-syncAllWebAndTauriIcons();
+syncAllWebElectronAndTauriIcons();

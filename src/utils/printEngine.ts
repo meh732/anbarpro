@@ -9,6 +9,48 @@ interface PrintOptions {
   hideUrlAndHeader?: boolean;
 }
 
+function escapeHtmlTitle(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isUnsafePrintUrl(rawUrl: string): boolean {
+  const normalized = rawUrl.replace(/[\u0000-\u0020\s]+/g, '').toLowerCase();
+  return (
+    normalized.startsWith('javascript:') ||
+    normalized.startsWith('vbscript:') ||
+    normalized.startsWith('data:text/html') ||
+    normalized.startsWith('data:application/xhtml')
+  );
+}
+
+function createSanitizedPrintHtml(sourceElement: HTMLElement): string {
+  const cloned = sourceElement.cloneNode(true) as HTMLElement;
+  const blockedTags = cloned.querySelectorAll('script, iframe, object, embed, base, meta');
+  blockedTags.forEach((el) => el.remove());
+
+  const urlAttrs = new Set(['href', 'src', 'xlink:href', 'action', 'formaction', 'poster']);
+  const allElements = [cloned, ...Array.from(cloned.querySelectorAll('*'))];
+  for (const el of allElements) {
+    const attrs = Array.from(el.attributes);
+    for (const attr of attrs) {
+      const nameLower = attr.name.toLowerCase();
+      if (nameLower.startsWith('on') || nameLower === 'srcdoc') {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (urlAttrs.has(nameLower) && isUnsafePrintUrl(attr.value)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  }
+  return cloned.outerHTML;
+}
+
 /**
  * Print a specific DOM element in clean, high-contrast, official A4 format.
  * Uses an isolated hidden iframe to guarantee zero UI interference (no sidebars, navbars, or overlays).
@@ -63,16 +105,29 @@ export const printElement = (
         return;
       }
 
-      // Collect all stylesheets and style tags from current document
+      // Safely collect stylesheet links and inline styles without copying arbitrary markup
       const styleSheets = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))
-        .map(tag => tag.outerHTML)
+        .map((tag) => {
+          if (tag.tagName.toLowerCase() === 'link') {
+            const href = tag.getAttribute('href') || '';
+            if (!href || isUnsafePrintUrl(href)) return '';
+            return `<link rel="stylesheet" href="${escapeHtmlTitle(href)}" />`;
+          }
+          const cssText = (tag.textContent || '').replace(/<\/style/gi, '<\\/style');
+          return `<style>${cssText}</style>`;
+        })
+        .filter(Boolean)
         .join('\n');
+
+      const safeTitle = escapeHtmlTitle(title);
+      const safeOrientation = orientation === 'landscape' ? 'landscape' : 'portrait';
+      const safePrintableHtml = createSanitizedPrintHtml(targetElement);
 
       // Additional dedicated print layout CSS for pristine Persian document rendering
       const customPrintStyles = `
         <style>
           @page {
-            size: A4 ${orientation};
+            size: A4 ${safeOrientation};
             margin: 6mm 8mm 6mm 8mm;
           }
           *, *::before, *::after {
@@ -138,7 +193,7 @@ export const printElement = (
         <html lang="fa" dir="rtl">
           <head>
             <meta charset="utf-8" />
-            <title>${title}</title>
+            <title>${safeTitle}</title>
             <link rel="preconnect" href="https://fonts.googleapis.com">
             <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
             <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
@@ -147,7 +202,7 @@ export const printElement = (
           </head>
           <body class="bg-white text-slate-950 p-2 font-vazir" dir="rtl">
             <div class="print-container w-full max-w-full">
-              ${targetElement.outerHTML}
+              ${safePrintableHtml}
             </div>
           </body>
         </html>

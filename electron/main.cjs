@@ -11,13 +11,17 @@ let splashWindow = null;
 let tray = null;
 let serverProcess = null;
 let isQuitting = false;
+let explicitFullStop = false;
+let isManagedByExternalDaemon = false;
 let activePort = 3000;
 let activePgPort = null;
 let activeDataDir = null;
 let embeddedPgBinDir = null;
 let embeddedPgDataDir = null;
 
-// Enforce single instance so duplicate central servers are never spawned
+const startHiddenInTray = process.argv.includes('--background') || process.argv.includes('--tray');
+
+// Enforce single GUI instance so duplicate windows are never spawned
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
@@ -27,27 +31,79 @@ if (!gotTheLock) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
+    } else {
+      createWindow(true);
     }
   });
 }
 
 function resolveAppDataDir() {
-  if (process.env.DATA_DIR) {
-    return path.resolve(process.env.DATA_DIR);
+  if (process.env.DATA_DIR && String(process.env.DATA_DIR).trim()) {
+    const resolved = path.resolve(String(process.env.DATA_DIR).trim());
+    fs.mkdirSync(resolved, { recursive: true });
+    return resolved;
   }
+
   const exeDir = path.dirname(process.execPath);
   const portableData = path.join(exeDir, 'data');
-  if (app.isPackaged && fs.existsSync(portableData)) {
+  if (
+    app.isPackaged &&
+    (fs.existsSync(path.join(portableData, 'server_database.json')) ||
+      fs.existsSync(path.join(portableData, 'pgdata')))
+  ) {
+    fs.mkdirSync(portableData, { recursive: true });
     return portableData;
   }
-  if (app.isPackaged) {
-    const userDataDir = path.join(app.getPath('userData'), 'data');
-    fs.mkdirSync(userDataDir, { recursive: true });
-    return userDataDir;
+
+  if (!app.isPackaged) {
+    const devData = path.resolve(__dirname, '..', 'data');
+    fs.mkdirSync(devData, { recursive: true });
+    return devData;
   }
-  const devData = path.resolve(__dirname, '..', 'data');
-  fs.mkdirSync(devData, { recursive: true });
-  return devData;
+
+  // Unified machine-wide data directory shared with Session-0 SYSTEM daemon
+  const programDataRoot = process.env.ProgramData || process.env.ALLUSERSPROFILE;
+  if (process.platform === 'win32' && programDataRoot) {
+    const sharedRoot = path.join(programDataRoot, 'AnbarMeh Enterprise Server');
+    const pointerFile = path.join(sharedRoot, 'data_path.txt');
+    if (fs.existsSync(pointerFile)) {
+      try {
+        const pointed = fs.readFileSync(pointerFile, 'utf-8').replace(/^\uFEFF/, '').trim();
+        if (pointed) {
+          fs.mkdirSync(pointed, { recursive: true });
+          return pointed;
+        }
+      } catch {}
+    }
+
+    const legacyUserData = path.join(app.getPath('userData'), 'data');
+    if (
+      fs.existsSync(path.join(legacyUserData, 'pgdata')) ||
+      fs.existsSync(path.join(legacyUserData, 'server_database.json'))
+    ) {
+      try {
+        fs.mkdirSync(sharedRoot, { recursive: true });
+        fs.writeFileSync(pointerFile, legacyUserData, 'utf-8');
+      } catch {}
+      return legacyUserData;
+    }
+
+    const machineData = path.join(sharedRoot, 'data');
+    try {
+      fs.mkdirSync(machineData, { recursive: true });
+      return machineData;
+    } catch {}
+  }
+
+  const userDataDir = path.join(app.getPath('userData'), 'data');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  return userDataDir;
+}
+
+function sanitizePgIdentifier(raw, fallback) {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9_]/g, '');
+  if (!cleaned || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(cleaned)) return fallback;
+  return cleaned;
 }
 
 function resolveConfiguredPort(dataDir) {
@@ -56,12 +112,27 @@ function resolveConfiguredPort(dataDir) {
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
       const p = Number(parsed?.configuredPort);
-      if (!isNaN(p) && p >= 1024 && p <= 65535) {
+      if (!isNaN(p) && p >= 1024 && p <= 65535 && p !== 5432 && p !== 5439) {
         return p;
       }
     }
   } catch {}
   return 3000;
+}
+
+function persistConfiguredPort(dataDir, newPort) {
+  try {
+    const cfgPath = path.join(dataDir, 'server_node_config.json');
+    let existing = {};
+    if (fs.existsSync(cfgPath)) {
+      existing = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
+    }
+    existing.configuredPort = newPort;
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify(existing, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[CentralServer] Could not persist configuredPort:', err?.message);
+  }
 }
 
 function resolveBundledServerPath() {
@@ -75,6 +146,15 @@ function resolveBundledServerPath() {
     if (c && fs.existsSync(c)) return c;
   }
   return candidates[0];
+}
+
+function resolveSupervisorScriptPath() {
+  const candidates = [
+    path.join(process.resourcesPath || '', 'service-supervisor.cjs'),
+    path.join(__dirname, 'service-supervisor.cjs'),
+    path.join(path.dirname(process.execPath), 'resources', 'service-supervisor.cjs'),
+  ];
+  return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
 
 function getOverrideBundlePath(dataDir) {
@@ -128,24 +208,90 @@ function resolveBundledPostgresBinDir() {
 
 function isLocalTcpPortFree(port) {
   return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.once('error', () => resolve(false));
-    srv.once('listening', () => {
-      srv.close(() => resolve(true));
+    const probe = net.createConnection({ host: '127.0.0.1', port });
+    let settled = false;
+    const finish = (free) => {
+      if (settled) return;
+      settled = true;
+      try { probe.destroy(); } catch {}
+      resolve(free);
+    };
+    probe.setTimeout(350);
+    probe.once('connect', () => finish(false));
+    probe.once('timeout', () => finish(false));
+    probe.once('error', () => {
+      const srv = net.createServer();
+      srv.once('error', () => finish(false));
+      srv.once('listening', () => {
+        srv.close(() => finish(true));
+      });
+      srv.listen(port, '127.0.0.1');
     });
-    srv.listen(port, '127.0.0.1');
   });
 }
 
-async function pickAvailablePostgresPort(preferredPort = 5432) {
-  const candidates = [preferredPort, 5439, 5440, 5441, 5442, 5443];
+async function pickAvailablePostgresPort(preferredPort = 5439) {
+  const candidates = Array.from(new Set([preferredPort, 5439, 5440, 5441, 5442, 5443, 5444, 5432]));
   for (const p of candidates) {
     if (await isLocalTcpPortFree(p)) return p;
   }
   return preferredPort;
 }
 
-function runCommandAsync(exePath, args, extraEnv = {}) {
+function isPidAlive(pid) {
+  if (!pid || !Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+function isExternalSupervisorRunning(dataDir) {
+  try {
+    const pidPath = path.join(dataDir, 'service-supervisor.pid');
+    if (fs.existsSync(pidPath)) {
+      const pid = parseInt(fs.readFileSync(pidPath, 'utf-8').trim(), 10);
+      if (pid && isPidAlive(pid)) return pid;
+    }
+  } catch {}
+  return null;
+}
+
+function readPostmasterPidInfo(pgDataDir) {
+  const pidFile = path.join(pgDataDir, 'postmaster.pid');
+  if (!fs.existsSync(pidFile)) return { exists: false, pid: null, port: null };
+  try {
+    const lines = fs.readFileSync(pidFile, 'utf-8').split(/\r?\n/);
+    const pid = parseInt((lines[0] || '').trim(), 10);
+    const port = parseInt((lines[3] || '').trim(), 10);
+    return {
+      exists: true,
+      pid: Number.isFinite(pid) ? pid : null,
+      port: Number.isFinite(port) ? port : null,
+    };
+  } catch {
+    return { exists: true, pid: null, port: null };
+  }
+}
+
+function updatePostgresConfPort(confPath, newPort) {
+  try {
+    if (!fs.existsSync(confPath)) return;
+    const raw = fs.readFileSync(confPath, 'utf-8');
+    if (/^\s*port\s*=/m.test(raw)) {
+      const updated = raw.replace(/^\s*port\s*=.*$/gm, `port = ${newPort}`);
+      fs.writeFileSync(confPath, updated, 'utf-8');
+    } else {
+      fs.appendFileSync(confPath, `\nport = ${newPort}\n`, 'utf-8');
+    }
+  } catch (err) {
+    console.warn('[EmbeddedPG] Failed updating postgresql.conf port:', err?.message);
+  }
+}
+
+function runCommandAsync(exePath, args, extraEnv = {}, timeoutMs = 45000) {
   return new Promise((resolve) => {
     execFile(
       exePath,
@@ -153,7 +299,7 @@ function runCommandAsync(exePath, args, extraEnv = {}) {
       {
         env: { ...process.env, ...extraEnv },
         windowsHide: true,
-        timeout: 60000,
+        timeout: timeoutMs,
       },
       (err, stdout, stderr) => {
         resolve({
@@ -181,12 +327,10 @@ function updateSplashStatus(text) {
  * SECURITY ARCHITECTURE:
  *   - Strictly binds PostgreSQL ONLY to 127.0.0.1 (loopback) — NEVER exposed on LAN/0.0.0.0.
  *   - Enforces scram-sha-256 password authentication with auto-generated 192-bit random password.
- *   - All clients connect exclusively through the Node.js Express Backend API (Port 3000).
  */
 async function ensureEmbeddedPostgresReady(dataDir) {
   const pgBin = resolveBundledPostgresBinDir();
   if (!pgBin) {
-    // Fallback: if external system PostgreSQL Windows service exists, ensure it's running
     if (process.platform === 'win32') {
       execFile(
         'powershell.exe',
@@ -216,7 +360,6 @@ async function ensureEmbeddedPostgresReady(dataDir) {
   embeddedPgBinDir = pgBin;
   embeddedPgDataDir = pgDataDir;
 
-  // Read existing config if already initialized
   let existingCfg = null;
   if (fs.existsSync(pgConfigFile)) {
     try {
@@ -224,7 +367,6 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     } catch {}
   }
 
-  // If user explicitly connected to a custom external PostgreSQL server, respect their config
   if (existingCfg && existingCfg.enabled && existingCfg.managedByEmbeddedServer === false) {
     activePgPort = Number(existingCfg.port || 5432);
     return true;
@@ -233,17 +375,16 @@ async function ensureEmbeddedPostgresReady(dataDir) {
   const pgVersionFile = path.join(pgDataDir, 'PG_VERSION');
   const isFirstInit = !fs.existsSync(pgVersionFile);
 
-  let pgUser = existingCfg?.user || 'anbarmeh_admin';
-  let pgDatabase = existingCfg?.database || 'anbarmeh_erp';
-  let pgPassword = existingCfg?.password || crypto.randomBytes(24).toString('hex');
+  const pgUser = sanitizePgIdentifier(existingCfg?.user, 'anbarmeh_admin');
+  const pgDatabase = sanitizePgIdentifier(existingCfg?.database, 'anbarmeh_erp');
+  const pgPassword = existingCfg?.password || crypto.randomBytes(24).toString('hex');
   let pgPort = Number(existingCfg?.port || 0);
 
   if (isFirstInit) {
     updateSplashStatus('نصب و پیکربندی اولیه پایگاه داده PostgreSQL 16 (فقط یک‌بار)...');
     fs.mkdirSync(pgDataDir, { recursive: true });
-    pgPort = await pickAvailablePostgresPort(5432);
+    pgPort = await pickAvailablePostgresPort(5439);
 
-    // Write temporary password file for initdb (never pass password via CLI args)
     const tmpPwFile = path.join(dataDir, `.pginit_${Date.now()}.tmp`);
     try {
       fs.writeFileSync(tmpPwFile, pgPassword, { encoding: 'utf-8', mode: 0o600 });
@@ -254,7 +395,7 @@ async function ensureEmbeddedPostgresReady(dataDir) {
         '--locale=C',
         '--auth=scram-sha-256',
         `--pwfile=${tmpPwFile}`,
-      ]);
+      ], {}, 60000);
       if (!initRes.ok) {
         console.error('[EmbeddedPG] initdb failed:', initRes.stderr || initRes.stdout);
         return false;
@@ -265,14 +406,10 @@ async function ensureEmbeddedPostgresReady(dataDir) {
       } catch {}
     }
 
-    // Strictly harden postgresql.conf (LOOPBACK 127.0.0.1 ONLY — NO LAN EXPOSURE!)
     const confPath = path.join(pgDataDir, 'postgresql.conf');
     const hardenedConf = [
       '',
-      '# =========================================================================',
       '# AnbarMeh Enterprise Security Hardening — STRICT LOOPBACK ISOLATION',
-      '# Clients MUST connect via Backend API (Port 3000), NEVER directly to PG.',
-      '# =========================================================================',
       "listen_addresses = '127.0.0.1'",
       `port = ${pgPort}`,
       'max_connections = 100',
@@ -286,7 +423,6 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     ].join('\n');
     fs.appendFileSync(confPath, hardenedConf, 'utf-8');
 
-    // Strictly harden pg_hba.conf (LOOPBACK 127.0.0.1 / ::1 ONLY with scram-sha-256)
     const hbaPath = path.join(pgDataDir, 'pg_hba.conf');
     const hardenedHba = [
       '# AnbarMeh Enterprise Security Policy — Loopback ONLY (NO LAN/Remote DB Connections)',
@@ -296,64 +432,107 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     ].join('\n');
     fs.writeFileSync(hbaPath, hardenedHba, 'utf-8');
   } else {
-    pgPort = pgPort || 5432;
+    pgPort = pgPort || 5439;
   }
 
   activePgPort = pgPort;
 
-  // Check if embedded PostgreSQL is already running
-  const statusRes = await runCommandAsync(pgCtlExe, ['-D', pgDataDir, 'status']);
-  if (!statusRes.ok) {
-    updateSplashStatus(`در حال فعال‌سازی سرویس PostgreSQL 16 (پورت داخلی 127.0.0.1:${pgPort})...`);
-    // Clean stale postmaster.pid if previous Windows shutdown was abrupt
-    const pidFile = path.join(pgDataDir, 'postmaster.pid');
-    if (fs.existsSync(pidFile) && (await isLocalTcpPortFree(pgPort))) {
-      try {
-        fs.unlinkSync(pidFile);
-      } catch {}
+  const pidFile = path.join(pgDataDir, 'postmaster.pid');
+  const pidInfo = readPostmasterPidInfo(pgDataDir);
+  let pgAlreadyRunning = false;
+
+  if (pidInfo.exists && pidInfo.pid && isPidAlive(pidInfo.pid)) {
+    const runningPort = pidInfo.port || pgPort;
+    if (!(await isLocalTcpPortFree(runningPort))) {
+      const quickStatus = await runCommandAsync(pgCtlExe, ['-D', pgDataDir, 'status'], {}, 5000);
+      if (quickStatus.ok) {
+        pgAlreadyRunning = true;
+        pgPort = runningPort;
+        activePgPort = pgPort;
+      }
     }
-    const startRes = await runCommandAsync(pgCtlExe, [
-      '-D', pgDataDir,
-      '-l', pgLogFile,
-      '-o', `-h 127.0.0.1 -p ${pgPort}`,
-      '-w',
-      '-t', '30',
-      'start',
-    ]);
+  }
+
+  if (!pgAlreadyRunning) {
+    if (fs.existsSync(pidFile)) {
+      try { fs.unlinkSync(pidFile); } catch {}
+    }
+
+    if (!(await isLocalTcpPortFree(pgPort))) {
+      const freePort = await pickAvailablePostgresPort(5439);
+      if (freePort !== pgPort) {
+        console.warn(`[EmbeddedPG] Port ${pgPort} is occupied by another service. Switching embedded PG to ${freePort}.`);
+        pgPort = freePort;
+        activePgPort = pgPort;
+        updatePostgresConfPort(path.join(pgDataDir, 'postgresql.conf'), pgPort);
+      }
+    }
+
+    updateSplashStatus(`در حال فعال‌سازی سریع سرویس PostgreSQL 16 (پورت داخلی 127.0.0.1:${pgPort})...`);
+    const startRes = await runCommandAsync(
+      pgCtlExe,
+      [
+        '-D', pgDataDir,
+        '-l', pgLogFile,
+        '-o', `-h 127.0.0.1 -p ${pgPort}`,
+        '-w',
+        '-t', '15',
+        'start',
+      ],
+      {},
+      22000
+    );
     if (!startRes.ok) {
       console.error('[EmbeddedPG] pg_ctl start failed:', startRes.stderr || startRes.stdout);
       return false;
     }
   }
 
-  // Ensure database anbarmeh_erp exists
-  updateSplashStatus('در حال بررسی و اتصال خودکار به دیتابیس anbarmeh_erp...');
-  const checkDbRes = await runCommandAsync(
-    psqlExe,
-    ['-h', '127.0.0.1', '-p', String(pgPort), '-U', pgUser, '-d', 'postgres', '-tAc', `SELECT 1 FROM pg_database WHERE datname='${pgDatabase}'`],
-    { PGPASSWORD: pgPassword }
-  );
-  if (checkDbRes.ok && checkDbRes.stdout.trim() !== '1') {
-    await runCommandAsync(
+  let dbInitialized = Boolean(existingCfg?.dbInitialized && existingCfg?.database === pgDatabase);
+  if (!dbInitialized) {
+    updateSplashStatus('در حال بررسی و ساخت دیتابیس اولیه anbarmeh_erp...');
+    const checkDbRes = await runCommandAsync(
       psqlExe,
-      ['-h', '127.0.0.1', '-p', String(pgPort), '-U', pgUser, '-d', 'postgres', '-c', `CREATE DATABASE ${pgDatabase} ENCODING 'UTF8';`],
-      { PGPASSWORD: pgPassword }
+      ['-h', '127.0.0.1', '-p', String(pgPort), '-U', pgUser, '-d', 'postgres', '-tAc', `SELECT 1 FROM pg_database WHERE datname='${pgDatabase}'`],
+      { PGPASSWORD: pgPassword },
+      10000
     );
+    if (checkDbRes.ok && checkDbRes.stdout.trim() !== '1') {
+      await runCommandAsync(
+        psqlExe,
+        ['-h', '127.0.0.1', '-p', String(pgPort), '-U', pgUser, '-d', 'postgres', '-c', `CREATE DATABASE "${pgDatabase}" ENCODING 'UTF8';`],
+        { PGPASSWORD: pgPassword },
+        12000
+      );
+      dbInitialized = true;
+    } else if (checkDbRes.ok) {
+      dbInitialized = true;
+    }
   }
 
-  // Persist postgres_config.json automatically so dist/server.cjs connects seamlessly on boot
-  const configPayload = {
-    enabled: true,
-    host: '127.0.0.1',
-    port: pgPort,
-    database: pgDatabase,
-    user: pgUser,
-    password: pgPassword,
-    ssl: false,
-    managedByEmbeddedServer: true,
-  };
-  fs.writeFileSync(pgConfigFile, JSON.stringify(configPayload, null, 2), { encoding: 'utf-8', mode: 0o600 });
-  console.log(`[EmbeddedPG] PostgreSQL 16 active on 127.0.0.1:${pgPort} (Database: ${pgDatabase}, Loopback-Only Hardened)`);
+  if (
+    !existingCfg ||
+    existingCfg.port !== pgPort ||
+    existingCfg.database !== pgDatabase ||
+    existingCfg.user !== pgUser ||
+    existingCfg.password !== pgPassword ||
+    existingCfg.dbInitialized !== dbInitialized ||
+    !existingCfg.enabled
+  ) {
+    const configPayload = {
+      enabled: true,
+      host: '127.0.0.1',
+      port: pgPort,
+      database: pgDatabase,
+      user: pgUser,
+      password: pgPassword,
+      ssl: false,
+      managedByEmbeddedServer: true,
+      dbInitialized,
+    };
+    fs.writeFileSync(pgConfigFile, JSON.stringify(configPayload, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  }
+  console.log(`[EmbeddedPG] PostgreSQL 16 active on 127.0.0.1:${pgPort} (Database: ${pgDatabase})`);
   return true;
 }
 
@@ -369,26 +548,64 @@ function stopEmbeddedPostgresSync() {
       stdio: 'ignore',
     });
     console.log('[EmbeddedPG] PostgreSQL 16 stopped cleanly.');
-  } catch {
-    // Ignore if already stopped
-  }
+  } catch {}
 }
 
-function checkHealth(port) {
+function probePortIdentity(port) {
   return new Promise((resolve) => {
     const req = http.get(
-      { host: '127.0.0.1', port, path: '/api/health', timeout: 800 },
+      { host: '127.0.0.1', port, path: '/api/health', timeout: 850 },
       (res) => {
-        res.resume();
-        resolve(res.statusCode === 200);
+        let body = '';
+        res.on('data', (chunk) => {
+          if (body.length < 16384) body += String(chunk);
+        });
+        res.on('end', () => {
+          if (res.statusCode === 200) {
+            try {
+              const json = JSON.parse(body);
+              if (
+                json &&
+                (json.service === 'AnbarMeh-Central-Server' ||
+                  json.serverMode === 'centralized_multiuser' ||
+                  json.app === 'AnbarMeh')
+              ) {
+                return resolve('anbarmeh');
+              }
+            } catch {}
+          }
+          resolve('occupied');
+        });
       }
     );
-    req.on('error', () => resolve(false));
+    req.on('error', async (err) => {
+      if (err && err.code === 'ECONNREFUSED') {
+        const free = await isLocalTcpPortFree(port);
+        return resolve(free ? 'free' : 'occupied');
+      }
+      resolve('occupied');
+    });
     req.on('timeout', () => {
       req.destroy();
-      resolve(false);
+      resolve('occupied');
     });
   });
+}
+
+async function checkHealth(port) {
+  return (await probePortIdentity(port)) === 'anbarmeh';
+}
+
+async function pickFreeApiPort(preferredPort) {
+  const candidates = [preferredPort, 3010, 3020, 3030, 3040, 3050, 3100, 3500, 4000];
+  for (let p = 3011; p <= 3099; p++) {
+    if (!candidates.includes(p)) candidates.push(p);
+  }
+  for (const p of candidates) {
+    const identity = await probePortIdentity(p);
+    if (identity === 'free') return p;
+  }
+  return preferredPort + 1;
 }
 
 async function waitForServerReady(port, maxAttempts = 50) {
@@ -412,18 +629,72 @@ async function stopCentralServerProcess() {
       }
     };
     proc.once('exit', done);
-    try {
-      proc.kill('SIGTERM');
-    } catch {
-      done();
-    }
+    try { proc.kill('SIGTERM'); } catch { done(); }
     setTimeout(() => {
-      try {
-        if (!proc.killed) proc.kill('SIGKILL');
-      } catch {}
+      try { if (!proc.killed) proc.kill('SIGKILL'); } catch {}
       done();
     }, 3500);
   });
+}
+
+async function stopExternalDaemonAndPostgres(dataDir) {
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('schtasks', ['/End', '/TN', 'AnbarMehEnterpriseServerDaemon'], {
+        windowsHide: true,
+        timeout: 4000,
+        stdio: 'ignore',
+      });
+    } catch {}
+  }
+  const supPid = isExternalSupervisorRunning(dataDir);
+  if (supPid) {
+    try { process.kill(supPid, 'SIGTERM'); } catch {}
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  await stopCentralServerProcess();
+  stopEmbeddedPostgresSync();
+}
+
+async function launchDetachedSupervisorIfAvailable(dataDir) {
+  const supScript = resolveSupervisorScriptPath();
+  if (!supScript) return false;
+
+  // Try starting registered SYSTEM Scheduled Task first on Windows
+  if (process.platform === 'win32') {
+    const runTask = await runCommandAsync('schtasks', ['/Run', '/TN', 'AnbarMehEnterpriseServerDaemon'], {}, 5000);
+    if (runTask.ok) {
+      updateSplashStatus('در حال اتصال به سرویس ۲۴ ساعته پس‌زمینه ویندوز...');
+      const ready = await waitForServerReady(activePort, 40);
+      if (ready) {
+        isManagedByExternalDaemon = true;
+        return true;
+      }
+    }
+  }
+
+  // Fallback: launch headless service-supervisor.cjs detached so it keeps PostgreSQL & API alive when GUI closes
+  try {
+    const child = spawn(process.execPath, [supScript], {
+      cwd: path.dirname(supScript),
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        NODE_ENV: 'production',
+        DATA_DIR: dataDir,
+      },
+    });
+    child.unref();
+    isManagedByExternalDaemon = true;
+    updateSplashStatus('در حال راه‌اندازی سرویس دائمی پس‌زمینه و PostgreSQL 16...');
+    return await waitForServerReady(activePort, 50);
+  } catch (err) {
+    console.warn('[Daemon] Could not launch detached supervisor:', err?.message);
+    return false;
+  }
 }
 
 async function startCentralServer(dataDir, forceRestart = false) {
@@ -431,9 +702,50 @@ async function startCentralServer(dataDir, forceRestart = false) {
   activePort = resolveConfiguredPort(dataDir);
 
   if (forceRestart) {
-    await stopCentralServerProcess();
-  } else if (await checkHealth(activePort)) {
+    if (isManagedByExternalDaemon) {
+      await stopExternalDaemonAndPostgres(dataDir);
+      isManagedByExternalDaemon = false;
+    } else {
+      await stopCentralServerProcess();
+    }
+  }
+
+  // Check if Session-0 Windows Service or another live AnbarMeh daemon is already running!
+  const identity = await probePortIdentity(activePort);
+  if (identity === 'anbarmeh') {
+    isManagedByExternalDaemon = Boolean(isExternalSupervisorRunning(dataDir)) || !serverProcess;
+    try {
+      const pgCfgPath = path.join(dataDir, 'postgres_config.json');
+      if (fs.existsSync(pgCfgPath)) {
+        const pgCfg = JSON.parse(fs.readFileSync(pgCfgPath, 'utf-8'));
+        if (pgCfg?.port) activePgPort = Number(pgCfg.port);
+      }
+    } catch {}
     return true;
+  }
+
+  // On packaged builds, prefer running headless supervisor so closing GUI never kills LAN clients/PostgreSQL
+  if (app.isPackaged && !forceRestart) {
+    const startedViaSupervisor = await launchDetachedSupervisorIfAvailable(dataDir);
+    if (startedViaSupervisor) {
+      try {
+        const pgCfgPath = path.join(dataDir, 'postgres_config.json');
+        if (fs.existsSync(pgCfgPath)) {
+          const pgCfg = JSON.parse(fs.readFileSync(pgCfgPath, 'utf-8'));
+          if (pgCfg?.port) activePgPort = Number(pgCfg.port);
+        }
+      } catch {}
+      return true;
+    }
+  }
+
+  await ensureEmbeddedPostgresReady(dataDir);
+
+  if (identity === 'occupied') {
+    const nextPort = await pickFreeApiPort(activePort);
+    console.warn(`[CentralServer] Port ${activePort} is occupied by another app. Switching AnbarMeh API to port ${nextPort}.`);
+    activePort = nextPort;
+    persistConfiguredPort(dataDir, activePort);
   }
 
   const resolved = resolveServerBundlePath(dataDir);
@@ -508,6 +820,7 @@ function getAppIconPath() {
 }
 
 function createSplashWindow() {
+  if (startHiddenInTray) return;
   splashWindow = new BrowserWindow({
     width: 520,
     height: 360,
@@ -533,9 +846,11 @@ function refreshSystemTrayMenu() {
     {
       label: 'باز کردن پنل سرور انبارمه (Open AnbarMeh Server)',
       click: () => {
-        if (mainWindow) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.show();
           mainWindow.focus();
+        } else {
+          createWindow(true);
         }
       },
     },
@@ -545,14 +860,36 @@ function refreshSystemTrayMenu() {
     },
     {
       label: activePgPort
-        ? `PostgreSQL 16 فعال روی 127.0.0.1:${activePgPort} (ایزوله و امن)`
+        ? `PostgreSQL 16 فعال روی 127.0.0.1:${activePgPort} (۲۴ ساعته و ایزوله)`
         : 'موتور پایگاه داده: SQLite WAL (آماده اتصال PostgreSQL)',
       enabled: false,
     },
     { type: 'separator' },
     {
-      label: 'خروج کامل و توقف سرور + PostgreSQL (Quit Server)',
+      label: 'راه‌اندازی مجدد سرویس پس‌زمینه (Restart Server)',
       click: () => {
+        const dataDir = activeDataDir || resolveAppDataDir();
+        void startCentralServer(dataDir, true).then(() => {
+          refreshSystemTrayMenu();
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            void mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
+          }
+        });
+      },
+    },
+    {
+      label: 'بستن پنجره رابط کاربری (حفظ فعالیت سرور در پس‌زمینه)',
+      click: () => {
+        explicitFullStop = false;
+        isQuitting = true;
+        app.quit();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'توقف کامل سرویس سرور و PostgreSQL (Full Stop)',
+      click: () => {
+        explicitFullStop = true;
         isQuitting = true;
         app.quit();
       },
@@ -568,14 +905,24 @@ function createSystemTray() {
   tray = new Tray(icon);
   refreshSystemTrayMenu();
   tray.on('double-click', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
       mainWindow.focus();
+    } else {
+      createWindow(true);
     }
   });
 }
 
-function createWindow() {
+function createWindow(showImmediately = !startHiddenInTray) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (showImmediately) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    return;
+  }
+
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -598,11 +945,12 @@ function createWindow() {
       splashWindow.close();
       splashWindow = null;
     }
-    mainWindow?.maximize();
-    mainWindow?.show();
+    if (showImmediately) {
+      mainWindow?.maximize();
+      mainWindow?.show();
+    }
   });
 
-  // Keep Central Server + PostgreSQL alive in System Tray when user clicks Close (X)
   mainWindow.on('close', (event) => {
     if (!isQuitting && tray) {
       event.preventDefault();
@@ -610,10 +958,41 @@ function createWindow() {
     }
   });
 
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
   mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
 }
 
 ipcMain.handle('server:get-active-port', () => activePort);
+
+ipcMain.handle('server:get-daemon-status', () => {
+  const dataDir = activeDataDir || resolveAppDataDir();
+  return {
+    activePort,
+    activePgPort,
+    isManagedByExternalDaemon,
+    externalSupervisorPid: isExternalSupervisorRunning(dataDir),
+  };
+});
+
+ipcMain.handle('server:restart-daemon', async () => {
+  const dataDir = activeDataDir || resolveAppDataDir();
+  const ok = await startCentralServer(dataDir, true);
+  refreshSystemTrayMenu();
+  if (ok && mainWindow && !mainWindow.isDestroyed()) {
+    await mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
+  }
+  return { success: ok, activePort };
+});
+
+ipcMain.handle('server:full-stop-all', async () => {
+  explicitFullStop = true;
+  isQuitting = true;
+  setTimeout(() => app.quit(), 150);
+  return { success: true };
+});
 
 ipcMain.handle('server:apply-new-port', async (_event, rawNewPort) => {
   const portNum = Number(rawNewPort);
@@ -621,7 +1000,6 @@ ipcMain.handle('server:apply-new-port', async (_event, rawNewPort) => {
     return { success: false, message: 'شماره پورت نامعتبر یا رزرو شده برای PostgreSQL است.' };
   }
 
-  // Wait briefly until the Express server binds the new port dynamically
   const ready = await waitForServerReady(portNum, 25);
   if (!ready) {
     return { success: false, message: `پورت ${portNum} هنوز آماده دریافت درخواست نیست.` };
@@ -663,9 +1041,9 @@ ipcMain.handle('server:launch-installer-upgrade', async (_event, rawInstallerPat
       return { success: false, message: 'فایل نصاب دانلودشده یافت نشد.' };
     }
 
+    explicitFullStop = true;
     isQuitting = true;
-    await stopCentralServerProcess();
-    stopEmbeddedPostgresSync();
+    await stopExternalDaemonAndPostgres(dataDir);
 
     const child = spawn(resolvedPath, [], {
       detached: true,
@@ -681,6 +1059,7 @@ ipcMain.handle('server:launch-installer-upgrade', async (_event, rawInstallerPat
 
     return { success: true };
   } catch (err) {
+    explicitFullStop = false;
     isQuitting = false;
     return { success: false, message: err?.message || 'خطا در اجرای فایل نصاب جدید' };
   }
@@ -689,15 +1068,24 @@ ipcMain.handle('server:launch-installer-upgrade', async (_event, rawInstallerPat
 app.whenReady().then(async () => {
   const dataDir = resolveAppDataDir();
   activeDataDir = dataDir;
+
+  if (app.isPackaged && process.platform === 'win32') {
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: true,
+        args: ['--background'],
+      });
+    } catch {}
+  }
+
   createSplashWindow();
-  await ensureEmbeddedPostgresReady(dataDir);
   await startCentralServer(dataDir);
   createSystemTray();
-  createWindow();
+  createWindow(!startHiddenInTray);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      createWindow(true);
     } else {
       mainWindow?.show();
     }
@@ -706,12 +1094,18 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
-  if (serverProcess) {
-    try {
-      serverProcess.kill('SIGTERM');
-    } catch {}
+  const dataDir = activeDataDir || resolveAppDataDir();
+  // Only stop PostgreSQL/Daemon if user explicitly clicked "Full Stop" or running local dev mode without external daemon
+  if (explicitFullStop || (!app.isPackaged && !isManagedByExternalDaemon)) {
+    if (explicitFullStop) {
+      void stopExternalDaemonAndPostgres(dataDir);
+    } else {
+      if (serverProcess) {
+        try { serverProcess.kill('SIGTERM'); } catch {}
+      }
+      stopEmbeddedPostgresSync();
+    }
   }
-  stopEmbeddedPostgresSync();
 });
 
 app.on('window-all-closed', () => {

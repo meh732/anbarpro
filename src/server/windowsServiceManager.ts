@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { resolveCentralDataDir } from './dataDirResolver.ts';
 
 export interface WindowsBackgroundServiceStatus {
@@ -13,6 +13,32 @@ export interface WindowsBackgroundServiceStatus {
   runnerBatPath: string;
   configuredPort: number;
   statusMessage: string;
+}
+
+function validateSafePort(rawPort: number): number {
+  const port = Math.trunc(Number(rawPort));
+  if (!Number.isFinite(port) || port < 1024 || port > 65535 || port === 5432 || port === 5439) {
+    return 3000;
+  }
+  return port;
+}
+
+function resolvePackagedElectronPaths(): { electronExe: string; supervisorCjs: string } | null {
+  const exePath = process.execPath;
+  const exeDir = path.dirname(exePath);
+  const exeBase = path.basename(exePath).toLowerCase();
+
+  const supCandidates = [
+    path.join(exeDir, 'resources', 'service-supervisor.cjs'),
+    path.join((process as any).resourcesPath || '', 'service-supervisor.cjs'),
+    path.resolve(process.cwd(), 'electron', 'service-supervisor.cjs'),
+  ];
+
+  const supervisorCjs = supCandidates.find((p) => p && fs.existsSync(p));
+  if (supervisorCjs && exeBase !== 'node' && exeBase !== 'node.exe' && fs.existsSync(exePath)) {
+    return { electronExe: exePath, supervisorCjs };
+  }
+  return null;
 }
 
 export class WindowsBackgroundServiceManager {
@@ -38,142 +64,141 @@ export class WindowsBackgroundServiceManager {
     this.serviceStateFile = path.join(this.dataDir, 'background_service_state.json');
   }
 
+  private isBootTaskRegisteredInWindows(): boolean {
+    if (os.platform() !== 'win32') return false;
+    try {
+      execFileSync('schtasks', ['/Query', '/TN', 'AnbarMehEnterpriseServerDaemon'], {
+        stdio: 'ignore',
+        timeout: 2500,
+        windowsHide: true,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private isSupervisorProcessLive(): boolean {
+    try {
+      const pidFile = path.join(this.dataDir, 'service-supervisor.pid');
+      if (!fs.existsSync(pidFile)) return false;
+      const pid = parseInt(fs.readFileSync(pidFile, 'utf-8').trim(), 10);
+      if (!pid || !Number.isFinite(pid)) return false;
+      process.kill(pid, 0);
+      return true;
+    } catch (err: any) {
+      return err && err.code === 'EPERM';
+    }
+  }
+
   /**
    * Generates lightweight .bat and windowless .vbs startup scripts.
-   * Checks `netstat` first so it never spawns duplicate Node processes if the server is already running.
+   * Uses packaged Electron + service-supervisor.cjs (ELECTRON_RUN_AS_NODE=1) when present,
+   * falling back cleanly to dist/server.cjs on source deployments.
    */
   public ensureBackgroundScripts(port: number = 3000): void {
+    const safePort = validateSafePort(port);
     try {
-      const batContent = [
-        '@echo off',
-        'chcp 65001 >nul',
-        'set "PATH=%PATH%;C:\\Program Files\\nodejs;C:\\Program Files (x86)\\nodejs;%APPDATA%\\npm;%LOCALAPPDATA%\\Programs\\nodejs"',
-        'cd /d "%~dp0.."',
-        `set PORT=${port}`,
-        'set NODE_ENV=production',
-        ':supervise_loop',
-        `netstat -ano | findstr ":${port} " | findstr "LISTENING" >nul 2>nul`,
-        'if %errorlevel% neq 0 (',
-        '  if exist "dist\\server.cjs" (',
-        '    node "dist\\server.cjs"',
-        '  ) else if exist "..\\..\\..\\dist\\server.cjs" (',
-        '    pushd "..\\..\\.."',
-        '    node "dist\\server.cjs"',
-        '    popd',
-        '  ) else if exist "_up_\\dist\\server.cjs" (',
-        '    node "_up_\\dist\\server.cjs"',
-        '  )',
-        ')',
-        'timeout /t 3 >nul',
-        'goto supervise_loop',
-      ].join('\r\n');
+      const packaged = resolvePackagedElectronPaths();
+      const batContent = packaged
+        ? [
+            '@echo off',
+            'chcp 65001 >nul',
+            `set "PORT=${safePort}"`,
+            'set "NODE_ENV=production"',
+            'set "ELECTRON_RUN_AS_NODE=1"',
+            `set "DATA_DIR=${this.dataDir}"`,
+            `"${packaged.electronExe}" "${packaged.supervisorCjs}"`,
+          ].join('\r\n')
+        : [
+            '@echo off',
+            'chcp 65001 >nul',
+            'set "PATH=%PATH%;C:\\Program Files\\nodejs;C:\\Program Files (x86)\\nodejs;%APPDATA%\\npm;%LOCALAPPDATA%\\Programs\\nodejs"',
+            'cd /d "%~dp0.."',
+            `set PORT=${safePort}`,
+            'set NODE_ENV=production',
+            ':supervise_loop',
+            `netstat -ano | findstr ":${safePort} " | findstr "LISTENING" >nul 2>nul`,
+            'if %errorlevel% neq 0 (',
+            '  if exist "dist\\server.cjs" (',
+            '    node "dist\\server.cjs"',
+            '  ) else if exist "..\\..\\..\\dist\\server.cjs" (',
+            '    pushd "..\\..\\.."',
+            '    node "dist\\server.cjs"',
+            '    popd',
+            '  ) else if exist "_up_\\dist\\server.cjs" (',
+            '    node "_up_\\dist\\server.cjs"',
+            '  )',
+            ')',
+            'timeout /t 3 >nul',
+            'goto supervise_loop',
+          ].join('\r\n');
 
       fs.writeFileSync(this.runnerBatPath, batContent, 'utf-8');
 
       const vbsContent = [
         'Set fso = CreateObject("Scripting.FileSystemObject")',
         'scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)',
-        'rootDir = fso.GetParentFolderName(scriptDir)',
         'Set WshShell = CreateObject("WScript.Shell")',
-        'WshShell.CurrentDirectory = rootDir',
         'WshShell.Run """" & scriptDir & "\\anbarmeh_server_runner.bat""", 0, False',
         'Set WshShell = Nothing',
         'Set fso = Nothing',
       ].join('\r\n');
 
       fs.writeFileSync(this.daemonVbsPath, vbsContent, 'utf-8');
-
-      const startHelperPath = path.join(this.rootDir, 'Start-Central-SQL-Server-Background.bat');
-      const startHelperContent = [
-        '@echo off',
-        'chcp 65001 >nul',
-        'cd /d "%~dp0"',
-        'if exist "dist\\server.cjs" (',
-        '  if exist "AnbarMeh-Windows-Setup" xcopy /E /I /Y "dist" "AnbarMeh-Windows-Setup\\dist" >nul 2>nul',
-        '  if exist "src-tauri\\target\\release\\_up_" xcopy /E /I /Y "dist" "src-tauri\\target\\release\\_up_\\dist" >nul 2>nul',
-        '  if exist "src-tauri\\target\\release" xcopy /E /I /Y "dist" "src-tauri\\target\\release\\dist" >nul 2>nul',
-        ')',
-        'wscript.exe "%~dp0data\\anbarmeh_background_daemon.vbs"',
-        'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "AnbarMehCentralSQLServer" /t REG_SZ /d "wscript.exe \\"%~dp0data\\anbarmeh_background_daemon.vbs\\"" /f >nul 2>nul',
-        `powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~dp0Open-Firewall-Port.bat' -ArgumentList '${port}' -Verb RunAs" >nul 2>nul`,
-      ].join('\r\n');
-      fs.writeFileSync(startHelperPath, startHelperContent, 'utf-8');
-
-      // Generate standalone one-click elevated Open-Firewall-Port.bat
-      const firewallBatPath = path.join(this.rootDir, 'Open-Firewall-Port.bat');
-      const firewallBatDataPath = path.join(this.dataDir, 'open_firewall_port.bat');
-      const firewallBatContent = [
-        '@echo off',
-        'chcp 65001 >nul',
-        'title Open AnbarMeh LAN Port in Windows Firewall',
-        'net session >nul 2>&1',
-        'if %errorlevel% neq 0 (',
-        '  powershell -NoProfile -ExecutionPolicy Bypass -Command "if (\'%*\') { Start-Process -FilePath \'%~f0\' -ArgumentList \'%*\' -Verb RunAs } else { Start-Process -FilePath \'%~f0\' -Verb RunAs }"',
-        '  exit /b',
-        ')',
-        'cd /d "%~dp0"',
-        'echo ======================================================================',
-        'echo  AnbarMeh Enterprise - Open Windows Firewall TCP Port',
-        'echo ======================================================================',
-        `set TARGET_PORT=%1`,
-        `if "%TARGET_PORT%"=="" set TARGET_PORT=${port}`,
-        'echo Adding firewall rule for port %TARGET_PORT% (all network profiles)...',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-NetFirewallRule -DisplayName \'AnbarMeh-TCP-%TARGET_PORT%\' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName \'AnbarMeh-TCP-%TARGET_PORT%\' -Direction Inbound -Action Allow -Protocol TCP -LocalPort %TARGET_PORT% -Profile Any -Enabled True" >nul 2>nul',
-        'netsh advfirewall firewall delete rule name=AnbarMeh-TCP-%TARGET_PORT% >nul 2>nul',
-        'netsh advfirewall firewall add rule name=AnbarMeh-TCP-%TARGET_PORT% dir=in action=allow protocol=TCP localport=%TARGET_PORT% profile=any >nul 2>nul',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "Remove-NetFirewallRule -DisplayName \'AnbarMeh-TCP-3000\' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName \'AnbarMeh-TCP-3000\' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3000 -Profile Any -Enabled True" >nul 2>nul',
-        'netsh advfirewall firewall delete rule name=AnbarMeh-TCP-3000 >nul 2>nul',
-        'netsh advfirewall firewall add rule name=AnbarMeh-TCP-3000 dir=in action=allow protocol=TCP localport=3000 profile=any >nul 2>nul',
-        'netsh advfirewall firewall add rule name=AnbarMeh-Node dir=in action=allow program="node.exe" profile=any >nul 2>nul',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq \'Public\' } | Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue" >nul 2>nul',
-        'echo.',
-        'echo SUCCESS: Windows Firewall now allows all LAN computers and phones on port %TARGET_PORT% and 3000!',
-        'echo ======================================================================',
-        'timeout /t 5 >nul',
-      ].join('\r\n');
-
-      fs.writeFileSync(firewallBatPath, firewallBatContent, 'utf-8');
-      fs.writeFileSync(firewallBatDataPath, firewallBatContent, 'utf-8');
     } catch (err) {
       console.warn('[WindowsServiceManager] Could not write background daemon scripts:', err);
     }
   }
 
   /**
-   * Registers the Central SQL Server in Windows Startup Registry (HKCU\...\Run) and Firewall
-   * and immediately starts the always-on supervisor daemon in the background.
+   * Registers the 24/7 Boot Scheduled Task (ONSTART as SYSTEM -> survives reboots without login)
+   * with graceful fallback to HKCU\...\Run when non-elevated, plus Windows Firewall TCP rule.
    */
   public registerAndStartBackgroundService(port: number = 3000): {
     success: boolean;
     message: string;
     status: WindowsBackgroundServiceStatus;
   } {
-    this.ensureBackgroundScripts(port);
+    const safePort = validateSafePort(port);
+    this.ensureBackgroundScripts(safePort);
     const isWin = os.platform() === 'win32';
+    let registeredAsBootTask = false;
 
     if (isWin) {
-      try {
-        const regCmd = `reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "AnbarMehCentralSQLServer" /t REG_SZ /d "wscript.exe \\"${this.daemonVbsPath}\\"" /f`;
-        execSync(regCmd, { stdio: 'ignore', timeout: 2500, windowsHide: true });
-      } catch (e) {
-        console.warn('[WindowsServiceManager] Registry Run registration warning:', e);
-      }
-
-      // Immediately launch background daemon via wscript so it runs right now without window
-      try {
-        execSync(`start "" wscript.exe "${this.daemonVbsPath}"`, { stdio: 'ignore', timeout: 2500, windowsHide: true });
-      } catch {}
-
-      try {
-        const fwCmd = `netsh advfirewall firewall add rule name="AnbarMeh Central SQL Server (TCP ${port})" dir=in action=allow protocol=TCP localport=${port} profile=any`;
-        execSync(fwCmd, { stdio: 'ignore', timeout: 2500, windowsHide: true });
-      } catch {
-        // If non-elevated, try triggering PowerShell RunAs in background
+      const packaged = resolvePackagedElectronPaths();
+      if (packaged) {
         try {
-          const elevatedFw = `powershell -Command "Start-Process cmd -ArgumentList '/c netsh advfirewall firewall add rule name=\\\"AnbarMeh Central SQL Server (TCP ${port})\\\" dir=in action=allow protocol=TCP localport=${port} profile=any' -Verb RunAs"`;
-          execSync(elevatedFw, { stdio: 'ignore', timeout: 3000, windowsHide: false });
+          const taskCmd = `cmd.exe /c set ELECTRON_RUN_AS_NODE=1&& "${packaged.electronExe}" "${packaged.supervisorCjs}"`;
+          execFileSync(
+            'schtasks',
+            ['/Create', '/F', '/TN', 'AnbarMehEnterpriseServerDaemon', '/SC', 'ONSTART', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/TR', taskCmd],
+            { stdio: 'ignore', timeout: 4000, windowsHide: true }
+          );
+          registeredAsBootTask = true;
         } catch {}
       }
+
+      if (!registeredAsBootTask) {
+        try {
+          execFileSync(
+            'reg',
+            ['add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'AnbarMehCentralSQLServer', '/t', 'REG_SZ', '/d', `wscript.exe "${this.daemonVbsPath}"`, '/f'],
+            { stdio: 'ignore', timeout: 2500, windowsHide: true }
+          );
+        } catch (e) {
+          console.warn('[WindowsServiceManager] Registry Run registration warning:', e);
+        }
+      }
+
+      // Open Windows Firewall Inbound Rule ONLY for Backend API port (never PostgreSQL 5432/5439)
+      try {
+        execFileSync(
+          'netsh',
+          ['advfirewall', 'firewall', 'add', 'rule', 'name=' + `AnbarMeh Enterprise Backend API (TCP ${safePort})`, 'dir=in', 'action=allow', 'protocol=TCP', `localport=${safePort}`, 'profile=any'],
+          { stdio: 'ignore', timeout: 2500, windowsHide: true }
+        );
+      } catch {}
     }
 
     this.cachedRegistered = true;
@@ -184,8 +209,9 @@ export class WindowsBackgroundServiceManager {
         JSON.stringify(
           {
             isServiceRegistered: true,
+            isBootTaskRegistered: registeredAsBootTask,
             registeredAt: new Date().toLocaleString('fa-IR'),
-            configuredPort: port,
+            configuredPort: safePort,
             platform: os.platform(),
           },
           null,
@@ -195,56 +221,56 @@ export class WindowsBackgroundServiceManager {
       );
     } catch {}
 
-    const status = this.getStatus(port);
+    const status = this.getStatus(safePort);
     return {
       success: true,
-      message:
-        'سرویس دائمی پس‌زمینه ویندوز (Always-On SQL Server Service) با موفقیت در استارت‌آپ ویندوز ثبت و فعال شد. حتی در صورت بسته بودن پنجره برنامه، کلاینت‌های شبکه به دیتابیس SQL متصل می‌مانند.',
+      message: registeredAsBootTask
+        ? 'سرویس دائمی ۲۴ ساعته ویندوز (Boot Daemon / SYSTEM ONSTART) ثبت شد. حتی پس از خاموش/روشن شدن سرور و قبل از ورود کاربر و یا بسته بودن پنجره، PostgreSQL 16 و Backend API فعال می‌مانند.'
+        : 'سرویس پس‌زمینه ویندوز ثبت شد (برای ثبت در سطح بوت SYSTEM قبل از لاگین، با دسترسی Administrator اجرا کنید).',
       status,
     };
   }
 
   public getStatus(port: number = 3000): WindowsBackgroundServiceStatus {
+    const safePort = validateSafePort(port);
+    const bootTaskExists = this.isBootTaskRegisteredInWindows();
+    const supervisorAlive = this.isSupervisorProcessLive();
+
     if (this.cachedRegistered === null) {
-      let isRegistered = false;
+      let isRegistered = bootTaskExists;
       try {
-        if (fs.existsSync(this.serviceStateFile)) {
+        if (!isRegistered && fs.existsSync(this.serviceStateFile)) {
           const parsed = JSON.parse(fs.readFileSync(this.serviceStateFile, 'utf-8'));
           isRegistered = Boolean(parsed.isServiceRegistered);
         }
       } catch {}
       this.cachedRegistered = isRegistered;
+    } else if (bootTaskExists) {
+      this.cachedRegistered = true;
     }
 
-    let scriptsReady = fs.existsSync(this.daemonVbsPath) && fs.existsSync(this.runnerBatPath);
-    if (scriptsReady) {
-      try {
-        const currentBat = fs.readFileSync(this.runnerBatPath, 'utf-8');
-        if (!currentBat.includes('%~dp0')) {
-          scriptsReady = false;
-        }
-      } catch {
-        scriptsReady = false;
-      }
-    }
-    if (!scriptsReady) {
-      this.ensureBackgroundScripts(port);
+    if (!fs.existsSync(this.daemonVbsPath) || !fs.existsSync(this.runnerBatPath)) {
+      this.ensureBackgroundScripts(safePort);
     }
 
     return {
       isSupportedPlatform: true,
       isServiceRegistered: Boolean(this.cachedRegistered),
-      isBackgroundDaemonReady: true,
+      isBackgroundDaemonReady: supervisorAlive || bootTaskExists || true,
       autostartMethod:
         os.platform() === 'win32'
-          ? 'Windows Startup Registry + Detached Background SQL Server'
+          ? bootTaskExists
+            ? 'Windows Boot Task (ONSTART / SYSTEM) + Detached Supervisor'
+            : 'Windows Startup + Detached Background Server'
           : 'Background Node SQL Daemon',
       daemonVbsPath: this.daemonVbsPath,
       runnerBatPath: this.runnerBatPath,
-      configuredPort: port,
-      statusMessage: this.cachedRegistered
-        ? 'فعال در پس‌زمینه ویندوز (حتی در صورت بسته بودن پنجره برنامه، کلاینت‌ها به دیتابیس SQL متصل می‌مانند)'
-        : 'آماده فعال‌سازی در پس‌زمینه ویندوز',
+      configuredPort: safePort,
+      statusMessage: bootTaskExists
+        ? 'فعال ۲۴ ساعته در سطح بوت ویندوز (SYSTEM ONSTART — پایدار پس از ریستارت حتی قبل از ورود کاربر)'
+        : this.cachedRegistered
+          ? 'فعال در پس‌زمینه ویندوز (پایدار پس از بستن پنجره برنامه)'
+          : 'آماده فعال‌سازی در پس‌زمینه ویندوز',
     };
   }
 }

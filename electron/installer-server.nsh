@@ -1,9 +1,13 @@
-; AnbarMeh Enterprise Server Edition - Custom Port Wizard & Firewall Hook
-; SECURITY ARCHITECTURE:
-;   - Prompts admin during installation for their custom Backend API Port (1024-65535, default 3000).
-;   - Explicitly blocks PostgreSQL ports (5432 / 5439) so PostgreSQL stays 100% loopback-isolated.
-;   - Saves chosen port to %APPDATA%\AnbarMeh Enterprise Server\data\server_node_config.json BEFORE first boot.
-;   - Opens Windows Firewall ONLY for the user's chosen Backend API port.
+; AnbarMeh Enterprise Server Edition - Windows Server 24/7 Daemon, Port Wizard & Firewall Hook
+; SECURITY & HIGH-AVAILABILITY ARCHITECTURE:
+;   - Per-Machine Windows / Windows Server installation under Program Files.
+;   - Unifies machine-wide data path in %ProgramData%\AnbarMeh Enterprise Server\data_path.txt so
+;     Session-0 SYSTEM boot service and interactive RDP Admins share the exact same database.
+;   - Preserves 100% of legacy %APPDATA%\AnbarMeh Enterprise Server\data on upgrades.
+;   - Registers & launches Windows Scheduled Task "AnbarMehEnterpriseServerDaemon" (SC ONSTART, RU SYSTEM,
+;     unlimited execution time, auto-restart) so Embedded PostgreSQL 16 + Backend API run 24/7 even
+;     immediately after Windows Server reboot BEFORE any user signs in.
+;   - Opens Windows Firewall ONLY for the chosen Backend API TCP port (never PostgreSQL 5432/5439).
 
 !ifndef BUILD_UNINSTALLER
   !include "nsDialogs.nsh"
@@ -12,10 +16,23 @@
   Var AnbarMehPortDialog
   Var AnbarMehPortInput
   Var AnbarMehPort
+  Var AnbarMehDataDir
 
   !macro customInit
     StrCpy $AnbarMehPort "3000"
-    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$dir = Join-Path $$env:APPDATA 'AnbarMeh Enterprise Server\data'; $$file = Join-Path $$dir 'server_node_config.json'; if (Test-Path $$file) { try { $$c = Get-Content $$file -Raw | ConvertFrom-Json; if ($$c.configuredPort -ge 1024 -and $$c.configuredPort -le 65535 -and $$c.configuredPort -ne 5432 -and $$c.configuredPort -ne 5439) { [Console]::Write([string]$$c.configuredPort) } } catch {} }"`
+    StrCpy $AnbarMehDataDir "$COMMONAPPDATA\AnbarMeh Enterprise Server\data"
+
+    ; Resolve authoritative data dir (existing pointer -> legacy APPDATA -> ProgramData)
+    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; $$ptr = Join-Path $$pd 'data_path.txt'; $$legacy = Join-Path $$env:APPDATA 'AnbarMeh Enterprise Server\data'; $$fresh = Join-Path $$pd 'data'; $$chosen = $$fresh; if (Test-Path $$ptr) { $$t = (Get-Content $$ptr -Raw).Trim(); if ($$t) { $$chosen = $$t } } elseif ((Test-Path (Join-Path $$legacy 'pgdata')) -or (Test-Path (Join-Path $$legacy 'server_database.json'))) { $$chosen = $$legacy }; [Console]::Write($$chosen)"`
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      ${If} $1 != ""
+        StrCpy $AnbarMehDataDir $1
+      ${EndIf}
+    ${EndIf}
+
+    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$file = Join-Path '${AnbarMehDataDir}' 'server_node_config.json'; if (Test-Path $$file) { try { $$c = Get-Content $$file -Raw | ConvertFrom-Json; if ($$c.configuredPort -ge 1024 -and $$c.configuredPort -le 65535 -and $$c.configuredPort -ne 5432 -and $$c.configuredPort -ne 5439) { [Console]::Write([string]$$c.configuredPort) } } catch {} }"`
     Pop $0
     Pop $1
     ${If} $0 == 0
@@ -30,7 +47,7 @@
 
     Function anbarmehPortPageCreate
       !ifmacrodef MUI_HEADER_TEXT
-        !insertmacro MUI_HEADER_TEXT "Server Network Port Configuration" "Choose the Backend API port for LAN / Mobile / Desktop clients (default: 3000)"
+        !insertmacro MUI_HEADER_TEXT "Windows Server Service & Network Port" "Configure Backend API port and 24/7 Always-On Boot Daemon (default: 3000)"
       !endif
 
       nsDialogs::Create 1018
@@ -39,7 +56,7 @@
         Abort
       ${EndIf}
 
-      ${NSD_CreateLabel} 0 8u 100% 24u "Enter your desired Server Backend API Port (1024 - 65535). All Windows Clients and Mobile devices will connect to this port:"
+      ${NSD_CreateLabel} 0 8u 100% 24u "Enter your desired Server Backend API Port (1024 - 65535). All Windows Clients, LAN PCs, and Mobile devices will connect to this port:"
       Pop $0
 
       ${NSD_CreateLabel} 0 38u 35% 12u "Backend API Port:"
@@ -48,7 +65,7 @@
       ${NSD_CreateNumber} 38% 36u 35% 14u "$AnbarMehPort"
       Pop $AnbarMehPortInput
 
-      ${NSD_CreateLabel} 0 60u 100% 34u "Security & Data Safety: PostgreSQL 16 runs strictly on 127.0.0.1 (Loopback Only; ports 5432/5439 blocked). Upgrading keeps 100% of your existing database, backups, and license safe in AppData."
+      ${NSD_CreateLabel} 0 60u 100% 42u "Always-On 24/7 Server Daemon & Security: Registers an automatic Windows Boot Service (SYSTEM / ONSTART) so PostgreSQL 16 and Backend API stay online after any server reboot. PostgreSQL remains 100% loopback-isolated (127.0.0.1); existing databases and licenses are preserved."
       Pop $0
 
       nsDialogs::Show
@@ -83,22 +100,36 @@
       StrCpy $AnbarMehPort "3000"
     ${EndIf}
 
-    DetailPrint "Ensuring any running embedded PostgreSQL instance is cleanly stopped before upgrade..."
+    DetailPrint "Stopping any previous AnbarMeh 24/7 daemon and PostgreSQL before installing updates..."
+    nsExec::ExecToLog 'schtasks /End /TN "AnbarMehEnterpriseServerDaemon"'
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.CommandLine -match 'service-supervisor\.cjs|AnbarMeh Enterprise Server' } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }"`
     ${If} ${FileExists} "$INSTDIR\resources\pgsql\bin\pg_ctl.exe"
-      nsExec::ExecToLog `"$INSTDIR\resources\pgsql\bin\pg_ctl.exe" -D "$APPDATA\AnbarMeh Enterprise Server\data\pgdata" -m fast stop`
+      nsExec::ExecToLog `"$INSTDIR\resources\pgsql\bin\pg_ctl.exe" -D "$AnbarMehDataDir\pgdata" -m fast stop`
     ${EndIf}
 
-    DetailPrint "Saving chosen Server Backend API Port ($AnbarMehPort)..."
-    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$dir = Join-Path $$env:APPDATA 'AnbarMeh Enterprise Server\data'; New-Item -ItemType Directory -Force -Path $$dir | Out-Null; $$file = Join-Path $$dir 'server_node_config.json'; $$obj = [pscustomobject]@{}; if (Test-Path $$file) { try { $$parsed = Get-Content $$file -Raw | ConvertFrom-Json; if ($$parsed) { $$obj = $$parsed } } catch {} }; $$obj | Add-Member -NotePropertyName 'configuredPort' -NotePropertyValue ([int]$AnbarMehPort) -Force; $$obj | ConvertTo-Json -Depth 4 | Set-Content -Path $$file -Encoding UTF8"`
+    DetailPrint "Configuring unified machine-wide database directory ($AnbarMehDataDir) & permissions..."
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; New-Item -ItemType Directory -Force -Path $$pd | Out-Null; New-Item -ItemType Directory -Force -Path '$AnbarMehDataDir' | Out-Null; Set-Content -Path (Join-Path $$pd 'data_path.txt') -Value '$AnbarMehDataDir' -Encoding UTF8; $$file = Join-Path '$AnbarMehDataDir' 'server_node_config.json'; $$obj = [pscustomobject]@{}; if (Test-Path $$file) { try { $$parsed = Get-Content $$file -Raw | ConvertFrom-Json; if ($$parsed) { $$obj = $$parsed } } catch {} }; $$obj | Add-Member -NotePropertyName 'configuredPort' -NotePropertyValue ([int]$AnbarMehPort) -Force; $$obj | ConvertTo-Json -Depth 4 | Set-Content -Path $$file -Encoding UTF8"`
+    nsExec::ExecToLog `icacls "$AnbarMehDataDir" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)F" /T /C`
 
     DetailPrint "Opening Windows Firewall ONLY for Backend API Port $AnbarMehPort (NEVER PostgreSQL 5432)..."
     nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Backend API (TCP $AnbarMehPort)"'
     nsExec::ExecToLog 'netsh advfirewall firewall add rule name="AnbarMeh Enterprise Backend API (TCP $AnbarMehPort)" dir=in action=allow protocol=TCP localport=$AnbarMehPort profile=any'
+
+    DetailPrint "Registering 24/7 Windows Boot Daemon (AnbarMehEnterpriseServerDaemon - ONSTART as SYSTEM)..."
+    nsExec::ExecToLog `schtasks /Create /F /TN "AnbarMehEnterpriseServerDaemon" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c set ELECTRON_RUN_AS_NODE=1&& \"$INSTDIR\AnbarMeh Enterprise Server.exe\" \"$INSTDIR\resources\service-supervisor.cjs\""`
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { $$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'AnbarMehEnterpriseServerDaemon' -Settings $$s | Out-Null } catch {}"`
+
+    DetailPrint "Starting AnbarMeh 24/7 PostgreSQL + Backend API service immediately..."
+    nsExec::ExecToLog 'schtasks /Run /TN "AnbarMehEnterpriseServerDaemon"'
   !macroend
 !endif
 
 !ifdef BUILD_UNINSTALLER
   !macro customUnInstall
+    DetailPrint "Stopping AnbarMeh 24/7 Windows Boot Service (preserving database and license)..."
+    nsExec::ExecToLog 'schtasks /End /TN "AnbarMehEnterpriseServerDaemon"'
+    nsExec::ExecToLog 'schtasks /Delete /F /TN "AnbarMehEnterpriseServerDaemon"'
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.CommandLine -match 'service-supervisor\.cjs' } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }"`
     DetailPrint "Cleaning up AnbarMeh Enterprise Backend API firewall rules..."
     nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -DisplayName 'AnbarMeh Enterprise Backend API*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"`
   !macroend

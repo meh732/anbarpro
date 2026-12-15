@@ -10,6 +10,7 @@ import {
 import { UserManagementView } from './UserManagementView';
 import { MessengerBackupSettings } from './MessengerBackupSettings';
 import { ServerClientSetupModal } from './ServerClientSetupModal';
+import { authFetch, downloadWithAuth } from '../utils/authToken';
 
 export const BackupView: React.FC = () => {
   const { 
@@ -19,7 +20,7 @@ export const BackupView: React.FC = () => {
     serverSyncStatus, lastSyncTime, serverVersion, serverInfo, forceSyncWithServer,
     serverUrl, setServerUrl, testServerConnection, getApiUrl,
     resetToEmptyDatabase, loadDemoData, resetToSetupWizard,
-    items, warehouses, projects, boms, currentUser
+    items, warehouses, projects, boms
   } = useApp();
   const isFa = language === 'fa';
 
@@ -181,7 +182,7 @@ export const BackupView: React.FC = () => {
 
   const fetchGitHubUpdateStatus = useCallback(async () => {
     try {
-      const res = await fetch(getApiUrl('/api/system/github-update/status'));
+      const res = await authFetch(getApiUrl('/api/system/github-update/status'));
       if (res.ok) {
         const data = await res.json();
         if (data?.success) {
@@ -199,7 +200,7 @@ export const BackupView: React.FC = () => {
 
   const fetchDatabaseStatus = useCallback(async () => {
     try {
-      const res = await fetch(getApiUrl('/api/database/status'));
+      const res = await authFetch(getApiUrl('/api/database/status'));
       if (res.ok) {
         const data = await res.json();
         if (data?.success) {
@@ -219,7 +220,7 @@ export const BackupView: React.FC = () => {
 
   const fetchServerDiskBackups = useCallback(async () => {
     try {
-      const res = await fetch(getApiUrl('/api/backups/list'));
+      const res = await authFetch(getApiUrl('/api/backups/list'));
       if (res.ok) {
         const data = await res.json();
         if (data?.backupsDir) setServerBackupsDir(data.backupsDir);
@@ -234,20 +235,12 @@ export const BackupView: React.FC = () => {
     fetchGitHubUpdateStatus();
   }, [fetchServerDiskBackups, fetchDatabaseStatus, fetchGitHubUpdateStatus, backupHistory]);
 
-  const triggerHiddenDownload = (url: string) => {
-    const iframe = document.createElement('iframe');
-    iframe.style.display = 'none';
-    iframe.src = url;
-    document.body.appendChild(iframe);
-    setTimeout(() => {
-      try {
-        document.body.removeChild(iframe);
-      } catch {}
-    }, 10000);
+  const triggerHiddenDownload = (url: string, fallbackName = 'anbarmeh-backup.sql.gz') => {
+    void downloadWithAuth(url, fallbackName);
   };
 
   const handleDownloadDiskBackup = (fileName: string) => {
-    triggerHiddenDownload(getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`));
+    triggerHiddenDownload(getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`), fileName);
   };
 
   const handleExportSqlDump = (dialect: 'postgresql' | 'sqlite', compressed = true) => {
@@ -274,7 +267,7 @@ export const BackupView: React.FC = () => {
     setPgBusy(true);
     setPgFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/database/test-postgres'), {
+      const res = await authFetch(getApiUrl('/api/database/test-postgres'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -309,7 +302,7 @@ export const BackupView: React.FC = () => {
     setPgBusy(true);
     setPgFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/database/configure-postgres'), {
+      const res = await authFetch(getApiUrl('/api/database/configure-postgres'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -348,7 +341,7 @@ export const BackupView: React.FC = () => {
     setPgBusy(true);
     setPgFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/database/configure-postgres'), {
+      const res = await authFetch(getApiUrl('/api/database/configure-postgres'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: false }),
@@ -388,7 +381,7 @@ export const BackupView: React.FC = () => {
     setPortBusy(true);
     setPortFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/system/configure-port'), {
+      const res = await authFetch(getApiUrl('/api/system/configure-port'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ port: portNum }),
@@ -400,7 +393,7 @@ export const BackupView: React.FC = () => {
         } catch {}
 
         // Trigger Windows Firewall opening for the new port automatically
-        fetch(getApiUrl('/api/system/open-firewall'), {
+        authFetch(getApiUrl('/api/system/open-firewall'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ port: portNum }),
@@ -443,7 +436,7 @@ export const BackupView: React.FC = () => {
     const portNum = parseInt(customApiPortInput.trim(), 10) || serverInfo?.configuredPort || serverInfo?.port || 3000;
     setPortBusy(true);
     try {
-      const res = await fetch(getApiUrl('/api/system/open-firewall'), {
+      const res = await authFetch(getApiUrl('/api/system/open-firewall'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ port: portNum }),
@@ -471,13 +464,12 @@ export const BackupView: React.FC = () => {
     setGithubSavingRepo(true);
     setGithubFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/system/github-update/config'), {
+      const res = await authFetch(getApiUrl('/api/system/github-update/config'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           repo: githubRepoInput.trim(),
           branch: githubBranchInput.trim() || 'main',
-          requestedByUserId: currentUser?.id,
         }),
       });
       const json = await res.json().catch(() => null);
@@ -515,7 +507,7 @@ export const BackupView: React.FC = () => {
     setGithubChecking(true);
     setGithubFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/system/github-update/check'), {
+      const res = await authFetch(getApiUrl('/api/system/github-update/check'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -558,7 +550,7 @@ export const BackupView: React.FC = () => {
     setGithubApplying(true);
     setGithubFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/system/github-update/apply'), {
+      const res = await authFetch(getApiUrl('/api/system/github-update/apply'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -566,7 +558,6 @@ export const BackupView: React.FC = () => {
           branch: githubBranchInput.trim() || 'main',
           strategy: preferredStrategy,
           token: githubTokenInput.trim() || undefined,
-          requestedByUserId: currentUser?.id,
         }),
       });
       const json = await res.json().catch(() => null);
@@ -622,10 +613,10 @@ export const BackupView: React.FC = () => {
     setGithubApplying(true);
     setGithubFeedback(null);
     try {
-      const res = await fetch(getApiUrl('/api/system/github-update/rollback'), {
+      const res = await authFetch(getApiUrl('/api/system/github-update/rollback'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestedByUserId: currentUser?.id }),
+        body: JSON.stringify({}),
       });
       const json = await res.json().catch(() => null);
       if (res.ok && json?.success) {
@@ -650,7 +641,7 @@ export const BackupView: React.FC = () => {
     setRestoringFileName(fileName);
     setActionAlert(null);
     try {
-      const res = await fetch(getApiUrl('/api/backups/restore-disk'), {
+      const res = await authFetch(getApiUrl('/api/backups/restore-disk'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fileName }),

@@ -12,10 +12,13 @@
       "nsis"
     ],
     "icon": "public/favicon.ico",
+    "requestedExecutionLevel": "requireAdministrator",
     "signAndEditExecutable": false
   },
   "nsis": {
     "oneClick": false,
+    "perMachine": true,
+    "allowElevation": true,
     "allowToChangeInstallationDirectory": true,
     "deleteAppDataOnUninstall": false,
     "createDesktopShortcut": true,
@@ -27,8 +30,10 @@
   "files": [
     "electron/main.cjs",
     "electron/preload.cjs",
+    "electron/service-supervisor.cjs",
     "electron/server-splash.html",
     "public/favicon.ico",
+    "public/app-logo.png",
     "package.json"
   ],
   "extraResources": [
@@ -37,12 +42,20 @@
       "to": "dist/server.cjs"
     },
     {
+      "from": "electron/service-supervisor.cjs",
+      "to": "service-supervisor.cjs"
+    },
+    {
       "from": "vendor/pgsql",
       "to": "pgsql"
     },
     {
       "from": "public/favicon.ico",
       "to": "public/favicon.ico"
+    },
+    {
+      "from": "public/app-logo.png",
+      "to": "public/app-logo.png"
     }
   ]
 }

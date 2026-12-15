@@ -21,18 +21,20 @@ fn is_local_port_listening(port: u16) -> bool {
     let addr_str = format!("127.0.0.1:{}", port);
     if let Ok(addr) = addr_str.parse::<SocketAddr>() {
         if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(550)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(450)));
             let req = format!(
-                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
                 port
             );
             if stream.write_all(req.as_bytes()).is_ok() {
-                let mut buf = [0u8; 2048];
+                let mut buf = [0u8; 4096];
                 if let Ok(n) = stream.read(&mut buf) {
                     if n > 0 {
                         let resp = String::from_utf8_lossy(&buf[..n]);
-                        // If an older headless node.exe process is running without the Web UI, restart it
+                        if resp.contains("AnbarMeh-Central-Server") || resp.contains("centralized_multiuser") {
+                            return true;
+                        }
                         if resp.contains("AnbarMeh Central SQL Server is active.") {
                             #[cfg(target_os = "windows")]
                             {
@@ -49,10 +51,11 @@ fn is_local_port_listening(port: u16) -> bool {
                             }
                             return false;
                         }
+                        return false;
                     }
                 }
             }
-            return true;
+            return false;
         }
     }
     false

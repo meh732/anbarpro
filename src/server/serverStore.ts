@@ -25,6 +25,54 @@ import {
   type SqlDumpOptions,
 } from './postgresEngine.ts';
 
+export const MASKED_SECRET_SENTINEL = '__MASKED_SECRET__';
+
+function mergeUsersPreservingPasswords(incomingUsers: User[], existingUsers: User[] = []): User[] {
+  if (!Array.isArray(incomingUsers)) return existingUsers;
+  const byId = new Map(existingUsers.map((u) => [u.id, u]));
+  const byUsername = new Map(existingUsers.map((u) => [String(u.username || '').trim().toLowerCase(), u]));
+  return incomingUsers.map((incoming) => {
+    const rawPass = typeof incoming?.password === 'string' ? incoming.password : '';
+    if (rawPass && rawPass !== MASKED_SECRET_SENTINEL) {
+      return incoming;
+    }
+    const existing =
+      (incoming?.id ? byId.get(incoming.id) : undefined) ||
+      (incoming?.username ? byUsername.get(String(incoming.username).trim().toLowerCase()) : undefined);
+    return {
+      ...incoming,
+      password: existing?.password || '',
+    };
+  });
+}
+
+function mergeMessengerConfigPreservingSecrets(
+  incomingConfig: MessengerBackupConfig | undefined,
+  existingConfig: MessengerBackupConfig | undefined
+): MessengerBackupConfig | undefined {
+  if (!incomingConfig) return existingConfig;
+  const resolveToken = (incomingTok: unknown, existingTok: unknown): string => {
+    const val = typeof incomingTok === 'string' ? incomingTok.trim() : '';
+    if (val && val !== MASKED_SECRET_SENTINEL) return val;
+    return typeof existingTok === 'string' ? existingTok : '';
+  };
+
+  return {
+    ...(existingConfig || {}),
+    ...incomingConfig,
+    telegram: {
+      ...(existingConfig?.telegram || { enabled: false, botToken: '', adminChatId: '', sendAutoBackups: true, sendAlerts: true }),
+      ...(incomingConfig.telegram || {}),
+      botToken: resolveToken(incomingConfig.telegram?.botToken, existingConfig?.telegram?.botToken),
+    },
+    bale: {
+      ...(existingConfig?.bale || { enabled: false, botToken: '', adminChatId: '', sendAutoBackups: true, sendAlerts: true }),
+      ...(incomingConfig.bale || {}),
+      botToken: resolveToken(incomingConfig.bale?.botToken, existingConfig?.bale?.botToken),
+    },
+  };
+}
+
 export interface ServerDatabaseState {
   version: number;
   lastUpdated: string;
@@ -60,7 +108,7 @@ export interface ServerDatabaseState {
   fiscalYears?: FiscalYear[];
 }
 
-export function getDefaultServerState(): ServerDatabaseState {
+export function getDefaultServerState(freshInstall: boolean = false): ServerDatabaseState {
   const adminUser: User = {
     id: 'usr-1',
     username: 'admin',
@@ -84,8 +132,8 @@ export function getDefaultServerState(): ServerDatabaseState {
   return {
     version: Date.now(),
     lastUpdated: new Date().toISOString(),
-    isInstalled: true,
-    companyName: 'سامانه یکپارچه مدیریت انبار و تولید انبارمه',
+    isInstalled: !freshInstall,
+    companyName: freshInstall ? '' : 'سامانه یکپارچه مدیریت انبار و تولید انبارمه',
     autoBackupIntervalHours: 24,
     lastBackupTimestamp: new Date().toISOString(),
     backupHistory: [],
@@ -114,29 +162,29 @@ export function getDefaultServerState(): ServerDatabaseState {
       lastTelegramStatus: null,
       lastBaleStatus: null,
     },
-    users: (INITIAL_USERS && INITIAL_USERS.length > 0) ? INITIAL_USERS : [adminUser],
-    items: INITIAL_ITEMS || [],
-    itemGroups: INITIAL_ITEM_GROUPS || [],
-    warehouses: INITIAL_WAREHOUSES || [],
-    contractors: INITIAL_CONTRACTORS || [],
+    users: freshInstall ? [] : ((INITIAL_USERS && INITIAL_USERS.length > 0) ? INITIAL_USERS : [adminUser]),
+    items: freshInstall ? [] : (INITIAL_ITEMS || []),
+    itemGroups: freshInstall ? [] : (INITIAL_ITEM_GROUPS || []),
+    warehouses: freshInstall ? [] : (INITIAL_WAREHOUSES || []),
+    contractors: freshInstall ? [] : (INITIAL_CONTRACTORS || []),
     contractorContracts: [],
     contractorTransactions: [],
-    inventory: INITIAL_INVENTORY || [],
-    boms: INITIAL_BOMS || [],
-    projects: INITIAL_PROJECTS || [],
-    operators: INITIAL_OPERATORS || [],
-    stockCountings: INITIAL_STOCK_COUNTINGS || [],
-    stockInDocs: INITIAL_STOCK_IN_DOCS || [],
-    stockOutDocs: INITIAL_STOCK_OUT_DOCS || [],
-    transfers: INITIAL_TRANSFERS || [],
-    purchaseRequests: INITIAL_PURCHASE_REQUESTS || [],
-    productionLogs: INITIAL_PRODUCTION_LOGS || [],
-    materialHandovers: INITIAL_MATERIAL_HANDOVERS || [],
-    notifications: INITIAL_NOTIFICATIONS || [],
-    messages: INITIAL_MESSAGES || [],
+    inventory: freshInstall ? [] : (INITIAL_INVENTORY || []),
+    boms: freshInstall ? [] : (INITIAL_BOMS || []),
+    projects: freshInstall ? [] : (INITIAL_PROJECTS || []),
+    operators: freshInstall ? [] : (INITIAL_OPERATORS || []),
+    stockCountings: freshInstall ? [] : (INITIAL_STOCK_COUNTINGS || []),
+    stockInDocs: freshInstall ? [] : (INITIAL_STOCK_IN_DOCS || []),
+    stockOutDocs: freshInstall ? [] : (INITIAL_STOCK_OUT_DOCS || []),
+    transfers: freshInstall ? [] : (INITIAL_TRANSFERS || []),
+    purchaseRequests: freshInstall ? [] : (INITIAL_PURCHASE_REQUESTS || []),
+    productionLogs: freshInstall ? [] : (INITIAL_PRODUCTION_LOGS || []),
+    materialHandovers: freshInstall ? [] : (INITIAL_MATERIAL_HANDOVERS || []),
+    notifications: freshInstall ? [] : (INITIAL_NOTIFICATIONS || []),
+    messages: freshInstall ? [] : (INITIAL_MESSAGES || []),
     channels: INITIAL_CHANNELS || [],
-    traceabilityEvents: INITIAL_TRACEABILITY || [],
-    auditLogs: INITIAL_AUDIT_LOGS || [],
+    traceabilityEvents: freshInstall ? [] : (INITIAL_TRACEABILITY || []),
+    auditLogs: freshInstall ? [] : (INITIAL_AUDIT_LOGS || []),
     fiscalYears: INITIAL_FISCAL_YEARS || [],
   };
 }
@@ -168,22 +216,28 @@ class ServerStoreManager {
       if (!connected) return false;
 
       const pgState = await postgresEngine.loadStateFromPostgres();
-      if (pgState && (pgState.version || 0) > (this.state.version || 0)) {
-        const defaultState = getDefaultServerState();
+      const pgHasSetup = Boolean(
+        pgState &&
+          (pgState.isInstalled === true ||
+            (pgState.isInstalled === undefined &&
+              ((pgState.users && pgState.users.length > 0) || (pgState.items && pgState.items.length > 0))))
+      );
+      if (pgState && ((pgState.version || 0) > (this.state.version || 0) || (!this.state.isInstalled && pgHasSetup))) {
+        const defaultState = getDefaultServerState(!pgHasSetup);
         this.state = {
           ...defaultState,
           ...this.state,
           ...pgState,
-          isInstalled: true,
+          isInstalled: pgHasSetup,
           version: pgState.version || Date.now(),
           lastUpdated: pgState.lastUpdated || new Date().toISOString(),
         };
         this.saveToDiskSync(this.state, false, undefined, true);
-        console.log(`[ServerStore] Hydrated authoritative state from PostgreSQL (Version: ${this.state.version}, Items: ${this.state.items?.length || 0})`);
+        console.log(`[ServerStore] Hydrated authoritative state from PostgreSQL (Version: ${this.state.version}, Installed: ${this.state.isInstalled}, Items: ${this.state.items?.length || 0})`);
       } else {
         // Seed or reconcile PostgreSQL from current authoritative local state
         await postgresEngine.migrateFullState(this.state);
-        console.log(`[ServerStore] Synchronized central state to PostgreSQL (Version: ${this.state.version}, Items: ${this.state.items?.length || 0})`);
+        console.log(`[ServerStore] Synchronized central state to PostgreSQL (Version: ${this.state.version}, Installed: ${this.state.isInstalled}, Items: ${this.state.items?.length || 0})`);
       }
       return true;
     } catch (err) {
@@ -273,14 +327,22 @@ class ServerStoreManager {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          const defaultState = getDefaultServerState();
           // If SQLite has a strictly newer state snapshot, prefer SQLite
           const activeSource =
             sqliteState && (sqliteState.version || 0) > (parsed.version || 0)
               ? sqliteState
               : parsed;
 
-          console.log(`[ServerStore] Successfully loaded central database from ${this.filePath} (Version: ${activeSource.version || 'initial'}, Items: ${activeSource.items?.length ?? 0}, Warehouses: ${activeSource.warehouses?.length ?? 0})`);
+          const resolvedIsInstalled =
+            activeSource.isInstalled !== undefined
+              ? Boolean(activeSource.isInstalled)
+              : Boolean(
+                  (activeSource.users && activeSource.users.length > 0) ||
+                    (activeSource.items && activeSource.items.length > 0)
+                );
+          const defaultState = getDefaultServerState(!resolvedIsInstalled);
+
+          console.log(`[ServerStore] Successfully loaded central database from ${this.filePath} (Version: ${activeSource.version || 'initial'}, Installed: ${resolvedIsInstalled}, Items: ${activeSource.items?.length ?? 0}, Warehouses: ${activeSource.warehouses?.length ?? 0})`);
           
           const loadedState: ServerDatabaseState = {
             ...defaultState,
@@ -308,7 +370,9 @@ class ServerStoreManager {
             traceabilityEvents: activeSource.traceabilityEvents !== undefined ? activeSource.traceabilityEvents : defaultState.traceabilityEvents,
             auditLogs: activeSource.auditLogs !== undefined ? activeSource.auditLogs : defaultState.auditLogs,
             fiscalYears: activeSource.fiscalYears !== undefined ? activeSource.fiscalYears : (defaultState.fiscalYears || []),
-            isInstalled: true,
+            users: activeSource.users !== undefined ? activeSource.users : defaultState.users,
+            companyName: activeSource.companyName !== undefined ? activeSource.companyName : defaultState.companyName,
+            isInstalled: resolvedIsInstalled,
             version: activeSource.version || Date.now(),
             lastUpdated: activeSource.lastUpdated || new Date().toISOString(),
           };
@@ -321,11 +385,18 @@ class ServerStoreManager {
     }
 
     if (sqliteState && typeof sqliteState === 'object') {
-      const defaultState = getDefaultServerState();
+      const resolvedIsInstalled =
+        sqliteState.isInstalled !== undefined
+          ? Boolean(sqliteState.isInstalled)
+          : Boolean(
+              (sqliteState.users && sqliteState.users.length > 0) ||
+                (sqliteState.items && sqliteState.items.length > 0)
+            );
+      const defaultState = getDefaultServerState(!resolvedIsInstalled);
       const mergedSqlite: ServerDatabaseState = {
         ...defaultState,
         ...sqliteState,
-        isInstalled: true,
+        isInstalled: resolvedIsInstalled,
         version: sqliteState.version || Date.now(),
         lastUpdated: sqliteState.lastUpdated || new Date().toISOString(),
       };
@@ -341,9 +412,9 @@ class ServerStoreManager {
       return recovered;
     }
 
-    const defaultState = getDefaultServerState();
-    this.saveToDiskSync(defaultState);
-    return defaultState;
+    const freshState = getDefaultServerState(true);
+    this.saveToDiskSync(freshState);
+    return freshState;
   }
 
   private tryRecoverFromBackups(): ServerDatabaseState | null {
@@ -453,19 +524,30 @@ class ServerStoreManager {
 
   public updateState(partial: Partial<ServerDatabaseState>, sourceClientId?: string): ServerDatabaseState {
     const newVersion = Date.now();
+    const safePartial: Partial<ServerDatabaseState> = { ...partial };
+    if (safePartial.users !== undefined) {
+      safePartial.users = mergeUsersPreservingPasswords(safePartial.users, this.state.users);
+    }
+    if (safePartial.messengerConfig !== undefined) {
+      safePartial.messengerConfig = mergeMessengerConfigPreservingSecrets(
+        safePartial.messengerConfig,
+        this.state.messengerConfig
+      );
+    }
+
     this.state = {
       ...this.state,
-      ...partial,
+      ...safePartial,
       version: newVersion,
       lastUpdated: new Date().toISOString(),
     };
 
-    for (const k of Object.keys(partial || {})) {
+    for (const k of Object.keys(safePartial || {})) {
       this.pendingChangedKeys.add(k);
     }
 
     // Broadcast instant state change to all SSE subscribers with delta & sourceClientId
-    this.emitter.emit('state_change', this.state, partial, sourceClientId);
+    this.emitter.emit('state_change', this.state, safePartial, sourceClientId);
 
     // Debounced incremental ACID sync to disk, SQLite WAL & PostgreSQL
     if (this.writeTimer) {
@@ -482,13 +564,28 @@ class ServerStoreManager {
 
   public replaceState(newState: Partial<ServerDatabaseState>): ServerDatabaseState {
     const newVersion = Date.now();
-    const defaultState = getDefaultServerState();
+    const nextIsInstalled =
+      newState.isInstalled !== undefined ? Boolean(newState.isInstalled) : this.state.isInstalled;
+    const defaultState = getDefaultServerState(!nextIsInstalled);
+    const mergedMessenger =
+      newState.messengerConfig !== undefined
+        ? mergeMessengerConfigPreservingSecrets(newState.messengerConfig, this.state.messengerConfig)
+        : (this.state.messengerConfig || defaultState.messengerConfig);
+    const mergedUsers =
+      newState.users !== undefined && Array.isArray(newState.users) && (newState.users.length > 0 || !nextIsInstalled)
+        ? mergeUsersPreservingPasswords(newState.users, this.state.users)
+        : (this.state.users?.length ? this.state.users : defaultState.users);
+
     this.state = {
       ...defaultState,
       ...newState,
-      companyName: newState.companyName || this.state.companyName || defaultState.companyName,
-      messengerConfig: newState.messengerConfig !== undefined ? newState.messengerConfig : (this.state.messengerConfig || defaultState.messengerConfig),
-      users: (newState.users !== undefined && Array.isArray(newState.users) && newState.users.length > 0) ? newState.users : (this.state.users?.length ? this.state.users : defaultState.users),
+      isInstalled: nextIsInstalled,
+      companyName:
+        newState.companyName !== undefined
+          ? newState.companyName
+          : (this.state.companyName || defaultState.companyName),
+      messengerConfig: mergedMessenger,
+      users: mergedUsers,
       items: newState.items !== undefined ? newState.items : (this.state.items || defaultState.items),
       itemGroups: newState.itemGroups !== undefined ? newState.itemGroups : (this.state.itemGroups || defaultState.itemGroups),
       warehouses: newState.warehouses !== undefined ? newState.warehouses : (this.state.warehouses || defaultState.warehouses),

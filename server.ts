@@ -4,10 +4,12 @@ import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import crypto from 'crypto';
+import net from 'net';
 import zlib from 'zlib';
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import { resolveCentralDataDir } from './src/server/dataDirResolver.ts';
-import { serverStore, getDefaultServerState } from './src/server/serverStore.ts';
+import { serverStore, getDefaultServerState, MASKED_SECRET_SENTINEL } from './src/server/serverStore.ts';
 import { sqliteEngine } from './src/server/sqliteEngine.ts';
 import { postgresEngine, generateEnterpriseSqlDump } from './src/server/postgresEngine.ts';
 import { windowsServiceManager } from './src/server/windowsServiceManager.ts';
@@ -33,18 +35,207 @@ import {
   hashPassword,
   isPasswordHashed,
   sanitizePayload,
-  generateSecureToken,
   ACTIVE_SECURITY_SHIELDS,
   getAccountLockoutStatus,
   recordFailedLogin,
   recordSuccessfulLogin,
-  normalizeUsername
+  normalizeUsername,
+  toEnglishDigits,
+  toPersianDigits
 } from './src/utils/security.ts';
 import {
   formatHardwareCodeFromRaw,
   generateActivationCodeForHardware,
   verifyServerActivationCode
 } from './src/utils/hardwareLicense.ts';
+
+const RUNTIME_SESSION_SECRET =
+  (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 32
+    ? process.env.SESSION_SECRET.trim()
+    : '') || crypto.randomBytes(32).toString('hex');
+
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const activeSessions = new Map<string, { sessionId: string; userId: string; role: string; expiresAt: number }>();
+
+function hashPasswordServerScrypt(plainPassword: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plainPassword).trim(), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPasswordServer(plainPassword: string, storedHash: string | undefined, username = ''): boolean {
+  if (!storedHash || !plainPassword) return false;
+  if (storedHash.startsWith('scrypt$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3 || !parts[1] || !parts[2]) return false;
+    const salt = parts[1];
+    const expectedBuf = Buffer.from(parts[2], 'hex');
+    if (expectedBuf.length === 0) return false;
+    const trimmed = String(plainPassword).trim();
+    const candidates = Array.from(new Set([trimmed, toEnglishDigits(trimmed), toPersianDigits(trimmed)]));
+    for (const cand of candidates) {
+      const derived = crypto.scryptSync(cand, salt, expectedBuf.length);
+      if (derived.length === expectedBuf.length && crypto.timingSafeEqual(derived, expectedBuf)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return verifyPassword(plainPassword, storedHash, username);
+}
+
+function hashUserPasswordsOnServer(usersList: any[]): any[] {
+  if (!Array.isArray(usersList)) return [];
+  return usersList.map((u) => {
+    const rawPass = typeof u?.password === 'string' ? u.password : '';
+    if (!rawPass || rawPass === MASKED_SECRET_SENTINEL || rawPass.startsWith('scrypt$') || isPasswordHashed(rawPass)) {
+      return u;
+    }
+    return { ...u, password: hashPasswordServerScrypt(rawPass) };
+  });
+}
+
+function createSignedSessionToken(user: { id: string; role: string }): string {
+  const sessionId = crypto.randomBytes(16).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const payload = `${sessionId}.${expiresAt}`;
+  const signature = crypto.createHmac('sha256', RUNTIME_SESSION_SECRET).update(payload).digest('hex');
+  activeSessions.set(sessionId, { sessionId, userId: user.id, role: user.role, expiresAt });
+  return `${payload}.${signature}`;
+}
+
+function revokeUserSessions(userId: string, exceptSessionId?: string) {
+  for (const [sid, rec] of activeSessions.entries()) {
+    if (rec.userId === userId && sid !== exceptSessionId) {
+      activeSessions.delete(sid);
+    }
+  }
+}
+
+function verifySignedSessionToken(token: string | undefined): { sessionId: string; user: any } | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [sessionId, expStr, sigHex] = parts;
+  if (!sessionId || !expStr || !sigHex) return null;
+  const expiresAt = Number(expStr);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+
+  const expectedSig = crypto.createHmac('sha256', RUNTIME_SESSION_SECRET).update(`${sessionId}.${expStr}`).digest('hex');
+  const actualBuf = Buffer.from(sigHex, 'hex');
+  const expectedBuf = Buffer.from(expectedSig, 'hex');
+  if (actualBuf.length === 0 || actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    return null;
+  }
+
+  const sessionRecord = activeSessions.get(sessionId);
+  if (!sessionRecord || sessionRecord.expiresAt <= Date.now()) {
+    activeSessions.delete(sessionId);
+    return null;
+  }
+
+  const users = serverStore.getState().users || [];
+  const liveUser = users.find((u) => u.id === sessionRecord.userId);
+  if (!liveUser || liveUser.isActive === false) {
+    activeSessions.delete(sessionId);
+    return null;
+  }
+
+  return { sessionId, user: liveUser };
+}
+
+function sanitizeUserForClient(u: any): any {
+  if (!u || typeof u !== 'object') return u;
+  const { password: _omitted, ...safe } = u;
+  return safe;
+}
+
+function sanitizeMessengerConfigForClient(cfg: MessengerBackupConfig | undefined): any {
+  if (!cfg) return cfg;
+  return {
+    ...cfg,
+    telegram: {
+      ...(cfg.telegram || { enabled: false, botToken: '', adminChatId: '', sendAutoBackups: true, sendAlerts: true }),
+      botToken: cfg.telegram?.botToken ? MASKED_SECRET_SENTINEL : '',
+      hasBotToken: Boolean(cfg.telegram?.botToken || process.env.TELEGRAM_BOT_TOKEN),
+    },
+    bale: {
+      ...(cfg.bale || { enabled: false, botToken: '', adminChatId: '', sendAutoBackups: true, sendAlerts: true }),
+      botToken: cfg.bale?.botToken ? MASKED_SECRET_SENTINEL : '',
+      hasBotToken: Boolean(cfg.bale?.botToken || process.env.BALE_BOT_TOKEN),
+    },
+  };
+}
+
+function sanitizeStateForClient(state: any): any {
+  if (!state || typeof state !== 'object') return state;
+  return {
+    ...state,
+    users: Array.isArray(state.users) ? state.users.map(sanitizeUserForClient) : [],
+    messengerConfig: state.messengerConfig ? sanitizeMessengerConfigForClient(state.messengerConfig) : undefined,
+  };
+}
+
+function sanitizePartialForClient(partial: any): any {
+  if (!partial || typeof partial !== 'object') return partial;
+  const next: any = { ...partial };
+  if (Array.isArray(next.users)) {
+    next.users = next.users.map(sanitizeUserForClient);
+  }
+  if (next.messengerConfig) {
+    next.messengerConfig = sanitizeMessengerConfigForClient(next.messengerConfig);
+  }
+  return next;
+}
+
+function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function getTrustedClientIp(req: express.Request): string {
+  const remoteAddr = req.socket?.remoteAddress || 'unknown-ip';
+  if (process.env.TRUST_PROXY === 'true' && isLoopbackRemoteAddress(remoteAddr)) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (forwarded && net.isIP(forwarded)) return forwarded;
+  }
+  return remoteAddr;
+}
+
+function isAllowedCorsOrigin(origin: string | undefined, reqHostHeader: string | undefined): boolean {
+  if (!origin) return false;
+  const raw = origin.trim();
+  if (raw === 'tauri://localhost' || raw === 'https://tauri.localhost' || raw === 'app://localhost') {
+    return true;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (reqHostHeader && parsed.host.toLowerCase() === reqHostHeader.toLowerCase()) {
+    return true;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'tauri.localhost') {
+    return true;
+  }
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true;
+  }
+  const extraAllowed = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (extraAllowed.includes(raw.toLowerCase()) || extraAllowed.includes(host)) {
+    return true;
+  }
+  return false;
+}
 
 const DEFAULT_MESSENGER_CONFIG: MessengerBackupConfig = {
   telegram: { enabled: false, botToken: '', adminChatId: '', sendAutoBackups: true, sendAlerts: true },
@@ -325,7 +516,7 @@ const ipGlobalTracker = new Map<string, IpRequestRecord>();
 const ipSensitiveTracker = new Map<string, IpRequestRecord>();
 let totalBlockedAttempts = 0;
 
-// Periodic memory cleanup for rate limiter map
+// Periodic memory cleanup for rate limiter and expired sessions
 setInterval(() => {
   const now = Date.now();
   for (const [ip, record] of ipGlobalTracker.entries()) {
@@ -334,6 +525,9 @@ setInterval(() => {
   for (const [ip, record] of ipSensitiveTracker.entries()) {
     if (record.resetAt <= now) ipSensitiveTracker.delete(ip);
   }
+  for (const [sid, rec] of activeSessions.entries()) {
+    if (rec.expiresAt <= now) activeSessions.delete(sid);
+  }
 }, 60000);
 
 async function startServer() {
@@ -341,6 +535,7 @@ async function startServer() {
   await serverStore.initPostgresOnBoot();
 
   const app = express();
+  const sseClients = new Set<express.Response>();
 
   // 1. Security: Disable X-Powered-By to prevent server stack fingerprinting
   app.disable('x-powered-by');
@@ -357,21 +552,23 @@ async function startServer() {
     ? envPort
     : (cfgPort || 3000);
 
-  // 2. Security: Comprehensive OWASP Enterprise HTTP Security Headers
+  const isProductionAssetMode =
+    process.env.NODE_ENV === 'production' ||
+    (typeof __filename !== 'undefined' && __filename.endsWith('.cjs')) ||
+    fs.existsSync(path.join(SERVER_ROOT_DIR, 'dist', 'index.html'));
+
+  // 2. Security: Comprehensive OWASP Enterprise HTTP Security Headers + CSP
   app.use((req, res, next) => {
-    // Prevent MIME-sniffing
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    // Prevent Clickjacking (allow SAMEORIGIN for embedded preview when necessary)
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-    // Legacy XSS filter
-    res.setHeader('X-XSS-Protection', '1; mode=block');
-    // Referrer Policy
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    // Permissions Policy
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(self)');
-    // Enforce HSTS for HTTPS connections
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    // Remove server identifier
+    const scriptPolicy = isProductionAssetMode ? "'self'" : "'self' 'unsafe-inline' 'unsafe-eval'";
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'self'; script-src ${scriptPolicy}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://192.168.*:* http://10.*:* http://172.*:* ws://127.0.0.1:* ws://localhost:*; object-src 'none'; frame-ancestors 'self'`
+    );
     res.removeHeader('X-Powered-By');
     res.removeHeader('Server');
     next();
@@ -379,14 +576,11 @@ async function startServer() {
 
   // 3. Security: Global Sliding-Window IP Rate Limiter (Protection against DDoS and automated flood)
   app.use((req, res, next) => {
-    // Skip static assets
     if (req.path.startsWith('/assets/') || req.path.match(/\.(js|css|png|jpg|svg|ico|woff2)$/)) {
       return next();
     }
 
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || 
-                     req.socket.remoteAddress || 
-                     'unknown-ip';
+    const clientIp = getTrustedClientIp(req);
     const now = Date.now();
     const WINDOW_MS = 10000; // 10 seconds
     const MAX_REQUESTS = 300; // max 300 requests per 10s
@@ -402,7 +596,7 @@ async function startServer() {
         res.setHeader('Retry-After', '10');
         return res.status(429).json({
           success: false,
-          error: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً چند ثانیه صبر نمایید. (Too Many Requests - Rate limit exceeded)'
+          error: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً چند ثانیه صبر نمایید.'
         });
       }
     }
@@ -425,23 +619,25 @@ async function startServer() {
     next();
   });
 
-  // CORS headers if accessed across subnets & Private Network Access support for Tauri / LAN clients
+  // Strict Origin-Validated CORS & Private Network Access for Tauri / LAN clients
   app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Client-Version, X-Requested-With');
-    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (reqOrigin && isAllowedCorsOrigin(reqOrigin, req.headers.host)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Client-Version, X-Requested-With, X-Backup-Filename');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    }
     if (req.method === 'OPTIONS') {
-      return res.sendStatus(200);
+      return res.sendStatus(reqOrigin && !isAllowedCorsOrigin(reqOrigin, req.headers.host) ? 403 : 200);
     }
     next();
   });
 
   // 5. Rate Limiter Helper for Sensitive Admin / Auth Endpoints
   const sensitiveRateLimiter = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const clientIp = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || 
-                     req.socket.remoteAddress || 
-                     'unknown-ip';
+    const clientIp = getTrustedClientIp(req);
     const now = Date.now();
     const WINDOW_MS = 60000; // 1 minute
     const MAX_REQUESTS = 15; // max 15 attempts per minute
@@ -464,20 +660,72 @@ async function startServer() {
     next();
   };
 
+  // Authentication & Role Authorization Middleware
+  const extractBearerToken = (req: express.Request): string | undefined => {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    return undefined;
+  };
+
+  const requireAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const verified = verifySignedSessionToken(extractBearerToken(req));
+    if (!verified) {
+      return res.status(401).json({
+        success: false,
+        error: 'نشست کاربری معتبر نیست یا منقضی شده است. لطفاً مجدداً وارد شوید.',
+      });
+    }
+    (req as any).authUser = verified.user;
+    (req as any).authSessionId = verified.sessionId;
+    next();
+  };
+
+  const requireAdmin = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const verified = verifySignedSessionToken(extractBearerToken(req));
+    if (!verified) {
+      return res.status(401).json({
+        success: false,
+        error: 'نشست کاربری معتبر نیست یا منقضی شده است.',
+      });
+    }
+    if (verified.user.role !== 'SystemAdmin') {
+      return res.status(403).json({
+        success: false,
+        error: 'فقط مدیر ارشد سامانه (SystemAdmin) مجاز به انجام این عملیات است.',
+      });
+    }
+    (req as any).authUser = verified.user;
+    (req as any).authSessionId = verified.sessionId;
+    next();
+  };
+
+  const requireHardwareGateAccess = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!isServerHardwareLicenseValid() || isLoopbackRemoteAddress(req.socket?.remoteAddress)) {
+      return next();
+    }
+    return requireAdmin(req, res, next);
+  };
+
   // API Route: Health & Configuration (Secure, no credential leaks)
   app.get('/api/health', (req, res) => {
     const cfg = loadServerNodeConfig();
+    const state = serverStore.getState();
     const effectivePort = activeCustomPort || cfg.configuredPort || PORT;
     res.json({ 
       status: 'ok', 
+      service: 'AnbarMeh-Central-Server',
+      app: 'AnbarMeh',
       serverMode: 'centralized_multiuser',
+      isInstalled: Boolean(state.isInstalled),
       port: effectivePort, 
       env: process.env.NODE_ENV || 'development',
       uptime: process.uptime(),
       hostname: os.hostname(),
       lanIps: getDetectedLanIps(),
       isLicenseActivated: isServerHardwareLicenseValid(),
-      serverVersion: serverStore.getState().version,
+      serverVersion: state.version,
       appVersion: readCurrentPackageVersion(),
       latestAvailableUpdate: cfg.latestAvailableUpdate || null,
       securityShieldsActive: true
@@ -489,9 +737,11 @@ async function startServer() {
     const state = serverStore.getState();
     const cfg = loadServerNodeConfig();
     res.json({
+      service: 'AnbarMeh-Central-Server',
       port: activeCustomPort || cfg.configuredPort || PORT,
       serverMode: 'centralized_multiuser',
-      companyName: state.companyName || 'سامانه انبارمه',
+      isInstalled: Boolean(state.isInstalled),
+      companyName: state.companyName || (state.isInstalled ? 'سامانه انبارمه' : ''),
       version: state.version,
       appVersion: readCurrentPackageVersion(),
       latestAvailableUpdate: cfg.latestAvailableUpdate || null,
@@ -506,7 +756,7 @@ async function startServer() {
   });
 
   // API Route: Enterprise Security Status & Shields Diagnostic
-  app.get('/api/security/status', (req, res) => {
+  app.get('/api/security/status', requireAuth, (req, res) => {
     const state = serverStore.getState();
     const usersCount = state.users?.length || 0;
     const hashedUsersCount = (state.users || []).filter(u => isPasswordHashed(u.password)).length;
@@ -527,7 +777,7 @@ async function startServer() {
         httpSecurityHeadersEnforced: true,
         antiFingerprintActive: true,
         payloadSanitizerActive: true,
-        sessionTokenCrypto: 'WebCrypto / SecureRandom'
+        sessionTokenCrypto: 'HMAC-SHA256 + Revocable Stateful Sessions'
       }
     });
   });
@@ -542,7 +792,6 @@ async function startServer() {
 
       const cleanUser = normalizeUsername(username);
       
-      // Check account lockout
       const lockout = getAccountLockoutStatus(cleanUser);
       if (lockout.isLocked) {
         return res.status(423).json({
@@ -573,8 +822,7 @@ async function startServer() {
         });
       }
 
-      // Cryptographic verification
-      const isValid = verifyPassword(String(password), user.password, user.username);
+      const isValid = verifyPasswordServer(String(password), user.password, user.username);
       if (!isValid) {
         const lockRes = recordFailedLogin(cleanUser);
         if (lockRes.isNowLocked) {
@@ -592,22 +840,19 @@ async function startServer() {
         });
       }
 
-      // Successful login
       recordSuccessfulLogin(cleanUser);
 
-      // Auto-upgrade password to salted hash in serverStore if legacy unhashed
-      if (!isPasswordHashed(user.password)) {
-        const secureHash = hashPassword(String(password), user.username);
+      // Transparently upgrade legacy SHA-256 or plaintext credentials to salted scrypt
+      if (!user.password || !user.password.startsWith('scrypt$')) {
+        const secureHash = hashPasswordServerScrypt(String(password));
         const updatedUsers = currentUsers.map(u => u.id === user.id ? { ...u, password: secureHash } : u);
         serverStore.updateState({ users: updatedUsers });
       }
 
-      // Generate cryptographically random session token
-      const sessionToken = generateSecureToken(32);
+      const sessionToken = createSignedSessionToken(user);
 
-      // Record immutable audit log on server
       const auditEntry = {
-        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `aud-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
         timestamp: new Date().toLocaleString('fa-IR'),
         userId: user.id,
         userName: user.fullName || user.username,
@@ -615,20 +860,16 @@ async function startServer() {
         action: 'ورود امن به سامانه',
         module: 'امنیت و احراز هویت',
         description: `ورود موفق کاربر ${user.fullName} (${user.username}) به پنل مدیریت با اعتبارسنجی رمزنگاری‌شده`,
-        details: { ip: req.ip, userAgent: req.headers['user-agent'] }
+        details: { ip: getTrustedClientIp(req), userAgent: req.headers['user-agent'] }
       };
       serverStore.updateState({
         auditLogs: [auditEntry as any, ...(state.auditLogs || []).slice(0, 199)]
       });
 
-      // Never return the hashed password in login response
-      const safeUser = { ...user };
-      delete safeUser.password;
-
       res.json({
         success: true,
         token: sessionToken,
-        user: safeUser,
+        user: sanitizeUserForClient(user),
         message: 'ورود با موفقیت انجام شد.'
       });
     } catch (err: any) {
@@ -637,8 +878,96 @@ async function startServer() {
     }
   });
 
+  // Current Authenticated Session Info
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    res.json({
+      success: true,
+      user: sanitizeUserForClient((req as any).authUser),
+    });
+  });
+
+  // Explicit Server-Side Session Logout
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    const sid = (req as any).authSessionId;
+    if (sid) activeSessions.delete(sid);
+    res.json({ success: true, message: 'خروج امن انجام شد.' });
+  });
+
+  // Server-Verified Password Change (Authenticated User)
+  app.post('/api/auth/change-password', requireAuth, sensitiveRateLimiter, (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const currentSid = (req as any).authSessionId;
+      const oldPassword = String(req.body?.oldPassword || '');
+      const newPassword = String(req.body?.newPassword || '').trim();
+
+      if (!oldPassword || newPassword.length < 4) {
+        return res.status(400).json({
+          success: false,
+          error: 'کلمه عبور فعلی و کلمه عبور جدید (حداقل ۴ کاراکتر) الزامی است.',
+        });
+      }
+
+      if (!verifyPasswordServer(oldPassword, authUser.password, authUser.username)) {
+        return res.status(403).json({
+          success: false,
+          error: 'کلمه عبور فعلی نادرست است.',
+        });
+      }
+
+      const newHash = hashPasswordServerScrypt(newPassword);
+      const state = serverStore.getState();
+      const updatedUsers = (state.users || []).map((u) =>
+        u.id === authUser.id ? { ...u, password: newHash } : u
+      );
+      serverStore.updateState({ users: updatedUsers });
+      revokeUserSessions(authUser.id, currentSid);
+
+      res.json({
+        success: true,
+        message: 'کلمه عبور با موفقیت تغییر یافت و امن‌سازی شد.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در تغییر کلمه عبور' });
+    }
+  });
+
+  // Admin Password Reset (SystemAdmin only)
+  app.post('/api/auth/admin-reset-password', requireAdmin, sensitiveRateLimiter, (req, res) => {
+    try {
+      const targetUserId = String(req.body?.userId || '').trim();
+      const newPassword = String(req.body?.newPassword || '').trim();
+      if (!targetUserId || newPassword.length < 4) {
+        return res.status(400).json({
+          success: false,
+          error: 'شناسه کاربر و کلمه عبور جدید (حداقل ۴ کاراکتر) الزامی است.',
+        });
+      }
+
+      const state = serverStore.getState();
+      const targetUser = (state.users || []).find((u) => u.id === targetUserId);
+      if (!targetUser) {
+        return res.status(404).json({ success: false, error: 'کاربر موردنظر یافت نشد.' });
+      }
+
+      const newHash = hashPasswordServerScrypt(newPassword);
+      const updatedUsers = (state.users || []).map((u) =>
+        u.id === targetUserId ? { ...u, password: newHash } : u
+      );
+      serverStore.updateState({ users: updatedUsers });
+      revokeUserSessions(targetUserId);
+
+      res.json({
+        success: true,
+        message: `رمز عبور کاربر ${targetUser.fullName} با موفقیت بازنشانی شد.`,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در بازنشانی رمز عبور' });
+    }
+  });
+
   // API Route: Server Info & System Diagnostic
-  app.get('/api/server-info', (req, res) => {
+  app.get('/api/server-info', requireAuth, (req, res) => {
     const storageInfo = serverStore.getStorageInfo();
     const state = serverStore.getState();
     const hwInfo = getServerHardwareFingerprint();
@@ -750,7 +1079,7 @@ async function startServer() {
   }, 1500);
 
   // 1. GET /api/system/node-info - Hardware ID, LAN IPs, License status, SQLite & Background Service info
-  app.get('/api/system/node-info', (req, res) => {
+  app.get('/api/system/node-info', requireHardwareGateAccess, (req, res) => {
     const hw = getServerHardwareFingerprint();
     const cfg = loadServerNodeConfig();
     const lanIps = getDetectedLanIps();
@@ -798,7 +1127,7 @@ async function startServer() {
   });
 
   // 2. POST /api/system/activate-license - Verify Seller Activation Code against Hardware ID & install SQL background service
-  app.post('/api/system/activate-license', async (req, res) => {
+  app.post('/api/system/activate-license', requireHardwareGateAccess, sensitiveRateLimiter, async (req, res) => {
     try {
       const { activationCode, clientHardwareCode } = req.body || {};
       if (!activationCode || typeof activationCode !== 'string') {
@@ -868,7 +1197,7 @@ async function startServer() {
   });
 
   // 3. POST /api/system/configure-port - Set Server LAN Port & dynamically listen on 0.0.0.0:<port>
-  app.post('/api/system/configure-port', async (req, res) => {
+  app.post('/api/system/configure-port', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const rawNewPort = Number(req.body?.port);
       if (!rawNewPort || isNaN(rawNewPort) || rawNewPort < 1024 || rawNewPort > 65535) {
@@ -918,10 +1247,14 @@ async function startServer() {
   });
 
   // 4. POST /api/system/background-service - Install / Verify Always-On Windows Background Service & SQLite Engine
-  app.post('/api/system/background-service', (req, res) => {
+  app.post('/api/system/background-service', requireAdmin, (req, res) => {
     try {
       const cfg = loadServerNodeConfig();
-      const effectivePort = Number(req.body?.port) || activeCustomPort || cfg.configuredPort || PORT;
+      const candidatePort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || PORT);
+      if (!Number.isInteger(candidatePort) || candidatePort < 1024 || candidatePort > 65535 || candidatePort === 5432 || candidatePort === 5439) {
+        return res.status(400).json({ success: false, error: 'پورت سرویس پس‌زمینه نامعتبر است.' });
+      }
+      const effectivePort = candidatePort;
       sqliteEngine.syncStateToSqlite(serverStore.getState());
       const result = windowsServiceManager.registerAndStartBackgroundService(effectivePort);
       const sqlDiag = sqliteEngine.getDiagnostics(serverStore.getState());
@@ -950,11 +1283,14 @@ async function startServer() {
     }
   });
 
-  // 5. POST /api/system/open-firewall - Open Windows Firewall for configured port using elevated PowerShell
-  app.post('/api/system/open-firewall', (req, res) => {
+  // 5. POST /api/system/open-firewall - Open Windows Firewall for validated port using elevated PowerShell
+  app.post('/api/system/open-firewall', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
       const cfg = loadServerNodeConfig();
-      const effectivePort = Number(req.body?.port) || activeCustomPort || cfg.configuredPort || PORT;
+      const effectivePort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || PORT);
+      if (!Number.isInteger(effectivePort) || effectivePort < 1024 || effectivePort > 65535 || effectivePort === 5432 || effectivePort === 5439) {
+        return res.status(400).json({ success: false, error: 'شماره پورت برای باز کردن فایروال نامعتبر است.' });
+      }
       const isWin = os.platform() === 'win32';
       
       const script = [
@@ -970,7 +1306,17 @@ async function startServer() {
 
       if (isWin) {
         try {
-          execSync(launcherCmd, { timeout: 4500, windowsHide: true });
+          execFileSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-Command',
+              `Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64}' -Verb RunAs`,
+            ],
+            { timeout: 4500, windowsHide: true }
+          );
         } catch (e) {
           console.warn('[OpenFirewall] Elevation trigger notice:', e);
         }
@@ -989,19 +1335,7 @@ async function startServer() {
   });
 
   // 6. GitHub Self-Update System (Zero-Data-Loss: protects PostgreSQL pgdata, backups & license)
-  const verifySystemAdminActor = (requestedByUserId: unknown): { ok: boolean; user?: any } => {
-    if (typeof requestedByUserId !== 'string' || !requestedByUserId.trim()) {
-      return { ok: false };
-    }
-    const users = serverStore.getState().users || [];
-    const actor = users.find((u) => u.id === requestedByUserId.trim());
-    if (!actor || actor.isActive === false || actor.role !== 'SystemAdmin') {
-      return { ok: false };
-    }
-    return { ok: true, user: actor };
-  };
-
-  app.get('/api/system/github-update/status', async (req, res) => {
+  app.get('/api/system/github-update/status', requireAdmin, async (req, res) => {
     const cfg = loadServerNodeConfig();
     const localState = getUpdaterLocalState();
     const canBuildFromSource = await canBuildSourceLocally();
@@ -1023,16 +1357,8 @@ async function startServer() {
     });
   });
 
-  app.post('/api/system/github-update/config', sensitiveRateLimiter, (req, res) => {
+  app.post('/api/system/github-update/config', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
-      const adminCheck = verifySystemAdminActor(req.body?.requestedByUserId);
-      if (!adminCheck.ok) {
-        return res.status(403).json({
-          success: false,
-          error: 'فقط مدیر ارشد سامانه (SystemAdmin) مجاز به تغییر لینک مخزن گیت‌هاب سرور است.',
-        });
-      }
-
       const validBranch = validateGitHubBranch(req.body?.branch);
       const rawRepo = String(req.body?.repo || '').trim();
       if (!rawRepo) {
@@ -1065,7 +1391,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/system/github-update/check', sensitiveRateLimiter, async (req, res) => {
+  app.post('/api/system/github-update/check', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const cfg = loadServerNodeConfig();
       const rawRepo = req.body?.repo || cfg.githubRepo || '';
@@ -1129,16 +1455,9 @@ async function startServer() {
     }
   });
 
-  app.post('/api/system/github-update/apply', sensitiveRateLimiter, async (req, res) => {
+  app.post('/api/system/github-update/apply', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
-      const adminCheck = verifySystemAdminActor(req.body?.requestedByUserId);
-      if (!adminCheck.ok) {
-        return res.status(403).json({
-          success: false,
-          error: 'فقط مدیر ارشد سامانه (SystemAdmin) مجاز به اجرای بروزرسانی نرم‌افزار است.',
-        });
-      }
-
+      const authUser = (req as any).authUser;
       const cfg = loadServerNodeConfig();
       const validRepo = validateGitHubRepoSlug(req.body?.repo || cfg.githubRepo || '');
       if (!validRepo) {
@@ -1149,8 +1468,6 @@ async function startServer() {
       }
       const validBranch = validateGitHubBranch(req.body?.branch || cfg.githubBranch || 'main');
 
-      // Mandatory Step 1: Create compressed .sql.gz pre-update emergency snapshot inside data/backups/
-      // AND await dispatching backup to Telegram / Bale bots BEFORE downloading/applying the update!
       let preUpdateBackupFile: string | null = null;
       let botDispatchSummary: { telegramSent: boolean; baleSent: boolean } = {
         telegramSent: false,
@@ -1219,11 +1536,11 @@ async function startServer() {
             : 'نصاب کامل ویندوز';
 
       const auditEntry = {
-        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `aud-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
         timestamp: historyEntry.updatedAt,
-        userId: adminCheck.user.id,
-        userName: adminCheck.user.fullName || adminCheck.user.username,
-        userRole: adminCheck.user.role,
+        userId: authUser.id,
+        userName: authUser.fullName || authUser.username,
+        userRole: authUser.role,
         action: 'بروزرسانی سامانه از گیت‌هاب',
         module: 'تنظیمات و نگهداری سرور',
         description: `بروزرسانی از نسخه ${staged.fromVersion} به ${staged.tagName} (${strategyDesc}) | بکاپ سیستمی: ${preUpdateBackupFile || 'ثبت شد'} | تلگرام: ${botDispatchSummary.telegramSent ? 'ارسال شد' : '-'} | بله: ${botDispatchSummary.baleSent ? 'ارسال شد' : '-'}`,
@@ -1262,16 +1579,8 @@ async function startServer() {
     }
   });
 
-  app.post('/api/system/github-update/rollback', sensitiveRateLimiter, (req, res) => {
+  app.post('/api/system/github-update/rollback', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
-      const adminCheck = verifySystemAdminActor(req.body?.requestedByUserId);
-      if (!adminCheck.ok) {
-        return res.status(403).json({
-          success: false,
-          error: 'فقط مدیر ارشد سامانه مجاز به بازگشت نسخه (Rollback) است.',
-        });
-      }
-
       const rb = rollbackOverrideBundleOnDisk();
       const cfg = loadServerNodeConfig();
       saveServerNodeConfig({
@@ -1299,18 +1608,127 @@ async function startServer() {
   });
 
   // =========================================================================
+  //  FIRST-RUN ATOMIC INSTALLATION BOOTSTRAP (Company + Master Admin)
+  // =========================================================================
+  app.post('/api/setup/complete', sensitiveRateLimiter, (req, res) => {
+    try {
+      const current = serverStore.getState();
+      if (current.isInstalled === true && Array.isArray(current.users) && current.users.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: 'راه‌اندازی اولیه قبلاً انجام شده است و حساب مدیر کل فعال می‌باشد.',
+        });
+      }
+
+      const rawCompany = String(req.body?.companyName || '').trim();
+      const rawUsername = normalizeUsername(String(req.body?.adminUsername || ''));
+      const rawPassword = String(req.body?.adminPassword || '');
+      const rawFullName = String(req.body?.adminFullName || '').trim() || 'مدیر ارشد سیستم';
+
+      if (!rawCompany || rawCompany.length < 2) {
+        return res.status(400).json({
+          success: false,
+          error: 'لطفاً نام شرکت یا مجموعه را وارد کنید.',
+        });
+      }
+      if (!rawUsername || rawUsername.length < 2) {
+        return res.status(400).json({
+          success: false,
+          error: 'لطفاً نام کاربری معتبر برای مدیر سیستم وارد کنید.',
+        });
+      }
+      if (rawPassword.length < 4) {
+        return res.status(400).json({
+          success: false,
+          error: 'کلمه عبور باید حداقل ۴ کاراکتر باشد.',
+        });
+      }
+
+      const adminUserObj = {
+        id: 'usr-1',
+        username: rawUsername,
+        password: hashPasswordServerScrypt(rawPassword),
+        fullName: rawFullName,
+        role: 'SystemAdmin' as const,
+        department: 'مدیریت',
+        email: 'admin@local.host',
+        allowedTabs: ['*'],
+        isActive: true,
+        canAdd: true,
+        canEdit: true,
+        canDelete: true,
+        canExport: true,
+        canViewPrices: true,
+      };
+
+      const initialLog = {
+        id: `log-${Date.now()}-setup`,
+        timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
+        userId: 'usr-1',
+        userName: rawFullName,
+        role: 'SystemAdmin',
+        action: 'نصب و فعال‌سازی سیستم',
+        targetEntity: 'System',
+        targetId: 'SETUP',
+        details: `فعال‌سازی اولیه سیستم برای شرکت «${rawCompany}» و ثبت حساب مدیر کل (${rawUsername})`,
+      };
+
+      const savedState = serverStore.replaceState({
+        companyName: rawCompany,
+        isInstalled: true,
+        users: [adminUserObj],
+        auditLogs: [initialLog as any],
+        items: [],
+        itemGroups: [],
+        warehouses: [],
+        contractors: [],
+        contractorContracts: [],
+        contractorTransactions: [],
+        inventory: [],
+        boms: [],
+        projects: [],
+        operators: [],
+        stockCountings: [],
+        stockInDocs: [],
+        stockOutDocs: [],
+        transfers: [],
+        purchaseRequests: [],
+        productionLogs: [],
+        materialHandovers: [],
+        notifications: [],
+        traceabilityEvents: [],
+      });
+
+      const sessionToken = createSignedSessionToken(adminUserObj);
+      res.json({
+        success: true,
+        token: sessionToken,
+        version: savedState.version,
+        companyName: savedState.companyName,
+        user: sanitizeUserForClient(adminUserObj),
+        data: sanitizeStateForClient(savedState),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'خطا در ثبت اطلاعات راه‌اندازی اولیه سیستم',
+      });
+    }
+  });
+
+  // =========================================================================
   //  CENTRALIZED SERVER DATA & REAL-TIME MULTI-CLIENT SYNC ENDPOINTS
   // =========================================================================
 
-  // 1. GET /api/data - Full state retrieval
-  app.get('/api/data', (req, res) => {
+  // 1. GET /api/data - Full state retrieval (authenticated, secrets redacted)
+  app.get('/api/data', requireAuth, (req, res) => {
     try {
       const state = serverStore.getState();
       res.json({
         success: true,
         version: state.version,
         lastUpdated: state.lastUpdated,
-        data: state,
+        data: sanitizeStateForClient(state),
       });
     } catch (err: any) {
       console.error('Error in GET /api/data:', err);
@@ -1318,8 +1736,8 @@ async function startServer() {
     }
   });
 
-  // 2. GET /api/data/version - Ultra-lightweight endpoint for background polling
-  app.get('/api/data/version', (req, res) => {
+  // 2. GET /api/data/version - Ultra-lightweight endpoint for authenticated background polling
+  app.get('/api/data/version', requireAuth, (req, res) => {
     try {
       const ver = serverStore.getVersion();
       res.json({
@@ -1333,10 +1751,8 @@ async function startServer() {
     }
   });
 
-  // 2.1 SSE: Real-Time Server-Sent Events stream for instant multi-computer sync (< 30ms latency)
-  const sseClients = new Set<express.Response>();
-
-  app.get('/api/events', (req, res) => {
+  // 2.1 SSE: Authenticated Real-Time Server-Sent Events stream
+  app.get('/api/events', requireAuth, (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -1344,7 +1760,6 @@ async function startServer() {
     res.flushHeaders?.();
 
     const currentState = serverStore.getState();
-    // Send immediate initial sync handshake
     res.write(`data: ${JSON.stringify({ type: 'init', version: currentState.version, lastUpdated: currentState.lastUpdated })}\n\n`);
 
     sseClients.add(res);
@@ -1366,7 +1781,7 @@ async function startServer() {
     }
   }, 15000);
 
-  // Broadcast state changes in real time (< 30ms) to all connected clients
+  // Broadcast state changes in real time (< 30ms) with secret redaction
   serverStore.onStateChange((newState, partialUpdates, sourceClientId) => {
     if (sseClients.size === 0) return;
     const payload = JSON.stringify({
@@ -1374,8 +1789,8 @@ async function startServer() {
       version: newState.version,
       lastUpdated: newState.lastUpdated,
       sourceClientId: sourceClientId || null,
-      updates: partialUpdates || null,
-      data: partialUpdates ? undefined : newState
+      updates: partialUpdates ? sanitizePartialForClient(partialUpdates) : null,
+      data: partialUpdates ? undefined : sanitizeStateForClient(newState)
     });
     for (const client of sseClients) {
       try {
@@ -1386,15 +1801,25 @@ async function startServer() {
     }
   });
 
-  // 3. POST /api/sync - Real-time synchronization & delta merge from client
-  app.post('/api/sync', (req, res) => {
+  // 3. POST /api/sync - Authenticated real-time synchronization & delta merge
+  app.post('/api/sync', requireAuth, (req, res) => {
     try {
-      const { clientVersion, updates, clientId } = req.body;
+      const authUser = (req as any).authUser;
+      const { updates, clientId } = req.body || {};
       const currentState = serverStore.getState();
 
       if (updates && typeof updates === 'object' && Object.keys(updates).length > 0) {
-        // Apply client updates to server store with client origin tracking
-        const updatedState = serverStore.updateState(updates, clientId);
+        const filteredUpdates: any = { ...updates };
+        if (authUser.role !== 'SystemAdmin') {
+          delete filteredUpdates.users;
+          delete filteredUpdates.messengerConfig;
+          delete filteredUpdates.isInstalled;
+          delete filteredUpdates.companyName;
+        } else if (Array.isArray(filteredUpdates.users)) {
+          filteredUpdates.users = hashUserPasswordsOnServer(filteredUpdates.users);
+        }
+
+        const updatedState = serverStore.updateState(filteredUpdates, clientId);
         return res.json({
           success: true,
           synced: true,
@@ -1403,13 +1828,12 @@ async function startServer() {
         });
       }
 
-      // If client only requested latest sync
       return res.json({
         success: true,
         synced: false,
         serverVersion: currentState.version,
         lastUpdated: currentState.lastUpdated,
-        data: currentState,
+        data: sanitizeStateForClient(currentState),
       });
     } catch (err: any) {
       console.error('Error in POST /api/sync:', err);
@@ -1417,20 +1841,31 @@ async function startServer() {
     }
   });
 
-  // 4. POST /api/data - Complete state update / save
-  app.post('/api/data', (req, res) => {
+  // 4. POST /api/data - Authenticated state update
+  app.post('/api/data', requireAuth, (req, res) => {
     try {
+      const authUser = (req as any).authUser;
       const payload = req.body;
       if (!payload || typeof payload !== 'object') {
         return res.status(400).json({ success: false, error: 'Invalid payload' });
       }
 
-      const updated = serverStore.updateState(payload);
+      const filteredPayload: any = { ...payload };
+      if (authUser.role !== 'SystemAdmin') {
+        delete filteredPayload.users;
+        delete filteredPayload.messengerConfig;
+        delete filteredPayload.isInstalled;
+        delete filteredPayload.companyName;
+      } else if (Array.isArray(filteredPayload.users)) {
+        filteredPayload.users = hashUserPasswordsOnServer(filteredPayload.users);
+      }
+
+      const updated = serverStore.updateState(filteredPayload);
       res.json({
         success: true,
         version: updated.version,
         lastUpdated: updated.lastUpdated,
-        data: updated,
+        data: sanitizeStateForClient(updated),
       });
     } catch (err: any) {
       console.error('Error in POST /api/data:', err);
@@ -1438,8 +1873,8 @@ async function startServer() {
     }
   });
 
-  // 4.1 POST /api/pre-update-backup - Trigger an emergency backup to file and messenger bots prior to updating or restarting
-  app.post('/api/pre-update-backup', async (req, res) => {
+  // 4.1 POST /api/pre-update-backup
+  app.post('/api/pre-update-backup', requireAdmin, async (req, res) => {
     try {
       const state = serverStore.getState();
       const snapshotFile = serverStore.createSnapshotBackup('pre_update_manual');
@@ -1462,10 +1897,9 @@ async function startServer() {
     }
   });
 
-  // 5. POST /api/reset-data - Reset server database to default factory state
-  app.post('/api/reset-data', async (req, res) => {
+  // 5. POST /api/reset-data - Reset server database to default factory state (SystemAdmin)
+  app.post('/api/reset-data', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
-      // Send emergency backup to bots before resetting!
       const preState = serverStore.getState();
       if (preState.messengerConfig) {
         dispatchBackupToMessengers(preState.messengerConfig, preState, {
@@ -1479,19 +1913,18 @@ async function startServer() {
         success: true,
         message: 'پایگاه داده سرور با موفقیت به حالت اولیه بازنشانی شد.',
         version: defaultState.version,
-        data: defaultState,
+        data: sanitizeStateForClient(defaultState),
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 5.1 POST /api/reset-empty - Reset server database to completely clean/raw empty state
-  app.post('/api/reset-empty', async (req, res) => {
+  // 5.1 POST /api/reset-empty - Reset server database to completely clean/raw empty state (SystemAdmin)
+  app.post('/api/reset-empty', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const { keepUsers = true, companyName } = req.body || {};
       
-      // Send emergency backup to bots before wiping!
       const preState = serverStore.getState();
       if (preState.messengerConfig) {
         dispatchBackupToMessengers(preState.messengerConfig, preState, {
@@ -1505,30 +1938,30 @@ async function startServer() {
         success: true,
         message: 'پایگاه داده با موفقیت کاملاً تخلیه و به حالت خام (صفر) تبدیل شد.',
         version: emptyState.version,
-        data: emptyState,
+        data: sanitizeStateForClient(emptyState),
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 5.2 POST /api/reset-demo - Load rich demo dataset
-  app.post('/api/reset-demo', (req, res) => {
+  // 5.2 POST /api/reset-demo - Load rich demo dataset (SystemAdmin)
+  app.post('/api/reset-demo', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
       const defaultState = serverStore.resetToDefault();
       res.json({
         success: true,
         message: 'داده‌های نمونه و سناریوهای تستی با موفقیت در پایگاه داده بارگذاری شدند.',
         version: defaultState.version,
-        data: defaultState,
+        data: sanitizeStateForClient(defaultState),
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // 6. POST /api/import-data - Import JSON backup onto server
-  app.post('/api/import-data', (req, res) => {
+  // 6. POST /api/import-data - Import JSON backup onto server (SystemAdmin)
+  app.post('/api/import-data', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
       const { jsonStr, data } = req.body;
       let parsed = data;
@@ -1539,7 +1972,6 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'داده‌های فایل ورودی معتبر نیستند.' });
       }
 
-      // If data is wrapped in snapshot / payload
       const actualState = parsed.data || parsed;
       const replaced = serverStore.replaceState(actualState);
       
@@ -1547,7 +1979,7 @@ async function startServer() {
         success: true,
         message: 'فایل پشتیبان با موفقیت بر روی سرور بارگذاری و همگام گردید.',
         version: replaced.version,
-        data: replaced,
+        data: sanitizeStateForClient(replaced),
       });
     } catch (err: any) {
       console.error('Error importing data to server:', err);
@@ -1555,10 +1987,10 @@ async function startServer() {
     }
   });
 
-  // 7. GET /api/export-data - Download complete database JSON from server
-  app.get('/api/export-data', (req, res) => {
+  // 7. GET /api/export-data - Download database JSON from server (SystemAdmin)
+  app.get('/api/export-data', requireAdmin, (req, res) => {
     try {
-      const state = serverStore.getState();
+      const state = sanitizeStateForClient(serverStore.getState());
       const filename = `anbarmeh_server_backup_${new Date().toISOString().slice(0, 10)}.json`;
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       res.setHeader('Content-Type', 'application/json');
@@ -1572,8 +2004,8 @@ async function startServer() {
   //  MESSENGER BOTS (TELEGRAM & BALE) AUTOMATED BACKUP & ALERT ENDPOINTS
   // =========================================================================
 
-  // GET /api/messenger/config - Retrieve Telegram & Bale Bot Settings
-  app.get('/api/messenger/config', (req, res) => {
+  // GET /api/messenger/config - Retrieve Masked Telegram & Bale Bot Settings (SystemAdmin)
+  app.get('/api/messenger/config', requireAdmin, (req, res) => {
     try {
       const state = serverStore.getState();
       const baseConfig = state.messengerConfig || {
@@ -1587,7 +2019,7 @@ async function startServer() {
         lastBaleStatus: null,
       };
 
-      const resolvedConfig = {
+      const resolvedConfig = sanitizeMessengerConfigForClient({
         ...baseConfig,
         telegram: {
           ...baseConfig.telegram,
@@ -1604,7 +2036,7 @@ async function startServer() {
           apiBaseUrl: baseConfig.bale?.apiBaseUrl || process.env.BALE_API_BASE_URL || '',
           enabled: baseConfig.bale?.enabled ?? Boolean(baseConfig.bale?.botToken || process.env.BALE_BOT_TOKEN),
         }
-      };
+      });
 
       res.json({ success: true, config: resolvedConfig });
     } catch (err: any) {
@@ -1612,10 +2044,10 @@ async function startServer() {
     }
   });
 
-  // POST /api/messenger/config - Save Telegram & Bale Bot Settings
-  app.post('/api/messenger/config', (req, res) => {
+  // POST /api/messenger/config - Save Telegram & Bale Bot Settings (SystemAdmin)
+  app.post('/api/messenger/config', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
-      const newConfig = req.body;
+      const newConfig = req.body || {};
       const state = serverStore.getState();
       const currentConfig = state.messengerConfig || {
         telegram: { enabled: false, botToken: '', adminChatId: '', sendAutoBackups: true, sendAlerts: true },
@@ -1624,16 +2056,33 @@ async function startServer() {
         includeSummaryText: true,
       };
 
+      const resolveTokenInput = (incomingTok: unknown, existingTok: string | undefined, clearFlag: unknown): string => {
+        if (clearFlag === true) return '';
+        const val = typeof incomingTok === 'string' ? incomingTok.trim() : '';
+        if (val && val !== MASKED_SECRET_SENTINEL) return val;
+        return existingTok || '';
+      };
+
       const mergedConfig = {
         ...currentConfig,
         ...newConfig,
         telegram: {
           ...currentConfig.telegram,
           ...(newConfig.telegram || {}),
+          botToken: resolveTokenInput(
+            newConfig.telegram?.botToken,
+            currentConfig.telegram?.botToken,
+            newConfig.telegram?.clearBotToken
+          ),
         },
         bale: {
           ...currentConfig.bale,
           ...(newConfig.bale || {}),
+          botToken: resolveTokenInput(
+            newConfig.bale?.botToken,
+            currentConfig.bale?.botToken,
+            newConfig.bale?.clearBotToken
+          ),
         },
       };
 
@@ -1641,7 +2090,7 @@ async function startServer() {
       res.json({
         success: true,
         message: 'تنظیمات ربات‌های تلگرام و بله با موفقیت ذخیره گردید.',
-        config: updatedState.messengerConfig,
+        config: sanitizeMessengerConfigForClient(updatedState.messengerConfig),
         version: updatedState.version,
       });
     } catch (err: any) {
@@ -1649,8 +2098,8 @@ async function startServer() {
     }
   });
 
-  // POST /api/messenger/test - Send a test verification message to Telegram or Bale
-  app.post('/api/messenger/test', async (req, res) => {
+  // POST /api/messenger/test - Send a test verification message to Telegram or Bale (SystemAdmin)
+  app.post('/api/messenger/test', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const { platform, botToken, chatId, proxyUrl, apiBaseUrl } = req.body;
       const state = serverStore.getState();
@@ -1660,8 +2109,9 @@ async function startServer() {
       const timeFa = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
 
       if (platform === 'telegram') {
-        const token = botToken || config?.telegram?.botToken;
-        const targetChatId = chatId || config?.telegram?.adminChatId;
+        const suppliedToken = botToken && botToken !== MASKED_SECRET_SENTINEL ? botToken : '';
+        const token = suppliedToken || config?.telegram?.botToken || process.env.TELEGRAM_BOT_TOKEN;
+        const targetChatId = chatId || config?.telegram?.adminChatId || process.env.TELEGRAM_CHAT_ID;
         const targetProxy = proxyUrl !== undefined ? proxyUrl : config?.telegram?.proxyUrl;
         const targetBaseUrl = apiBaseUrl !== undefined ? apiBaseUrl : config?.telegram?.apiBaseUrl;
 
@@ -1676,8 +2126,9 @@ async function startServer() {
         });
         return res.json(result);
       } else if (platform === 'bale') {
-        const token = botToken || config?.bale?.botToken;
-        const targetChatId = chatId || config?.bale?.adminChatId;
+        const suppliedToken = botToken && botToken !== MASKED_SECRET_SENTINEL ? botToken : '';
+        const token = suppliedToken || config?.bale?.botToken || process.env.BALE_BOT_TOKEN;
+        const targetChatId = chatId || config?.bale?.adminChatId || process.env.BALE_CHAT_ID;
         const targetBaseUrl = apiBaseUrl !== undefined ? apiBaseUrl : config?.bale?.apiBaseUrl;
 
         if (!token || !targetChatId) {
@@ -1697,8 +2148,8 @@ async function startServer() {
     }
   });
 
-  // POST /api/messenger/send-backup - Dispatch full backup immediately to Telegram / Bale
-  app.post('/api/messenger/send-backup', async (req, res) => {
+  // POST /api/messenger/send-backup - Dispatch full backup immediately to Telegram / Bale (SystemAdmin)
+  app.post('/api/messenger/send-backup', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const { target = 'all', customTitle } = req.body;
       const state = serverStore.getState();
@@ -1713,7 +2164,6 @@ async function startServer() {
         title: customTitle || 'پشتیبان دستی پایگاه داده انبارمه',
       });
 
-      // Update state with last sent status
       const nowStr = new Date().toISOString();
       const timeFa = new Date().toLocaleString('fa-IR');
 
@@ -1737,7 +2187,6 @@ async function startServer() {
         } : {}),
       };
 
-      // Record in backup history
       const record = {
         id: `bk-msg-${Date.now()}`,
         timestamp: timeFa,
@@ -1767,19 +2216,27 @@ async function startServer() {
   //  TEAM CHAT & INSTANT MESSAGING REST ENDPOINTS
   // =========================================================================
 
-  // GET /api/messages - Retrieve chat messages
-  app.get('/api/messages', (req, res) => {
+  // GET /api/messages - Retrieve chat messages visible to authenticated user
+  app.get('/api/messages', requireAuth, (req, res) => {
     try {
+      const authUser = (req as any).authUser;
       const state = serverStore.getState();
-      const { channelId, recipientId, senderId } = req.query;
+      const { channelId, recipientId } = req.query;
       let msgs = state.messages || [];
+
+      // Enforce visibility so users only view public channel messages or DMs involving themselves
+      if (authUser.role !== 'SystemAdmin') {
+        msgs = msgs.filter(
+          (m) => !m.recipientId || m.senderId === authUser.id || m.recipientId === authUser.id
+        );
+      }
 
       if (channelId) {
         msgs = msgs.filter(m => m.channelId === channelId);
-      } else if (recipientId && senderId) {
-        msgs = msgs.filter(m => 
-          (m.senderId === senderId && m.recipientId === recipientId) ||
-          (m.senderId === recipientId && m.recipientId === senderId)
+      } else if (recipientId) {
+        msgs = msgs.filter(m =>
+          (m.senderId === authUser.id && m.recipientId === recipientId) ||
+          (m.senderId === recipientId && m.recipientId === authUser.id)
         );
       }
 
@@ -1793,24 +2250,29 @@ async function startServer() {
     }
   });
 
-  // POST /api/messages - Send a new chat message
-  app.post('/api/messages', (req, res) => {
+  // POST /api/messages - Send a new chat message as authenticated sender
+  app.post('/api/messages', requireAuth, (req, res) => {
     try {
-      const { senderId, senderName, senderRole, channelId, recipientId, message, attachments, replyToId } = req.body;
+      const authUser = (req as any).authUser;
+      const { channelId, recipientId, message, attachments, replyToId } = req.body;
 
-      if (!message || !senderId) {
-        return res.status(400).json({ success: false, error: 'پیام و شناسه ارسال‌کننده الزامی است.' });
+      if (!message) {
+        return res.status(400).json({ success: false, error: 'متن پیام الزامی است.' });
       }
+
+      const senderId = authUser.id;
+      const senderName = authUser.fullName || authUser.username;
+      const senderRole = authUser.role || 'Storekeeper';
 
       const state = serverStore.getState();
       const currentMsgs = state.messages || [];
       const currentNotifs = state.notifications || [];
 
       const newMsg = {
-        id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        id: `msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
         senderId,
-        senderName: senderName || 'کاربر',
-        senderRole: senderRole || 'Storekeeper',
+        senderName,
+        senderRole,
         channelId,
         recipientId,
         message,
@@ -1825,7 +2287,6 @@ async function startServer() {
 
       const updatedMsgs = [...currentMsgs, newMsg];
 
-      // If this is a direct message or tagged, generate a targeted notification
       const newNotifs = [...currentNotifs];
       if (recipientId) {
         newNotifs.unshift({
@@ -1848,7 +2309,6 @@ async function startServer() {
           }
         });
       } else if (channelId) {
-        // Channel announcement
         newNotifs.unshift({
           id: `notif-chat-${Date.now()}`,
           type: 'ChatMessage',
@@ -1871,7 +2331,7 @@ async function startServer() {
 
       const updatedState = serverStore.updateState({
         messages: updatedMsgs,
-        notifications: newNotifs.slice(0, 100) // keep latest 100 notifications
+        notifications: newNotifs.slice(0, 100)
       });
 
       res.json({
@@ -1886,13 +2346,15 @@ async function startServer() {
   });
 
   // POST /api/messages/:id/react - Toggle emoji reaction
-  app.post('/api/messages/:id/react', (req, res) => {
+  app.post('/api/messages/:id/react', requireAuth, (req, res) => {
     try {
+      const authUser = (req as any).authUser;
       const { id } = req.params;
-      const { emoji, userId } = req.body;
-      if (!emoji || !userId) {
-        return res.status(400).json({ success: false, error: 'Emoji and userId are required.' });
+      const { emoji } = req.body;
+      if (!emoji) {
+        return res.status(400).json({ success: false, error: 'Emoji is required.' });
       }
+      const userId = authUser.id;
 
       const state = serverStore.getState();
       const currentMsgs = state.messages || [];
@@ -1928,11 +2390,19 @@ async function startServer() {
     }
   });
 
-  // DELETE /api/messages/:id - Delete a message
-  app.delete('/api/messages/:id', (req, res) => {
+  // DELETE /api/messages/:id - Delete a message (sender or SystemAdmin only)
+  app.delete('/api/messages/:id', requireAuth, (req, res) => {
     try {
+      const authUser = (req as any).authUser;
       const { id } = req.params;
       const state = serverStore.getState();
+      const existing = (state.messages || []).find((m) => m.id === id);
+      if (!existing) {
+        return res.status(404).json({ success: false, error: 'پیام یافت نشد.' });
+      }
+      if (existing.senderId !== authUser.id && authUser.role !== 'SystemAdmin') {
+        return res.status(403).json({ success: false, error: 'شما مجاز به حذف پیام کاربران دیگر نیستید.' });
+      }
       const updatedMsgs = (state.messages || []).filter(m => m.id !== id);
       const updatedState = serverStore.updateState({ messages: updatedMsgs });
       res.json({ success: true, version: updatedState.version });
@@ -1941,13 +2411,12 @@ async function startServer() {
     }
   });
 
-  // POST /api/messages/mark-read - Mark chat messages as seen/read across devices
-  app.post('/api/messages/mark-read', (req, res) => {
+  // POST /api/messages/mark-read - Mark chat messages as seen/read for authenticated user
+  app.post('/api/messages/mark-read', requireAuth, (req, res) => {
     try {
-      const { userId, channelId, senderId, messageIds } = req.body;
-      if (!userId) {
-        return res.status(400).json({ success: false, error: 'شناسه کاربر الزامی است.' });
-      }
+      const authUser = (req as any).authUser;
+      const { channelId, senderId, messageIds } = req.body;
+      const userId = authUser.id;
 
       const state = serverStore.getState();
       const currentMsgs = state.messages || [];
@@ -1965,7 +2434,6 @@ async function startServer() {
           shouldMark = (msg.senderId === senderId && msg.recipientId === userId) ||
                        (msg.senderId === userId && msg.recipientId === senderId);
         } else {
-          // Mark all messages targeted to or visible for this user
           shouldMark = msg.recipientId === userId || (!msg.recipientId && msg.senderId !== userId);
         }
 
@@ -1985,7 +2453,6 @@ async function startServer() {
         return msg;
       });
 
-      // Also mark matching ChatMessage notifications as read for this user
       const updatedNotifs = currentNotifs.map(notif => {
         if (notif.type === 'ChatMessage' && !notif.isRead) {
           if (notif.targetUserId === userId) {
@@ -2029,21 +2496,20 @@ async function startServer() {
 
 
   // =========================================================================
-  //  LEGACY SQL & BACKUP ROUTES (Optional / Progressive Enhancement)
+  //  LEGACY SQL & BACKUP ROUTES
   // =========================================================================
 
   // Warehouses
-  app.get('/api/warehouses', async (req, res) => {
+  app.get('/api/warehouses', requireAuth, async (req, res) => {
     try {
       const data = await db.select().from(warehouses);
       res.json(data);
     } catch {
-      // Fallback to central server store
       res.json(serverStore.getState().warehouses);
     }
   });
 
-  app.post('/api/warehouses', async (req, res) => {
+  app.post('/api/warehouses', requireAdmin, async (req, res) => {
     try {
       const wh = req.body;
       const current = serverStore.getState().warehouses || [];
@@ -2056,17 +2522,16 @@ async function startServer() {
   });
 
   // Items
-  app.get('/api/items', async (req, res) => {
+  app.get('/api/items', requireAuth, async (req, res) => {
     try {
       const data = await db.select().from(items);
       res.json(data);
     } catch {
-      // Fallback to central server store
       res.json(serverStore.getState().items);
     }
   });
 
-  app.post('/api/items', async (req, res) => {
+  app.post('/api/items', requireAuth, async (req, res) => {
     try {
       const itemData = req.body;
       const current = serverStore.getState().items || [];
@@ -2079,7 +2544,7 @@ async function startServer() {
   });
 
   // Inventory
-  app.get('/api/inventory', async (req, res) => {
+  app.get('/api/inventory', requireAuth, async (req, res) => {
     try {
       const data = await db.select().from(inventory);
       res.json(data);
@@ -2088,8 +2553,8 @@ async function startServer() {
     }
   });
 
-  // Create & Persist Official Compressed SQL Backup File (.sql.gz) on Server Disk (Linux & Windows)
-  app.post('/api/backups/create', async (req, res) => {
+  // Create & Persist Official Compressed SQL Backup File (.sql.gz) on Server Disk
+  app.post('/api/backups/create', requireAuth, async (req, res) => {
     try {
       const {
         backupType = 'Manual',
@@ -2122,7 +2587,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/backups', async (req, res) => {
+  app.get('/api/backups', requireAuth, async (req, res) => {
     try {
       res.json(serverStore.getState().backupHistory || []);
     } catch (err: any) {
@@ -2130,7 +2595,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/backups/list', (req, res) => {
+  app.get('/api/backups/list', requireAuth, (req, res) => {
     try {
       res.json({
         success: true,
@@ -2143,8 +2608,8 @@ async function startServer() {
     }
   });
 
-  // Direct HTTP attachment download endpoint (.sql.gz by default — works in Desktop, Mobile, Electron, Tauri)
-  app.get('/api/backups/download-file', (req, res) => {
+  // Direct HTTP attachment download endpoint (.sql.gz by default — authenticated)
+  app.get('/api/backups/download-file', requireAuth, (req, res) => {
     try {
       const backupsDir = path.resolve(serverStore.getBackupsDir());
       const requestedFile = req.query.fileName ? path.basename(String(req.query.fileName)) : '';
@@ -2186,9 +2651,11 @@ async function startServer() {
     }
   });
 
-  // Official SQL Backup Restore Endpoint (.sql.gz and .sql — raw binary stream up to 100MB)
+  // Official SQL Backup Restore Endpoint (SystemAdmin)
   app.post(
     '/api/backups/restore-sql',
+    requireAdmin,
+    sensitiveRateLimiter,
     express.raw({
       type: ['application/octet-stream', 'application/gzip', 'application/x-gzip', 'application/sql', 'text/plain'],
       limit: '100mb',
@@ -2234,7 +2701,7 @@ async function startServer() {
             projects: restored.state.projects?.length || 0,
             users: restored.state.users?.length || 0,
           },
-          data: restored.state,
+          data: sanitizeStateForClient(restored.state),
         });
       } catch (err: any) {
         return res.status(500).json({
@@ -2245,8 +2712,8 @@ async function startServer() {
     }
   );
 
-  // Restore directly from a saved backup file in data/backups/ (.sql.gz / .sql)
-  app.post('/api/backups/restore-disk', (req, res) => {
+  // Restore directly from a saved backup file in data/backups/ (SystemAdmin)
+  app.post('/api/backups/restore-disk', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
       const { fileName } = req.body || {};
       if (!fileName) {
@@ -2263,7 +2730,7 @@ async function startServer() {
         success: true,
         message: `پایگاه داده با موفقیت از فایل «${fileName}» بازیابی و همگام‌سازی شد.`,
         version: restored.version,
-        data: restored,
+        data: sanitizeStateForClient(restored),
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
@@ -2274,8 +2741,8 @@ async function startServer() {
   //  ENTERPRISE POSTGRESQL & STANDARD SQL DUMP (.sql / .sqlite) ENDPOINTS
   // =========================================================================
 
-  // 1. Official Ultra-Compact Standard SQL Dump Export (.sql.gz by default: 88-95% smaller via Gzip Level 9)
-  app.get('/api/backups/export-sql', (req, res) => {
+  // 1. Official Ultra-Compact Standard SQL Dump Export (authenticated)
+  app.get('/api/backups/export-sql', requireAuth, (req, res) => {
     try {
       const rawDialect = String(req.query.dialect || 'postgresql').toLowerCase();
       const dialect: 'postgresql' | 'sqlite' = rawDialect === 'sqlite' ? 'sqlite' : 'postgresql';
@@ -2309,8 +2776,8 @@ async function startServer() {
     }
   });
 
-  // 2. Direct SQLite binary database download (with strict path confinement)
-  app.get('/api/backups/download-sqlite', (req, res) => {
+  // 2. Direct SQLite binary database download (SystemAdmin only)
+  app.get('/api/backups/download-sqlite', requireAdmin, (req, res) => {
     try {
       const dataDir = path.resolve(resolveCentralDataDir());
       const dbPath = path.resolve(sqliteEngine.getDbFilePath());
@@ -2329,8 +2796,8 @@ async function startServer() {
     }
   });
 
-  // 3. Database Engine Status & Diagnostics (never exposes raw credentials)
-  app.get('/api/database/status', (req, res) => {
+  // 3. Database Engine Status & Diagnostics (SystemAdmin only)
+  app.get('/api/database/status', requireAdmin, (req, res) => {
     try {
       const state = serverStore.getState();
       const pgDiag = postgresEngine.getDiagnostics();
@@ -2349,8 +2816,8 @@ async function startServer() {
     }
   });
 
-  // 4. Test PostgreSQL Connectivity
-  app.post('/api/database/test-postgres', sensitiveRateLimiter, async (req, res) => {
+  // 4. Test PostgreSQL Connectivity (SystemAdmin only)
+  app.post('/api/database/test-postgres', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const { host, port, database, user, password, ssl, connectionString } = req.body || {};
       const result = await postgresEngine.testConnection({
@@ -2368,8 +2835,8 @@ async function startServer() {
     }
   });
 
-  // 5. Save & Activate PostgreSQL Configuration (+ optional immediate atomic migration)
-  app.post('/api/database/configure-postgres', sensitiveRateLimiter, async (req, res) => {
+  // 5. Save & Activate PostgreSQL Configuration (SystemAdmin only)
+  app.post('/api/database/configure-postgres', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const { enabled, host, port, database, user, password, ssl, migrateNow } = req.body || {};
       const resCfg = await postgresEngine.saveAndActivateConfig({
@@ -2401,8 +2868,8 @@ async function startServer() {
     }
   });
 
-  // 6. One-Click Full ACID Migration to Active PostgreSQL
-  app.post('/api/database/migrate-to-postgres', sensitiveRateLimiter, async (req, res) => {
+  // 6. One-Click Full ACID Migration to Active PostgreSQL (SystemAdmin only)
+  app.post('/api/database/migrate-to-postgres', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const result = await postgresEngine.migrateFullState(serverStore.getState());
       return res.status(result.success ? 200 : 400).json(result);
@@ -2411,8 +2878,8 @@ async function startServer() {
     }
   });
 
-  // Serve Installer Scripts Download
-  app.get('/api/installer/script', (req, res) => {
+  // Serve Installer Scripts Download (SystemAdmin only)
+  app.get('/api/installer/script', requireAdmin, (req, res) => {
     const batPath = path.join(__dirname, 'setup.bat');
     if (fs.existsSync(batPath)) {
       res.download(batPath, 'AnbarMeh_Installer.bat');

@@ -16,11 +16,15 @@ import {
   isTauriRuntime
 } from '../utils/hardwareLicense';
 import { calculateAllProjectStageTargets, applySmartTargetsToProjectSteps } from '../utils/smartBOMCalculator';
-import { 
-  verifyPassword, hashPassword, ensureUsersPasswordsHashed, 
-  getAccountLockoutStatus, recordFailedLogin, recordSuccessfulLogin,
-  normalizeUsername, toEnglishDigits 
-} from '../utils/security';
+import { normalizeUsername } from '../utils/security';
+import {
+  authFetch,
+  clearAuthToken,
+  downloadWithAuth,
+  getAuthToken,
+  onUnauthorized,
+  setAuthToken,
+} from '../utils/authToken';
 import { 
   soundEngine, requestBrowserNotificationPermission, sendNativeBrowserNotification, 
   getBrowserNotificationPermission, registerNotificationNavigationHandler, flashDocumentTitle
@@ -39,13 +43,13 @@ interface AppContextType {
   setCurrentUser: (user: User) => void;
   users: User[];
   isAuthenticated: boolean;
-  login: (username: string, pass: string) => { success: boolean; message: string };
+  login: (username: string, pass: string) => Promise<{ success: boolean; message: string }>;
   logout: () => void;
   addUser: (user: Omit<User, 'id'>) => void;
   updateUser: (id: string, updated: Partial<User>) => void;
   deleteUser: (id: string) => void;
-  changePassword: (userId: string, oldPass: string, newPass: string) => { success: boolean; message: string };
-  adminResetPassword: (userId: string, newPass: string) => { success: boolean; message: string };
+  changePassword: (userId: string, oldPass: string, newPass: string) => Promise<{ success: boolean; message: string }>;
+  adminResetPassword: (userId: string, newPass: string) => Promise<{ success: boolean; message: string }>;
   hasTabPermission: (tabId: string) => boolean;
   hasActionPermission: (action: 'add' | 'edit' | 'delete' | 'export') => boolean;
   
@@ -341,7 +345,7 @@ interface AppContextType {
   refreshLicenseAuthorization: () => Promise<boolean>;
   companyName: string;
   setCompanyName: (name: string) => void;
-  completeInstallation: (companyName: string, adminUser: string, adminPass: string) => void;
+  completeInstallation: (companyName: string, adminUser: string, adminPass: string, adminFullName?: string) => Promise<{ success: boolean; message?: string }>;
 
   // Centralized Linux Server Real-Time Sync & Status
   serverSyncStatus: 'connected' | 'syncing' | 'offline' | 'error';
@@ -415,75 +419,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.setItem(`${STORAGE_KEY}_company_name`, name);
   };
 
-  const DEFAULT_INITIAL_ADMIN: User = {
-    id: 'usr-1',
-    username: 'admin',
-    password: hashPassword('123', 'admin'),
-    fullName: 'مدیر ارشد سیستم',
-    role: 'SystemAdmin',
-    department: 'مدیریت',
-    email: 'admin@local.host',
-    allowedTabs: ['*'],
-    isActive: true,
-    canAdd: true,
-    canEdit: true,
-    canDelete: true,
-    canExport: true,
-    canViewPrices: true
+  const GUEST_USER: User = {
+    id: 'usr-guest',
+    username: 'guest',
+    fullName: 'کاربر مهمان',
+    role: 'Operator',
+    department: 'تولید',
+    email: '',
+    allowedTabs: []
   };
 
   const [users, setUsers] = useState<User[]>(() => {
-    const raw = loadStorage('users', [DEFAULT_INITIAL_ADMIN]);
-    return ensureUsersPasswordsHashed(raw);
-  });
-  
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    const isInst = localStorage.getItem(`${STORAGE_KEY}_is_installed`) === 'true';
-    if (!isInst) return false;
-    try {
-      const logged = localStorage.getItem(`${STORAGE_KEY}_auth_logged_in`);
-      return logged ? JSON.parse(logged) : false;
-    } catch {
-      return false;
-    }
+    const raw = loadStorage<User[]>('users', []);
+    if (!Array.isArray(raw)) return [];
+    return raw.map(({ password: _strippedPassword, ...rest }) => rest);
   });
 
-  const [currentUser, setCurrentUser] = useState<User>(() => {
-    const isInst = localStorage.getItem(`${STORAGE_KEY}_is_installed`) === 'true';
-    if (!isInst) {
-      return {
-        id: 'usr-guest',
-        username: 'guest',
-        fullName: 'کاربر مهمان',
-        role: 'Operator',
-        department: 'تولید',
-        email: '',
-        allowedTabs: []
-      };
-    }
-    try {
-      const curr = localStorage.getItem(`${STORAGE_KEY}_current_user`);
-      return curr ? JSON.parse(curr) : {
-        id: 'usr-guest',
-        username: 'guest',
-        fullName: 'کاربر مهمان',
-        role: 'Operator',
-        department: 'تولید',
-        email: '',
-        allowedTabs: []
-      };
-    } catch {
-      return {
-        id: 'usr-guest',
-        username: 'guest',
-        fullName: 'کاربر مهمان',
-        role: 'Operator',
-        department: 'تولید',
-        email: '',
-        allowedTabs: []
-      };
-    }
-  });
+  // Security: always require server-verified login token per runtime session (never bypass via localStorage flag)
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<User>(GUEST_USER);
 
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   
@@ -669,6 +623,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const latencyMs = Math.round(performance.now() - start);
       if (res.ok) {
         const data = await res.json();
+        const isAnbarMeh = Boolean(
+          data &&
+            data.status === 'ok' &&
+            (data.service === 'AnbarMeh-Central-Server' ||
+              data.serverMode === 'centralized_multiuser' ||
+              data.app === 'AnbarMeh')
+        );
+        if (!isAnbarMeh) {
+          return {
+            success: false,
+            latencyMs,
+            message: 'سرویس فعال روی این آدرس و پورت متعلق به سامانه انبارمه نیست (یک برنامه دیگر روی این پورت فعال است).',
+          };
+        }
         return { success: true, latencyMs, serverInfo: data, message: 'اتصال به سرور با موفقیت برقرار شد.' };
       }
       return { success: false, latencyMs, message: `پاسخ سرور با کد خطای ${res.status}` };
@@ -770,19 +738,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     document.documentElement.lang = language;
   }, [language]);
 
-  // Sync system config from server (/api/config)
+  // Force return to login screen whenever an authenticated request receives HTTP 401
   useEffect(() => {
-    fetch(getApiUrl('/api/config'))
-      .then(res => res.json())
-      .then(data => {
-        if (data?.companyName && !companyName) {
-          setCompanyName(data.companyName);
-        }
-      })
-      .catch(() => {
-        // Fallback to local config silently
-      });
+    return onUnauthorized(() => {
+      setIsAuthenticated(false);
+      setCurrentUser(GUEST_USER);
+      isInitialServerSyncDoneRef.current = false;
+      setServerSyncStatus('offline');
+      setIsRealtimeLive(false);
+    });
   }, []);
+
+  // Sync public server config (/api/config) at boot & on server URL change
+  useEffect(() => {
+    let active = true;
+    const syncPublicConfig = () => {
+      fetch(getApiUrl('/api/config'))
+        .then(res => (res.ok ? res.json() : null))
+        .then(data => {
+          if (!active || !data) return;
+          if (data.companyName) {
+            setCompanyNameState(data.companyName);
+            localStorage.setItem(`${STORAGE_KEY}_company_name`, data.companyName);
+          }
+          if (typeof data.isInstalled === 'boolean') {
+            setIsInstalled(data.isInstalled);
+            localStorage.setItem(`${STORAGE_KEY}_is_installed`, String(data.isInstalled));
+            if (!data.isInstalled) {
+              clearAuthToken();
+              setIsAuthenticated(false);
+            }
+          }
+        })
+        .catch(() => {
+          // Offline fallback uses cached isInstalled value silently
+        });
+    };
+
+    syncPublicConfig();
+    window.addEventListener('anbarmeh-node-config-changed', syncPublicConfig);
+    return () => {
+      active = false;
+      window.removeEventListener('anbarmeh-node-config-changed', syncPublicConfig);
+    };
+  }, [serverUrl]);
 
   const t = (key: string, fallback?: string): string => {
     const dict = translations[language] || translations.fa;
@@ -882,15 +881,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }
 
-  // Save changes to localStorage (Debounced to keep the browser UI thread 100% fluid & responsive)
+  // Save sanitized users (never storing password hashes or session auth flags in localStorage)
   useEffect(() => {
-    localStorage.setItem(`${STORAGE_KEY}_users`, JSON.stringify(users));
+    try {
+      const sanitized = users.map(({ password: _strippedPassword, ...rest }) => rest);
+      localStorage.setItem(`${STORAGE_KEY}_users`, JSON.stringify(sanitized));
+    } catch {}
   }, [users]);
 
   useEffect(() => {
-    localStorage.setItem(`${STORAGE_KEY}_auth_logged_in`, JSON.stringify(isAuthenticated));
-    localStorage.setItem(`${STORAGE_KEY}_current_user`, JSON.stringify(currentUser));
-  }, [isAuthenticated, currentUser]);
+    try {
+      localStorage.removeItem(`${STORAGE_KEY}_auth_logged_in`);
+      localStorage.removeItem(`${STORAGE_KEY}_current_user`);
+    } catch {}
+  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -977,7 +981,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (Array.isArray(data.traceabilityEvents)) setTraceabilityEvents(data.traceabilityEvents);
     if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
     if (Array.isArray(data.fiscalYears) && data.fiscalYears.length > 0) setFiscalYears(data.fiscalYears);
-    if (Array.isArray(data.users) && data.users.length > 0) setUsers(data.users);
+    if (Array.isArray(data.users) && data.users.length > 0) {
+      const sanitizedUsers = data.users.map(({ password: _p, ...rest }: User) => rest);
+      setUsers(sanitizedUsers);
+      setCurrentUser(prev => {
+        const updatedMe = sanitizedUsers.find((u: User) => u.id === prev.id);
+        return updatedMe ? { ...prev, ...updatedMe } : prev;
+      });
+    }
     if (data.companyName) {
       setCompanyNameState(data.companyName);
       localStorage.setItem(`${STORAGE_KEY}_company_name`, data.companyName);
@@ -997,14 +1008,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           telegram: {
             ...prev.telegram,
             ...(data.messengerConfig.telegram || {}),
-            botToken: data.messengerConfig.telegram?.botToken || prev.telegram?.botToken || '',
-            adminChatId: data.messengerConfig.telegram?.adminChatId || prev.telegram?.adminChatId || '',
+            botToken: data.messengerConfig.telegram?.botToken ?? prev.telegram?.botToken ?? '',
+            adminChatId: data.messengerConfig.telegram?.adminChatId ?? prev.telegram?.adminChatId ?? '',
           },
           bale: {
             ...prev.bale,
             ...(data.messengerConfig.bale || {}),
-            botToken: data.messengerConfig.bale?.botToken || prev.bale?.botToken || '',
-            adminChatId: data.messengerConfig.bale?.adminChatId || prev.bale?.adminChatId || '',
+            botToken: data.messengerConfig.bale?.botToken ?? prev.bale?.botToken ?? '',
+            adminChatId: data.messengerConfig.bale?.adminChatId ?? prev.bale?.adminChatId ?? '',
           }
         };
         localStorage.setItem(`${STORAGE_KEY}_messengerConfig`, JSON.stringify(merged));
@@ -1025,7 +1036,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const pushStateToServer = useCallback(async (customPayload?: any) => {
-    if (!isInitialServerSyncDoneRef.current || isRemoteUpdatingRef.current || isPushingToServerRef.current) return;
+    if (!getAuthToken() || !isInitialServerSyncDoneRef.current || isRemoteUpdatingRef.current || isPushingToServerRef.current) return;
     isPushingToServerRef.current = true;
     try {
       const payload = customPayload || {
@@ -1037,7 +1048,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         autoBackupIntervalHours, lastBackupTimestamp, backupHistory, messengerConfig
       };
 
-      const res = await fetch(getApiUrl('/api/sync'), {
+      const res = await authFetch(getApiUrl('/api/sync'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1073,10 +1084,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   ]);
 
   const forceSyncWithServer = async (customUrl?: string): Promise<boolean> => {
+    if (!getAuthToken()) return false;
     setServerSyncStatus('syncing');
     try {
       const targetEndpoint = resolveBackendApiUrl('/api/data', customUrl !== undefined ? customUrl : serverUrl);
-      const res = await fetch(targetEndpoint);
+      const res = await authFetch(targetEndpoint);
       if (res.ok) {
         const json = await res.json();
         if (json.success && json.data) {
@@ -1095,7 +1107,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const resetServerDatabase = async (): Promise<boolean> => {
     try {
-      const res = await fetch(getApiUrl('/api/reset-data'), { method: 'POST' });
+      const res = await authFetch(getApiUrl('/api/reset-data'), { method: 'POST' });
       if (res.ok) {
         const json = await res.json();
         if (json.data) {
@@ -1160,7 +1172,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
 
       // Call server to wipe database centrally
-      const res = await fetch(getApiUrl('/api/reset-empty'), {
+      const res = await authFetch(getApiUrl('/api/reset-empty'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ keepUsers: true, companyName })
@@ -1206,7 +1218,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAuditLogs(INITIAL_AUDIT_LOGS);
       setFiscalYears(INITIAL_FISCAL_YEARS);
 
-      const res = await fetch(getApiUrl('/api/reset-demo'), { method: 'POST' });
+      const res = await authFetch(getApiUrl('/api/reset-demo'), { method: 'POST' });
       if (res.ok) {
         const json = await res.json();
         if (json.data) {
@@ -1225,6 +1237,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const resetToSetupWizard = async (): Promise<boolean> => {
     try {
+      await authFetch(getApiUrl('/api/reset-empty'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keepUsers: false })
+      }).catch(() => {});
+
+      clearAuthToken();
       localStorage.clear();
       setItems([]);
       setItemGroups([]);
@@ -1245,14 +1264,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setTraceabilityEvents([]);
       setAuditLogs([]);
       setUsers([]);
+      setCurrentUser(GUEST_USER);
       setIsInstalled(false);
       setIsAuthenticated(false);
-
-      await fetch(getApiUrl('/api/reset-empty'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ keepUsers: false })
-      }).catch(() => {});
+      isInitialServerSyncDoneRef.current = false;
 
       return true;
     } catch {
@@ -1260,25 +1275,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Initial connection to server and periodic real-time sync
+  // Initial authenticated connection to server and real-time sync stream
   useEffect(() => {
+    if (!isAuthenticated || !getAuthToken()) {
+      isInitialServerSyncDoneRef.current = false;
+      serverVersionRef.current = 0;
+      setIsRealtimeLive(false);
+      return;
+    }
+
     let isMounted = true;
     let initRetryTimer: NodeJS.Timeout | null = null;
+    let sseAbortController: AbortController | null = null;
+    let sseReconnectTimer: NodeJS.Timeout | null = null;
+    let isSseConnected = false;
 
     const initServerConnection = async () => {
-      if (!isMounted) return;
+      if (!isMounted || !getAuthToken()) return;
       try {
-        // Fetch server system diagnostic info
-        fetch(getApiUrl('/api/server-info'))
-          .then(r => r.json())
+        authFetch(getApiUrl('/api/server-info'))
+          .then(r => (r.ok ? r.json() : null))
           .then(info => {
-            if (isMounted && info.success) setServerInfo(info);
+            if (isMounted && info?.success) setServerInfo(info);
           })
           .catch(() => {});
 
-        // Fetch central data from server
         setServerSyncStatus('syncing');
-        const res = await fetch(getApiUrl('/api/data'));
+        const res = await authFetch(getApiUrl('/api/data'));
         if (res.ok) {
           const json = await res.json();
           if (json.success && json.data) {
@@ -1302,10 +1325,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               clientHasItems = Array.isArray(parsed) && parsed.length > 0;
             } catch {}
 
-            // On the Server PC (Tauri Server mode), if the server database is empty or still at untouched factory seed
-            // while the Server PC already has an active installed state in localStorage, push Server PC state to Central Server immediately!
             if (!isClientMode && localIsInstalled && ((!serverHasItems && clientHasItems) || isFactorySeedVersion)) {
-              console.log('[ServerSync] Syncing Server PC local database to Central SQL Server...');
               isInitialServerSyncDoneRef.current = true;
               pushStateToServer();
             } else {
@@ -1313,22 +1333,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               isInitialServerSyncDoneRef.current = true;
             }
 
-            // Always ensure isInstalled is true if server is initialized or has users/items
             if (json.data.isInstalled || (json.data.users && json.data.users.length > 0) || (json.data.items && json.data.items.length > 0)) {
               setIsInstalled(true);
               localStorage.setItem(`${STORAGE_KEY}_is_installed`, 'true');
+            } else if (json.data.isInstalled === false && (!json.data.users || json.data.users.length === 0)) {
+              setIsInstalled(false);
+              clearAuthToken();
+              setIsAuthenticated(false);
+              localStorage.setItem(`${STORAGE_KEY}_is_installed`, 'false');
             }
             return;
           }
         }
         setServerSyncStatus('offline');
-        if (isMounted && !isInitialServerSyncDoneRef.current) {
+        if (isMounted && !isInitialServerSyncDoneRef.current && getAuthToken()) {
           initRetryTimer = setTimeout(initServerConnection, 1500);
         }
-      } catch (err) {
-        console.warn('[ServerSync] Could not reach server at startup, retrying in 1.5s:', err);
+      } catch {
         setServerSyncStatus('offline');
-        if (isMounted && !isInitialServerSyncDoneRef.current) {
+        if (isMounted && !isInitialServerSyncDoneRef.current && getAuthToken()) {
           initRetryTimer = setTimeout(initServerConnection, 1500);
         }
       }
@@ -1336,97 +1359,122 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     initServerConnection();
 
-    // =======================================================================
-    // REAL-TIME SERVER-SENT EVENTS (SSE) STREAM (< 30ms instant sync)
-    // =======================================================================
-    let sseSource: EventSource | null = null;
-    let sseReconnectTimer: NodeJS.Timeout | null = null;
-
-    const connectSSE = () => {
-      if (!isMounted) return;
+    // Authenticated SSE stream over Authorization Bearer header (no token in URL query)
+    const handleSsePayload = (rawJson: string) => {
       try {
-        const streamUrl = getApiUrl('/api/events');
-        sseSource = new EventSource(streamUrl);
-
-        sseSource.onopen = () => {
-          if (!isMounted) return;
-          setServerSyncStatus('connected');
-          setIsRealtimeLive(true);
-        };
-
-        sseSource.onmessage = (event) => {
-          if (!isMounted || !event.data) return;
-          try {
-            const payload = JSON.parse(event.data);
-            if (payload.type === 'sync' && payload.version) {
-              // 1. If this sync event was triggered by THIS EXACT client tab, acknowledge version and skip redundant re-render!
-              if (payload.sourceClientId && payload.sourceClientId === clientIdRef.current) {
-                serverVersionRef.current = payload.version;
-                setServerVersion(payload.version);
-                setServerSyncStatus('connected');
-                setLastSyncTime(new Date().toLocaleTimeString('fa-IR'));
-                return;
-              }
-
-              // 2. Incoming update from another user/device:
-              if (payload.version > serverVersionRef.current) {
-                if (payload.updates && typeof payload.updates === 'object') {
-                  applyServerState(payload.updates, payload.version);
-                } else if (payload.data) {
-                  applyServerState(payload.data, payload.version);
-                }
-              }
-            } else if (payload.type === 'init' && payload.version) {
-              if (payload.version > serverVersionRef.current && isInitialServerSyncDoneRef.current) {
-                fetch(getApiUrl('/api/data'))
-                  .then(r => r.json())
-                  .then(json => {
-                    if (json.success && json.data && json.version > serverVersionRef.current) {
-                      applyServerState(json.data, json.version);
-                    }
-                  })
-                  .catch(() => {});
-              }
+        const payload = JSON.parse(rawJson);
+        if (payload.type === 'sync' && payload.version) {
+          if (payload.sourceClientId && payload.sourceClientId === clientIdRef.current) {
+            serverVersionRef.current = payload.version;
+            setServerVersion(payload.version);
+            setServerSyncStatus('connected');
+            setLastSyncTime(new Date().toLocaleTimeString('fa-IR'));
+            return;
+          }
+          if (payload.version > serverVersionRef.current) {
+            if (payload.updates && typeof payload.updates === 'object') {
+              applyServerState(payload.updates, payload.version);
+            } else if (payload.data) {
+              applyServerState(payload.data, payload.version);
             }
-          } catch (err) {
-            console.error('[SSE] Failed to parse event payload:', err);
           }
-        };
-
-        sseSource.onerror = () => {
-          if (sseSource) {
-            sseSource.close();
-            sseSource = null;
+        } else if (payload.type === 'init' && payload.version) {
+          if (payload.version > serverVersionRef.current && isInitialServerSyncDoneRef.current) {
+            authFetch(getApiUrl('/api/data'))
+              .then(r => (r.ok ? r.json() : null))
+              .then(json => {
+                if (json?.success && json.data && json.version > serverVersionRef.current) {
+                  applyServerState(json.data, json.version);
+                }
+              })
+              .catch(() => {});
           }
-          if (isMounted) {
-            setIsRealtimeLive(false);
-            if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
-            sseReconnectTimer = setTimeout(connectSSE, 2500);
-          }
-        };
-      } catch (err) {
-        console.warn('[SSE] EventSource initialization failed:', err);
-        if (isMounted) {
-          sseReconnectTimer = setTimeout(connectSSE, 3000);
         }
+      } catch (err) {
+        console.error('[SSE] Failed to parse event payload:', err);
       }
     };
 
-    connectSSE();
-
-    // Background safety poll interval (fallback only when real-time SSE stream is offline)
-    const pollInterval = setInterval(async () => {
-      if (!isMounted || !isInitialServerSyncDoneRef.current) return;
-      // When real-time SSE stream is active and healthy (< 30ms latency), no need to waste bandwidth polling
-      if (sseSource && sseSource.readyState === EventSource.OPEN) return;
+    const connectSSE = async () => {
+      if (!isMounted || !getAuthToken()) return;
+      if (sseAbortController) {
+        try {
+          sseAbortController.abort();
+        } catch {}
+      }
+      sseAbortController = new AbortController();
+      const currentSignal = sseAbortController.signal;
 
       try {
-        const verRes = await fetch(getApiUrl('/api/data/version'));
+        const streamUrl = getApiUrl('/api/events');
+        const res = await authFetch(streamUrl, {
+          method: 'GET',
+          signal: currentSignal,
+          headers: {
+            Accept: 'text/event-stream',
+            'Cache-Control': 'no-cache',
+          },
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`SSE stream failed (${res.status})`);
+        }
+
+        if (!isMounted || currentSignal.aborted) return;
+        isSseConnected = true;
+        setServerSyncStatus('connected');
+        setIsRealtimeLive(true);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (isMounted && !currentSignal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let boundaryIdx = buffer.indexOf('\n\n');
+          while (boundaryIdx !== -1) {
+            const rawEvent = buffer.slice(0, boundaryIdx);
+            buffer = buffer.slice(boundaryIdx + 2);
+
+            const dataLines = rawEvent
+              .split(/\r?\n/)
+              .filter(line => line.startsWith('data:'))
+              .map(line => line.slice(5).trimStart());
+            if (dataLines.length > 0) {
+              handleSsePayload(dataLines.join('\n'));
+            }
+            boundaryIdx = buffer.indexOf('\n\n');
+          }
+        }
+      } catch {
+        // Reconnect below unless aborted/unmounted
+      }
+
+      isSseConnected = false;
+      if (isMounted && !currentSignal.aborted && getAuthToken()) {
+        setIsRealtimeLive(false);
+        if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = setTimeout(() => {
+          void connectSSE();
+        }, 2500);
+      }
+    };
+
+    void connectSSE();
+
+    const pollInterval = setInterval(async () => {
+      if (!isMounted || !isInitialServerSyncDoneRef.current || !getAuthToken()) return;
+      if (isSseConnected) return;
+
+      try {
+        const verRes = await authFetch(getApiUrl('/api/data/version'));
         if (verRes.ok) {
           const verData = await verRes.json();
           if (verData.version && verData.version > serverVersionRef.current) {
-            // New data exists on server from another user/computer!
-            const dataRes = await fetch(getApiUrl('/api/data'));
+            const dataRes = await authFetch(getApiUrl('/api/data'));
             if (dataRes.ok) {
               const dataJson = await dataRes.json();
               if (dataJson.success && dataJson.data) {
@@ -1434,7 +1482,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
             }
           }
-          setServerSyncStatus(prev => prev === 'syncing' ? prev : 'connected');
+          setServerSyncStatus(prev => (prev === 'syncing' ? prev : 'connected'));
         } else {
           setServerSyncStatus('offline');
           setIsRealtimeLive(false);
@@ -1446,14 +1494,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 10000);
 
     const onFocus = () => {
+      if (!getAuthToken()) return;
       if (!isInitialServerSyncDoneRef.current) {
         initServerConnection();
         return;
       }
-      fetch(getApiUrl('/api/data'))
-        .then(r => r.json())
+      authFetch(getApiUrl('/api/data'))
+        .then(r => (r.ok ? r.json() : null))
         .then(json => {
-          if (json.success && json.data && json.version > serverVersionRef.current) {
+          if (json?.success && json.data && json.version > serverVersionRef.current) {
             applyServerState(json.data, json.version);
           }
         })
@@ -1461,13 +1510,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const onNodeConfigChanged = () => {
-      if (!isMounted) return;
-      if (sseSource) {
-        sseSource.close();
-        sseSource = null;
+      if (!isMounted || !getAuthToken()) return;
+      if (sseAbortController) {
+        try {
+          sseAbortController.abort();
+        } catch {}
       }
       initServerConnection();
-      connectSSE();
+      void connectSSE();
     };
 
     window.addEventListener('focus', onFocus);
@@ -1475,222 +1525,175 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     return () => {
       isMounted = false;
+      isSseConnected = false;
       if (initRetryTimer) clearTimeout(initRetryTimer);
-      if (sseSource) sseSource.close();
+      if (sseAbortController) {
+        try {
+          sseAbortController.abort();
+        } catch {}
+      }
       if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
       clearInterval(pollInterval);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('anbarmeh-node-config-changed', onNodeConfigChanged);
     };
-  }, [applyServerState, serverUrl]);
+  }, [applyServerState, serverUrl, isAuthenticated]);
 
-  // Ultra-fast auto-sync to server on any local state mutation (200ms debounce ensures immediate sync without echo ping-pong)
+  // Ultra-fast auto-sync to server on any local state mutation
   useEffect(() => {
-    if (!isInitialServerSyncDoneRef.current || isRemoteUpdatingRef.current) return;
+    if (!isAuthenticated || !getAuthToken() || !isInitialServerSyncDoneRef.current || isRemoteUpdatingRef.current) return;
     hasLocalPendingChangesRef.current = true;
     if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
     syncTimeoutRef.current = setTimeout(() => {
-      if (hasLocalPendingChangesRef.current && !isRemoteUpdatingRef.current) {
+      if (hasLocalPendingChangesRef.current && !isRemoteUpdatingRef.current && getAuthToken()) {
         pushStateToServer();
       }
     }, 200);
   }, [
-    items, itemGroups, warehouses, contractors, inventory, boms, projects, operators, 
-    stockCountings, stockInDocs, stockOutDocs, transfers, purchaseRequests, 
+    items, itemGroups, warehouses, contractors, inventory, boms, projects, operators,
+    stockCountings, stockInDocs, stockOutDocs, transfers, purchaseRequests,
     productionLogs, materialHandovers, notifications, traceabilityEvents, auditLogs, fiscalYears,
     users, isInstalled, companyName, autoBackupIntervalHours, lastBackupTimestamp, backupHistory,
-    pushStateToServer
+    pushStateToServer, isAuthenticated
   ]);
 
-  // Auth & User Management Logic
-  const login = (username: string, pass: string): { success: boolean; message: string } => {
+  // Auth & User Management Logic (100% Server-Authoritative with Signed Sessions)
+  const login = async (username: string, pass: string): Promise<{ success: boolean; message: string }> => {
     const cleanUser = normalizeUsername(username);
-    
-    // Check Brute-Force lockout
-    const lockout = getAccountLockoutStatus(cleanUser);
-    if (lockout.isLocked) {
-      return { 
-        success: false, 
-        message: `حساب کاربری به دلیل ۵ بار تلاش ناموفق موقتاً قفل است. لطفاً ${lockout.remainingSeconds} ثانیه دیگر مجدداً تلاش نمایید.` 
-      };
-    }
-
-    // Lookup user in state, fallback to localStorage if needed
-    let found = users.find(u => normalizeUsername(u.username) === cleanUser);
-    if (!found) {
-      try {
-        const rawUsers = localStorage.getItem(`${STORAGE_KEY}_users`);
-        if (rawUsers) {
-          const parsed = JSON.parse(rawUsers);
-          if (Array.isArray(parsed)) {
-            const localUser = parsed.find((u: User) => normalizeUsername(u.username) === cleanUser);
-            if (localUser) {
-              found = localUser;
-              setUsers(parsed);
-            }
-          }
-        }
-      } catch {}
-    }
-
-    if (!found) {
-      const lockRes = recordFailedLogin(cleanUser);
-      if (lockRes.isNowLocked) {
-        return { 
-          success: false, 
-          message: `حساب کاربری به دلیل ۵ بار تلاش ناموفق موقتاً به مدت ۳۰ ثانیه قفل شد.` 
-        };
-      }
-      return { success: false, message: 'نام کاربری یا رمز عبور نامعتبر است.' };
-    }
-
-    if (found.isActive === false) {
-      return { success: false, message: 'حساب کاربری شما غیرفعال شده است. لطفاً با مدیر سیستم تماس بگیرید.' };
-    }
-
-    // Verify Password using SHA-256 Salted comparison with UTF-8 and Persian/English number tolerance
-    const isPassValid = verifyPassword(pass, found.password, found.username);
-    if (!isPassValid) {
-      const lockRes = recordFailedLogin(cleanUser);
-      if (lockRes.isNowLocked) {
-        return { 
-          success: false, 
-          message: `حساب کاربری به دلیل ۵ بار تلاش متوالی اشتباه موقتاً قفل شد. لطفاً ۳۰ ثانیه دیگر تلاش کنید.` 
-        };
-      }
-      return { 
-        success: false, 
-        message: `رمز عبور اشتباه است. (${lockRes.attemptsLeft} تلاش دیگر تا قفل موقت)` 
-      };
-    }
-
-    // Login successful: reset failed attempt counter
-    recordSuccessfulLogin(cleanUser);
-
-    // Auto-upgrade legacy password or corrupted hash to cryptographic hash if needed
-    const secureHashedPassword = hashPassword(pass, found.username);
-    const updatedUserObj: User = {
-      ...found,
-      password: secureHashedPassword
-    };
-
-    if (found.password !== secureHashedPassword) {
-      setUsers(prev => {
-        const next = prev.map(u => u.id === found.id ? updatedUserObj : u);
-        pushStateToServer({ users: next });
-        return next;
+    try {
+      const res = await fetch(getApiUrl('/api/auth/login'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: cleanUser, password: pass }),
       });
-    }
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success || !json?.token || !json?.user) {
+        return {
+          success: false,
+          message: json?.error || 'نام کاربری یا رمز عبور نامعتبر است.',
+        };
+      }
 
-    setCurrentUser(updatedUserObj);
-    setIsAuthenticated(true);
-    addAudit('ورود به سیستم', 'کاربر', found.id, `ورود امن و احراز هویت موفقیت‌آمیز کاربر ${found.fullName}`);
-    return { success: true, message: 'ورود با موفقیت انجام شد.' };
+      setAuthToken(json.token);
+      setCurrentUser(json.user);
+      setIsAuthenticated(true);
+      return { success: true, message: json.message || 'ورود با موفقیت انجام شد.' };
+    } catch {
+      return {
+        success: false,
+        message: 'عدم امکان ارتباط با سرور مرکزی جهت احراز هویت.',
+      };
+    }
   };
 
   const logout = () => {
-    addAudit('خروج از سیستم', 'کاربر', currentUser.id, `خروج کاربر ${currentUser.fullName}`);
+    const exitingName = currentUser.fullName;
+    const exitingId = currentUser.id;
+    addAudit('خروج از سیستم', 'کاربر', exitingId, `خروج کاربر ${exitingName}`);
+    void authFetch(getApiUrl('/api/auth/logout'), { method: 'POST' }).catch(() => {});
+    clearAuthToken();
+    isInitialServerSyncDoneRef.current = false;
+    setIsRealtimeLive(false);
+    setCurrentUser(GUEST_USER);
     setIsAuthenticated(false);
   };
 
   const addUser = (userData: Omit<User, 'id'>) => {
-    const rawPass = userData.password || '123456';
+    const rawPass = String(userData.password || '').trim();
+    if (rawPass.length < 4) return;
     const trimmedUsername = userData.username.trim();
-    const securedPass = hashPassword(rawPass, trimmedUsername);
+    const newId = `usr-${Date.now()}`;
 
-    const newUser: User = {
+    const sanitizedUser: User = {
       ...userData,
+      id: newId,
       username: trimmedUsername,
-      id: `usr-${Date.now()}`,
-      password: securedPass,
+      password: undefined,
       isActive: userData.isActive ?? true,
       allowedTabs: userData.allowedTabs || ['dashboard']
     };
+    const userWithPasswordForServer: User = {
+      ...sanitizedUser,
+      password: rawPass,
+    };
+
     setUsers(prev => {
-      const nextUsers = [...prev, newUser];
-      pushStateToServer({ users: nextUsers });
-      return nextUsers;
+      const sanitizedList = [...prev, sanitizedUser];
+      const serverPayloadUsers = [...prev, userWithPasswordForServer];
+      void pushStateToServer({ users: serverPayloadUsers });
+      return sanitizedList;
     });
-    addAudit('تعریف کاربر جدید', 'کاربر', newUser.id, `ایجاد کاربر ${newUser.fullName} با نقش ${newUser.role} (رمز عبور رمزنگاری شد)`);
+    addAudit('تعریف کاربر جدید', 'کاربر', newId, `ایجاد کاربر ${sanitizedUser.fullName} با نقش ${sanitizedUser.role} (رمز عبور در سرور هش شد)`);
   };
 
   const updateUser = (id: string, updated: Partial<User>) => {
     setUsers(prev => {
-      const nextUsers = prev.map(u => {
+      const serverPayloadUsers = prev.map(u => {
         if (u.id !== id) return u;
-        let finalPassword = u.password;
         const targetUsername = (updated.username ? updated.username.trim() : u.username);
-        if (updated.password && updated.password !== u.password) {
-          finalPassword = hashPassword(updated.password, targetUsername);
-        }
+        const nextPass = updated.password && updated.password.trim().length > 0 ? updated.password.trim() : undefined;
         return {
           ...u,
           ...updated,
           username: targetUsername,
-          password: finalPassword
+          ...(nextPass ? { password: nextPass } : { password: u.password }),
         };
       });
-      pushStateToServer({ users: nextUsers });
-      return nextUsers;
+      const sanitizedList = serverPayloadUsers.map(({ password: _p, ...rest }) => rest);
+      void pushStateToServer({ users: serverPayloadUsers });
+      return sanitizedList;
     });
 
     if (currentUser.id === id) {
       setCurrentUser(prev => {
-        let finalPassword = prev.password;
         const targetUsername = (updated.username ? updated.username.trim() : prev.username);
-        if (updated.password && updated.password !== prev.password) {
-          finalPassword = hashPassword(updated.password, targetUsername);
-        }
-        return { ...prev, ...updated, username: targetUsername, password: finalPassword };
+        const { password: _p, ...restUpdated } = updated;
+        return { ...prev, ...restUpdated, username: targetUsername };
       });
     }
     addAudit('ویرایش کاربر', 'کاربر', id, `بروزرسانی مشخصات کاربر ${updated.fullName || id}`);
   };
 
-  const changePassword = (userId: string, oldPass: string, newPass: string): { success: boolean; message: string } => {
-    const target = users.find(u => u.id === userId);
-    if (!target) return { success: false, message: 'کاربر مورد نظر یافت نشد.' };
-
-    if (!verifyPassword(oldPass, target.password, target.username)) {
-      return { success: false, message: 'رمز عبور فعلی نادرست می‌باشد.' };
+  const changePassword = async (userId: string, oldPass: string, newPass: string): Promise<{ success: boolean; message: string }> => {
+    if (!newPass || newPass.length < 4) {
+      return { success: false, message: 'رمز عبور جدید باید حداقل ۴ کاراکتر باشد.' };
     }
-
-    if (!newPass || newPass.length < 3) {
-      return { success: false, message: 'رمز عبور جدید باید حداقل ۳ کاراکتر باشد.' };
+    try {
+      const res = await authFetch(getApiUrl('/api/auth/change-password'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oldPassword: oldPass, newPassword: newPass }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, message: json?.error || 'خطا در تغییر رمز عبور.' };
+      }
+      addAudit('تغییر رمز عبور', 'کاربر', userId, `تغییر امن رمز عبور توسط ${currentUser.fullName}`);
+      return { success: true, message: json.message || 'رمز عبور شما با موفقیت تغییر کرد.' };
+    } catch {
+      return { success: false, message: 'عدم امکان ارتباط با سرور جهت تغییر رمز عبور.' };
     }
-
-    const hashedNew = hashPassword(newPass, target.username);
-    setUsers(prev => {
-      const nextUsers = prev.map(u => u.id === userId ? { ...u, password: hashedNew } : u);
-      pushStateToServer({ users: nextUsers });
-      return nextUsers;
-    });
-    
-    if (currentUser.id === userId) {
-      setCurrentUser(prev => ({ ...prev, password: hashedNew }));
-    }
-
-    addAudit('تغییر رمز عبور', 'کاربر', userId, `تغییر امن رمز عبور توسط ${target.fullName}`);
-    return { success: true, message: 'رمز عبور شما با موفقیت تغییر کرد و با استاندارد امنیتی SHA-256 رمزنگاری شد.' };
   };
 
-  const adminResetPassword = (userId: string, newPass: string): { success: boolean; message: string } => {
-    const target = users.find(u => u.id === userId);
-    if (!target) return { success: false, message: 'کاربر یافت نشد.' };
-
-    if (!newPass || newPass.length < 3) {
-      return { success: false, message: 'رمز عبور باید حداقل ۳ کاراکتر باشد.' };
+  const adminResetPassword = async (userId: string, newPass: string): Promise<{ success: boolean; message: string }> => {
+    if (!newPass || newPass.length < 4) {
+      return { success: false, message: 'رمز عبور باید حداقل ۴ کاراکتر باشد.' };
     }
-
-    const hashedNew = hashPassword(newPass, target.username);
-    setUsers(prev => {
-      const nextUsers = prev.map(u => u.id === userId ? { ...u, password: hashedNew } : u);
-      pushStateToServer({ users: nextUsers });
-      return nextUsers;
-    });
-
-    addAudit('بازنشانی رمز عبور کاربر', 'کاربر', userId, `بازنشانی رمز عبور کاربر ${target.fullName} توسط مدیر سیستم`);
-    return { success: true, message: `رمز عبور کاربر ${target.fullName} با موفقیت بازنشانی شد.` };
+    try {
+      const res = await authFetch(getApiUrl('/api/auth/admin-reset-password'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId, newPassword: newPass }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, message: json?.error || 'خطا در بازنشانی رمز عبور.' };
+      }
+      addAudit('بازنشانی رمز عبور کاربر', 'کاربر', userId, `بازنشانی رمز عبور کاربر توسط مدیر سیستم`);
+      return { success: true, message: json.message || 'رمز عبور کاربر با موفقیت بازنشانی شد.' };
+    } catch {
+      return { success: false, message: 'عدم امکان ارتباط با سرور جهت بازنشانی رمز عبور.' };
+    }
   };
 
   const deleteUser = (id: string) => {
@@ -1925,7 +1928,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setMessages(prev => [...prev, newMsg]);
 
     try {
-      const res = await fetch(getApiUrl('/api/messages'), {
+      const res = await authFetch(getApiUrl('/api/messages'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1956,7 +1959,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteChatMessage = async (id: string): Promise<boolean> => {
     setMessages(prev => prev.filter(m => m.id !== id));
     try {
-      await fetch(getApiUrl(`/api/messages/${id}`), { method: 'DELETE' });
+      await authFetch(getApiUrl(`/api/messages/${id}`), { method: 'DELETE' });
       return true;
     } catch {
       return false;
@@ -1978,7 +1981,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
 
     try {
-      await fetch(getApiUrl(`/api/messages/${messageId}/react`), {
+      await authFetch(getApiUrl(`/api/messages/${messageId}/react`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ emoji, userId: currentUser.id }),
@@ -2037,7 +2040,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // 3. Inform server to persist and sync across all tabs/devices
     try {
-      await fetch(getApiUrl('/api/messages/mark-read'), {
+      await authFetch(getApiUrl('/api/messages/mark-read'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -4673,6 +4676,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Database Backup / Reset / Import
   const resetToInitialData = () => {
+    void authFetch(getApiUrl('/api/reset-data'), { method: 'POST' }).catch(() => {});
+    clearAuthToken();
     localStorage.clear();
     setItems([]);
     setItemGroups([]);
@@ -4692,113 +4697,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTraceabilityEvents([]);
     setAuditLogs([]);
     setUsers([]);
+    setCurrentUser(GUEST_USER);
     setIsInstalled(false);
     setIsAuthenticated(false);
-
-    // Also reset on centralized Linux server
-    fetch(getApiUrl('/api/reset-data'), { method: 'POST' }).catch(() => {});
+    isInitialServerSyncDoneRef.current = false;
   };
 
-  const completeInstallation = (compName: string, adminUser: string, adminPass: string) => {
-    setCompanyName(compName);
-    
-    const adminUserObj: User = {
-      id: 'usr-1',
-      username: adminUser.trim(),
-      password: hashPassword(adminPass, adminUser.trim()),
-      fullName: 'مدیر سیستم',
-      role: 'SystemAdmin',
-      department: 'مدیریت',
-      email: 'admin@local.host',
-      allowedTabs: ['*'],
-      isActive: true,
-      canAdd: true,
-      canEdit: true,
-      canDelete: true,
-      canExport: true
-    };
-    
-    // Ensure all business databases are completely empty (blank / خام)
-    setItems([]);
-    setItemGroups([]);
-    setWarehouses([]);
-    setContractors([]);
-    setInventory([]);
-    setBoms([]);
-    setProjects([]);
-    setOperators([]);
-    setStockCountings([]);
-    setStockInDocs([]);
-    setStockOutDocs([]);
-    setTransfers([]);
-    setPurchaseRequests([]);
-    setProductionLogs([]);
-    setMaterialHandovers([]);
-    setNotifications([]);
-    setTraceabilityEvents([]);
-    
-    const initialLog: AuditLog = {
-      id: `log-${Date.now()}-setup`,
-      timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-      userId: 'usr-1',
-      userName: 'مدیر سیستم',
-      role: 'SystemAdmin',
-      action: 'نصب و فعال‌سازی سیستم',
-      targetEntity: 'System',
-      targetId: 'SETUP',
-      details: `فعال‌سازی سیستم برای شرکت ${compName} و ایجاد کاربر ارشد ${adminUser}`
-    };
-    setAuditLogs([initialLog]);
+  const completeInstallation = async (
+    compName: string,
+    adminUser: string,
+    adminPass: string,
+    adminFullName?: string
+  ): Promise<{ success: boolean; message?: string }> => {
+    const cleanCompany = compName.trim();
+    const cleanUsername = normalizeUsername(adminUser);
+    const cleanFullName = (adminFullName || '').trim() || 'مدیر ارشد سیستم';
 
-    localStorage.setItem(`${STORAGE_KEY}_company_name`, compName);
-    localStorage.setItem(`${STORAGE_KEY}_is_installed`, 'true');
-    localStorage.setItem(`${STORAGE_KEY}_users`, JSON.stringify([adminUserObj]));
-    localStorage.setItem(`${STORAGE_KEY}_auth_logged_in`, 'true');
-    localStorage.setItem(`${STORAGE_KEY}_current_user`, JSON.stringify(adminUserObj));
-    localStorage.setItem(`${STORAGE_KEY}_auditLogs`, JSON.stringify([initialLog]));
+    try {
+      const res = await fetch(getApiUrl('/api/setup/complete'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          companyName: cleanCompany,
+          adminUsername: cleanUsername,
+          adminPassword: adminPass,
+          adminFullName: cleanFullName,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success || !json?.token || !json?.user) {
+        return {
+          success: false,
+          message: json?.error || 'خطا در ثبت اطلاعات راه‌اندازی اولیه روی سرور مرکزی.',
+        };
+      }
 
-    // Update active memory state
-    setUsers([adminUserObj]);
-    setCurrentUser(adminUserObj);
-    setIsAuthenticated(true);
-    setIsInstalled(true);
+      setAuthToken(json.token);
+      setCompanyName(cleanCompany);
+      localStorage.setItem(`${STORAGE_KEY}_is_installed`, 'true');
 
-    // Sync newly installed state to central server immediately
-    pushStateToServer({
-      companyName: compName,
-      isInstalled: true,
-      users: [adminUserObj],
-      auditLogs: [initialLog],
-      items: [],
-      itemGroups: [],
-      warehouses: [],
-      contractors: [],
-      inventory: [],
-      boms: [],
-      projects: [],
-      operators: [],
-      stockCountings: [],
-      stockInDocs: [],
-      stockOutDocs: [],
-      transfers: [],
-      purchaseRequests: [],
-      productionLogs: [],
-      materialHandovers: [],
-      notifications: [],
-      traceabilityEvents: []
-    });
+      if (json.data) {
+        applyServerState(json.data, json.version || Date.now());
+      } else {
+        setUsers([json.user]);
+      }
+      isInitialServerSyncDoneRef.current = true;
+      setCurrentUser(json.user);
+      setIsInstalled(true);
+      setIsAuthenticated(true);
+      return { success: true };
+    } catch {
+      return {
+        success: false,
+        message: 'عدم امکان ارتباط با سرور مرکزی جهت تکمیل نصب اولیه.',
+      };
+    }
   };
 
-  const triggerServerDownload = (url: string) => {
-    const iframe = document.createElement('iframe');
-    iframe.style.display = 'none';
-    iframe.src = url;
-    document.body.appendChild(iframe);
-    setTimeout(() => {
-      try {
-        document.body.removeChild(iframe);
-      } catch {}
-    }, 10000);
+  const triggerServerDownload = (url: string, fallbackName = 'anbarmeh-backup.sql.gz') => {
+    void downloadWithAuth(url, fallbackName);
   };
 
   const exportDatabaseSQL = async (
@@ -4811,7 +4768,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     try {
       // 1. Create & persist official ultra-compact SQL (.sql.gz) backup on Central Server disk
-      const res = await fetch(getApiUrl('/api/backups/create'), {
+      const res = await authFetch(getApiUrl('/api/backups/create'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -4829,9 +4786,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const fileName: string = data.backup.fileName;
       const sizeKb: number = Number(data.backup.sizeKb || 1);
 
-      // 2. Download the exact compressed .sql.gz file from server (works on Desktop, Mobile, Electron, Tauri)
+      // 2. Download the exact compressed .sql.gz file from server (authenticated)
       if (type === 'Manual' || !isTauriRuntime()) {
-        triggerServerDownload(getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`));
+        triggerServerDownload(getApiUrl(`/api/backups/download-file?fileName=${encodeURIComponent(fileName)}`), fileName);
       }
 
       // 3. Update local backup history & timestamp
@@ -4882,7 +4839,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const restoreDatabaseFromSqlFile = async (file: File): Promise<{ success: boolean; message: string }> => {
     try {
       const arrayBuf = await file.arrayBuffer();
-      const res = await fetch(
+      const res = await authFetch(
         getApiUrl(`/api/backups/restore-sql?fileName=${encodeURIComponent(file.name)}`),
         {
           method: 'POST',
@@ -5006,8 +4963,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (Array.isArray(data.fiscalYears) && data.fiscalYears.length > 0) setFiscalYears(data.fiscalYears);
         addAudit('بازیابی داده‌ها از فایل پشتیبان', 'System', 'JSON', 'بارگذاری کامل داده‌ها، کاربران، گفتگوها و ساختار انبار از فایل پشتیبان');
 
-        // Push imported backup to Central Server (Linux / Windows SQLite & JSON)
-        fetch(getApiUrl('/api/import-data'), {
+        // Push imported backup to Central Server (PostgreSQL / SQLite)
+        authFetch(getApiUrl('/api/import-data'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ data })
@@ -5052,7 +5009,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.setItem(`${STORAGE_KEY}_messengerConfig`, JSON.stringify(merged));
 
     try {
-      const res = await fetch(getApiUrl('/api/messenger/config'), {
+      const res = await authFetch(getApiUrl('/api/messenger/config'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(merged),
@@ -5066,7 +5023,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const sendBackupToMessengers = async (target: 'all' | 'telegram' | 'bale' = 'all'): Promise<{ success: boolean; results?: any; error?: string }> => {
     setIsSendingMessengerBackup(true);
     try {
-      const res = await fetch(getApiUrl('/api/messenger/send-backup'), {
+      const res = await authFetch(getApiUrl('/api/messenger/send-backup'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target }),
@@ -5111,7 +5068,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     options?: { proxyUrl?: string; apiBaseUrl?: string }
   ): Promise<{ success: boolean; message: string }> => {
     try {
-      const res = await fetch(getApiUrl('/api/messenger/test'), {
+      const res = await authFetch(getApiUrl('/api/messenger/test'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 

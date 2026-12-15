@@ -8,6 +8,7 @@ import {
   Settings2, ChevronDown, ChevronUp, Globe, Network, Shield
 } from 'lucide-react';
 import { normalizeDigits, cleanBotToken, cleanChatId } from '../utils/messengerUtils';
+import { MASKED_SECRET_SENTINEL } from '../utils/authToken';
 
 export const MessengerBackupSettings: React.FC = () => {
   const { 
@@ -93,18 +94,21 @@ export const MessengerBackupSettings: React.FC = () => {
   } | null>(null);
 
   const sanitizeFormData = (): MessengerBackupConfig => {
+    const cleanTokenOrKeepSentinel = (raw: string | undefined) =>
+      raw === MASKED_SECRET_SENTINEL ? MASKED_SECRET_SENTINEL : cleanBotToken(raw);
+
     return {
       ...formData,
       telegram: {
         ...formData.telegram,
-        botToken: cleanBotToken(formData.telegram.botToken),
+        botToken: cleanTokenOrKeepSentinel(formData.telegram.botToken),
         adminChatId: cleanChatId(formData.telegram.adminChatId),
         apiBaseUrl: formData.telegram.apiBaseUrl?.trim() || 'https://api.telegram.org',
         proxyUrl: formData.telegram.proxyUrl?.trim() || '',
       },
       bale: {
         ...formData.bale,
-        botToken: cleanBotToken(formData.bale.botToken),
+        botToken: cleanTokenOrKeepSentinel(formData.bale.botToken),
         adminChatId: cleanChatId(formData.bale.adminChatId),
         apiBaseUrl: formData.bale.apiBaseUrl?.trim() || 'https://tapi.bale.ai',
       }
@@ -135,7 +139,10 @@ export const MessengerBackupSettings: React.FC = () => {
     setIsTestingTelegram(true);
     setTelegramTestResult(null);
     try {
-      const cleanToken = cleanBotToken(formData.telegram.botToken);
+      const cleanToken =
+        formData.telegram.botToken === MASKED_SECRET_SENTINEL
+          ? MASKED_SECRET_SENTINEL
+          : cleanBotToken(formData.telegram.botToken);
       const cleanChat = cleanChatId(formData.telegram.adminChatId);
       const proxy = formData.telegram.proxyUrl?.trim();
       const baseUrl = formData.telegram.apiBaseUrl?.trim();
@@ -156,7 +163,10 @@ export const MessengerBackupSettings: React.FC = () => {
     setIsTestingBale(true);
     setBaleTestResult(null);
     try {
-      const cleanToken = cleanBotToken(formData.bale.botToken);
+      const cleanToken =
+        formData.bale.botToken === MASKED_SECRET_SENTINEL
+          ? MASKED_SECRET_SENTINEL
+          : cleanBotToken(formData.bale.botToken);
       const cleanChat = cleanChatId(formData.bale.adminChatId);
       const baseUrl = formData.bale.apiBaseUrl?.trim();
 
@@ -339,8 +349,8 @@ export const MessengerBackupSettings: React.FC = () => {
                 </label>
                 <div className="relative">
                   <input
-                    type={showTelegramToken ? 'text' : 'password'}
-                    value={formData.telegram.botToken}
+                    type={showTelegramToken && formData.telegram.botToken !== MASKED_SECRET_SENTINEL ? 'text' : 'password'}
+                    value={formData.telegram.botToken === MASKED_SECRET_SENTINEL ? '' : formData.telegram.botToken}
                     onChange={(e) => {
                       const val = normalizeDigits(e.target.value);
                       setFormData(prev => ({
@@ -348,16 +358,22 @@ export const MessengerBackupSettings: React.FC = () => {
                         telegram: { ...prev.telegram, botToken: val }
                       }));
                     }}
-                    placeholder="مثال: 123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ"
+                    placeholder={
+                      formData.telegram.botToken === MASKED_SECRET_SENTINEL
+                        ? '•••••••• (توکن در سرور ذخیره و محافظت شده است - برای تغییر وارد کنید)'
+                        : 'مثال: 123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ'
+                    }
                     className="w-full px-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setShowTelegramToken(!showTelegramToken)}
-                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
-                  >
-                    {showTelegramToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+                  {formData.telegram.botToken !== MASKED_SECRET_SENTINEL && (
+                    <button
+                      type="button"
+                      onClick={() => setShowTelegramToken(!showTelegramToken)}
+                      className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      {showTelegramToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -564,8 +580,8 @@ export const MessengerBackupSettings: React.FC = () => {
                 </label>
                 <div className="relative">
                   <input
-                    type={showBaleToken ? 'text' : 'password'}
-                    value={formData.bale.botToken}
+                    type={showBaleToken && formData.bale.botToken !== MASKED_SECRET_SENTINEL ? 'text' : 'password'}
+                    value={formData.bale.botToken === MASKED_SECRET_SENTINEL ? '' : formData.bale.botToken}
                     onChange={(e) => {
                       const val = normalizeDigits(e.target.value);
                       setFormData(prev => ({
@@ -573,16 +589,22 @@ export const MessengerBackupSettings: React.FC = () => {
                         bale: { ...prev.bale, botToken: val }
                       }));
                     }}
-                    placeholder="مثال: 123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ"
+                    placeholder={
+                      formData.bale.botToken === MASKED_SECRET_SENTINEL
+                        ? '•••••••• (توکن در سرور ذخیره و محافظت شده است - برای تغییر وارد کنید)'
+                        : 'مثال: 123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ'
+                    }
                     className="w-full px-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono dir-ltr text-left text-slate-900 focus:outline-none focus:bg-white focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setShowBaleToken(!showBaleToken)}
-                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
-                  >
-                    {showBaleToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+                  {formData.bale.botToken !== MASKED_SECRET_SENTINEL && (
+                    <button
+                      type="button"
+                      onClick={() => setShowBaleToken(!showBaleToken)}
+                      className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      {showBaleToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  )}
                 </div>
               </div>
 

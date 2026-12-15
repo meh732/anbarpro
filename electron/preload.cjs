@@ -9,4 +9,7 @@ contextBridge.exposeInMainWorld('__ANBARMEH_ELECTRON__', {
   applyNewPort: (newPort) => ipcRenderer.invoke('server:apply-new-port', newPort),
   applyHotBundleRestart: () => ipcRenderer.invoke('server:apply-hot-bundle-restart'),
   launchInstallerUpgrade: (installerPath) => ipcRenderer.invoke('server:launch-installer-upgrade', installerPath),
+  getDaemonStatus: () => ipcRenderer.invoke('server:get-daemon-status'),
+  restartBackgroundDaemon: () => ipcRenderer.invoke('server:restart-daemon'),
+  fullStopServerAndPostgres: () => ipcRenderer.invoke('server:full-stop-all'),
 });

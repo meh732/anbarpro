@@ -27,12 +27,17 @@
     "electron/preload-client.cjs",
     "electron/client-connect.html",
     "public/favicon.ico",
+    "public/app-logo.png",
     "package.json"
   ],
   "extraResources": [
     {
       "from": "public/favicon.ico",
       "to": "public/favicon.ico"
+    },
+    {
+      "from": "public/app-logo.png",
+      "to": "public/app-logo.png"
     }
   ]
 }

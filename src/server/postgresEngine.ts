@@ -979,6 +979,14 @@ class EnterprisePostgresManager {
   }
 
   private async ensureSchema(client: pg.PoolClient): Promise<void> {
+    const existingRes = await client.query(
+      `SELECT count(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'am_%'`
+    );
+    const existingCount = Number(existingRes.rows[0]?.cnt || 0);
+    if (existingCount >= ENTITY_TABLE_DEFINITIONS.length + 1) {
+      return;
+    }
+
     await client.query(`
       CREATE TABLE IF NOT EXISTS am_system_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),

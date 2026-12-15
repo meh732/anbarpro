@@ -8,10 +8,10 @@ import { ServerClientSetupModal } from './ServerClientSetupModal';
 
 export const SetupView: React.FC = () => {
   const { completeInstallation, language, setLanguage } = useApp();
-  // Step 0: Choose Server vs Client Role (+ Hardware Lock & Port if Server, or IP:Port if Client)
+  // Step 0: Optional Server vs Client role switch (already configured at license gate)
   // Step 1: Company Name (for Server setup)
   // Step 2: Admin Account (for Server setup)
-  const [step, setStep] = useState<0 | 1 | 2>(0);
+  const [step, setStep] = useState<0 | 1 | 2>(1);
   const [companyName, setCompanyName] = useState('');
   const [adminUsername, setAdminUsername] = useState('admin');
   const [adminPassword, setAdminPassword] = useState('');
@@ -66,11 +66,19 @@ export const SetupView: React.FC = () => {
     setErrorMessage('');
   };
 
-  const handleCompleteSetup = () => {
+  const handleCompleteSetup = async () => {
     setSuccessAnimation(true);
-    setTimeout(() => {
-      completeInstallation(companyName.trim(), adminUsername.trim(), adminPassword);
-    }, 1200);
+    setErrorMessage('');
+    const result = await completeInstallation(
+      companyName.trim(),
+      adminUsername.trim(),
+      adminPassword,
+      adminFullName.trim() || 'مدیر ارشد سیستم'
+    );
+    if (result && !result.success) {
+      setSuccessAnimation(false);
+      setErrorMessage(result.message || (isFa ? 'خطا در ثبت اطلاعات نصب اولیه.' : 'Setup failed.'));
+    }
   };
 
   return (
@@ -83,8 +91,8 @@ export const SetupView: React.FC = () => {
       {/* Header bar */}
       <header className="relative z-10 flex items-center justify-between max-w-5xl mx-auto w-full">
         <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-indigo-600 p-2 shadow-xl shadow-indigo-600/30 flex items-center justify-center text-white ring-2 ring-indigo-400/30">
-            <Cpu className="w-6 h-6 text-white" />
+          <div className="w-11 h-11 rounded-2xl bg-slate-900/90 border border-indigo-400/35 p-1.5 shadow-xl shadow-indigo-600/20 flex items-center justify-center shrink-0">
+            <img src="/app-logo.png" alt="AnbarMeh" className="w-full h-full object-contain" />
           </div>
           <div>
             <h1 className="font-bold text-lg text-white tracking-wider flex items-center gap-2">

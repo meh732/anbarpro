@@ -16,6 +16,7 @@ import {
   isValidRealLanIp,
   discoverLanIpsViaWebRTC
 } from '../utils/hardwareLicense';
+import { getAuthHeaders } from '../utils/authToken';
 
 interface ServerClientSetupModalProps {
   isOpen?: boolean;
@@ -71,7 +72,11 @@ async function callLocalServerApi(
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 1800);
-      const res = await fetch(url, { ...init, signal: controller.signal });
+      const res = await fetch(url, {
+        ...init,
+        headers: getAuthHeaders(init?.headers),
+        signal: controller.signal,
+      });
       clearTimeout(timeoutId);
       if (res.ok || res.status === 400 || res.status === 403 || res.status === 409) {
         return res;

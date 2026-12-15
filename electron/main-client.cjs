@@ -97,12 +97,24 @@ function pingBackendApi(serverUrl) {
           if (res.statusCode === 200) {
             try {
               const json = JSON.parse(body);
-              if (json && json.status === 'ok') {
+              if (
+                json &&
+                json.status === 'ok' &&
+                (json.service === 'AnbarMeh-Central-Server' ||
+                  json.serverMode === 'centralized_multiuser' ||
+                  json.app === 'AnbarMeh')
+              ) {
                 return resolve({
                   success: true,
                   normalizedUrl: normalized,
                   latencyMs,
                   version: json.version || 'Enterprise',
+                });
+              }
+              if (json && json.status === 'ok') {
+                return resolve({
+                  success: false,
+                  message: `سرویس فعال در آدرس ${normalized} متعلق به سامانه انبارمه نیست (یک نرم‌افزار دیگر از این پورت استفاده می‌کند). لطفاً پورت واقعی سرور انبارمه را وارد کنید.`,
                 });
               }
             } catch {}

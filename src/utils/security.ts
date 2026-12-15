@@ -172,6 +172,7 @@ export function hashPassword(plainPassword: string, usernameSalt = ''): string {
  */
 export function isPasswordHashed(storedPass: string | undefined): boolean {
   if (!storedPass) return false;
+  if (storedPass.startsWith('scrypt$') && storedPass.length >= 90) return true;
   return storedPass.startsWith('sha256$') && storedPass.length >= 64;
 }
 
@@ -180,8 +181,7 @@ export function isPasswordHashed(storedPass: string | undefined): boolean {
  * Intelligently handles:
  * - Persian numbers (۱۲۳) vs English digits (123)
  * - Trailing/leading whitespace
- * - Corrupted previous empty hashes ("sha256$")
- * - Plaintext legacy passwords
+ * - Legacy salted SHA-256 or plaintext credentials
  */
 export function verifyPassword(plainPassword: string, storedPasswordOrHash: string | undefined, username = ''): boolean {
   if (!storedPasswordOrHash) return false;
@@ -192,9 +192,9 @@ export function verifyPassword(plainPassword: string, storedPasswordOrHash: stri
   const persianDigitsPass = toPersianDigits(rawPass);
   const cleanUsername = normalizeUsername(username);
 
-  // Recovery: If previous bug stored an incomplete "sha256$" or empty string
-  if (storedPasswordOrHash === 'sha256$' || storedPasswordOrHash === 'sha256' || storedPasswordOrHash === '') {
-    return rawPass.length > 0;
+  // Fail closed on incomplete/corrupted password records instead of bypassing auth
+  if (storedPasswordOrHash === 'sha256$' || storedPasswordOrHash === 'sha256' || storedPasswordOrHash.trim() === '') {
+    return false;
   }
 
   // Case 1: Stored as SHA-256 hash
@@ -252,7 +252,7 @@ export function verifyPassword(plainPassword: string, storedPasswordOrHash: stri
 export function ensureUsersPasswordsHashed(usersList: User[]): User[] {
   return usersList.map(u => {
     if (!u.password || u.password === 'sha256$' || u.password === 'sha256') {
-      return { ...u, password: hashPassword('123456', u.username) };
+      return { ...u, password: '' };
     }
     if (!isPasswordHashed(u.password)) {
       return { ...u, password: hashPassword(u.password, u.username) };
@@ -417,18 +417,12 @@ export function sanitizePayload<T>(payload: T): T {
  * Cryptographically Secure Token Generator
  */
 export function generateSecureToken(length: number = 32): string {
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+  if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
     const array = new Uint8Array(length);
-    crypto.getRandomValues(array);
+    globalThis.crypto.getRandomValues(array);
     return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
   }
-  // Safe fallback
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let result = '';
-  for (let i = 0; i < length * 2; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return result;
+  throw new Error('Cryptographic random generator is unavailable in this runtime.');
 }
 
 /**

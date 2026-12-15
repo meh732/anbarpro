@@ -10,7 +10,7 @@ import { PWAInstallPrompt } from './PWAInstallPrompt';
 import { ServerClientSetupModal } from './ServerClientSetupModal';
 
 export const LoginView: React.FC = () => {
-  const { login, companyName, language, setLanguage, serverUrl, forceSyncWithServer } = useApp();
+  const { login, companyName, language, setLanguage, serverUrl } = useApp();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -73,16 +73,8 @@ export const LoginView: React.FC = () => {
     setLoading(true);
     setErrorMessage('');
 
-    await new Promise((r) => setTimeout(r, 200));
-    let res = login(username, password);
-    if (!res.success) {
-      // Pull latest users from Central Server in case accounts were just updated on the Server
-      const synced = await forceSyncWithServer();
-      if (synced) {
-        await new Promise((r) => setTimeout(r, 100));
-        res = login(username, password);
-      }
-    }
+    await new Promise((r) => setTimeout(r, 150));
+    const res = await login(username, password);
     setLoading(false);
     if (!res.success) {
       setErrorMessage(res.message);
@@ -103,8 +95,8 @@ export const LoginView: React.FC = () => {
       {/* Top Header Bar with System Identity */}
       <header className="relative z-10 flex items-center justify-between max-w-5xl mx-auto w-full">
         <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-indigo-600 p-2 shadow-xl shadow-indigo-600/30 flex items-center justify-center text-white ring-2 ring-indigo-400/30">
-            <Cpu className="w-6 h-6 text-white animate-pulse" />
+          <div className="w-11 h-11 rounded-2xl bg-slate-900/90 border border-indigo-400/35 p-1.5 shadow-xl shadow-indigo-600/20 flex items-center justify-center shrink-0">
+            <img src="/app-logo.png" alt="AnbarMeh" className="w-full h-full object-contain" />
           </div>
           <div>
             <h1 className="font-bold text-lg text-white tracking-wider flex items-center gap-2">
@@ -170,7 +162,7 @@ export const LoginView: React.FC = () => {
             <div className="flex items-center gap-1.5 text-emerald-400 font-semibold">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span>{isFa ? 'رمزنگاری SHA-256' : 'SHA-256 Salted'}</span>
+              <span>{isFa ? 'رمزنگاری Scrypt + نشست امن' : 'Scrypt + Signed Session'}</span>
             </div>
             <div className="text-slate-700">|</div>
             <div className="flex items-center gap-1.5 text-indigo-300 font-semibold">

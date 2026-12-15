@@ -4,13 +4,13 @@
  * Features: Offline Caching, Stale-While-Revalidate, Network-First for API
  */
 
-const CACHE_NAME = 'anbarmeh-pwa-v2.5';
+const CACHE_NAME = 'anbarmeh-pwa-v2.6';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
   '/manifest.json',
-  '/icon.svg',
-  '/favicon.svg',
+  '/favicon.ico',
+  '/app-logo.png',
   '/icon-192.png',
   '/icon-512.png',
   '/maskable-icon-512.png'

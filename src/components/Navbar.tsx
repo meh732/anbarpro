@@ -678,7 +678,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
             )}
 
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 if (!oldPassword) {
                   setChangePassStatus({ type: 'error', message: 'لطفاً رمز عبور فعلی خود را وارد کنید.' });
@@ -693,7 +693,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
                   return;
                 }
 
-                const res = changePassword(currentUser.id, oldPassword, newPassword);
+                const res = await changePassword(currentUser.id, oldPassword, newPassword);
                 if (res.success) {
                   setChangePassStatus({ type: 'success', message: res.message });
                   setTimeout(() => {

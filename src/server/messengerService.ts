@@ -1,5 +1,7 @@
 import http from 'http';
 import https from 'https';
+import net from 'net';
+import crypto from 'crypto';
 import { URL } from 'url';
 import { MessengerBackupConfig, TelegramConfig, BaleConfig } from '../types';
 import { normalizeDigits, cleanBotToken, cleanChatId, escapeHtml, stripHtml } from '../utils/messengerUtils';
@@ -14,6 +16,78 @@ export interface SendResult {
   details?: any;
 }
 
+function isPrivateOrReservedIpOrHost(rawHostname: string, allowLoopback: boolean): boolean {
+  const host = String(rawHostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'metadata.google.internal' || host === 'metadata' || host.endsWith('.internal')) {
+    return true;
+  }
+  if (!allowLoopback && (host === 'localhost' || host === 'localhost.localdomain' || host.endsWith('.local'))) {
+    return true;
+  }
+
+  const ipType = net.isIP(host);
+  if (ipType === 4) {
+    const parts = host.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0) return true;
+    if (a === 169 && b === 254) return true; // Cloud metadata & link-local always blocked
+    if (!allowLoopback && a === 127) return true;
+    if (!allowLoopback) {
+      if (a === 10) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
+  } else if (ipType === 6) {
+    if (host === '::' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
+      return true;
+    }
+    if (!allowLoopback && (host === '::1' || host === '0:0:0:0:0:0:0:1')) {
+      return true;
+    }
+    if (host.startsWith('::ffff:')) {
+      return isPrivateOrReservedIpOrHost(host.slice(7), allowLoopback);
+    }
+  }
+  return false;
+}
+
+export function assertSafeOutboundUrl(rawUrl: string, kind: 'api' | 'proxy'): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('INVALID_OUTBOUND_URL');
+  }
+
+  if (parsed.username || parsed.password) {
+    if (kind === 'api') {
+      throw new Error('INVALID_OUTBOUND_URL_CREDENTIALS');
+    }
+  }
+
+  if (kind === 'api') {
+    if (parsed.protocol !== 'https:') {
+      throw new Error('OUTBOUND_API_REQUIRES_HTTPS');
+    }
+    if (isPrivateOrReservedIpOrHost(parsed.hostname, false)) {
+      throw new Error('BLOCKED_PRIVATE_OUTBOUND_HOST');
+    }
+    return parsed;
+  }
+
+  const allowedProxyProtocols = new Set(['http:', 'https:', 'socks:', 'socks4:', 'socks4a:', 'socks5:', 'socks5h:']);
+  if (!allowedProxyProtocols.has(parsed.protocol)) {
+    throw new Error('INVALID_PROXY_PROTOCOL');
+  }
+  if (isPrivateOrReservedIpOrHost(parsed.hostname, true)) {
+    throw new Error('BLOCKED_PROXY_METADATA_HOST');
+  }
+  return parsed;
+}
+
 /**
  * Create Proxy Agent for HTTP/HTTPS/SOCKS requests
  */
@@ -25,13 +99,15 @@ async function getProxyAgent(proxyUrl?: string): Promise<http.Agent | https.Agen
 
   if (!activeProxy) return undefined;
 
+  const validatedProxy = assertSafeOutboundUrl(activeProxy, 'proxy');
+
   try {
-    if (activeProxy.startsWith('socks')) {
+    if (validatedProxy.protocol.startsWith('socks')) {
       const { SocksProxyAgent } = await import('socks-proxy-agent');
-      return new SocksProxyAgent(activeProxy);
+      return new SocksProxyAgent(validatedProxy.toString());
     }
     const { HttpsProxyAgent } = await import('https-proxy-agent');
-    return new HttpsProxyAgent(activeProxy);
+    return new HttpsProxyAgent(validatedProxy.toString());
   } catch (err) {
     console.error('Error initializing proxy agent:', err);
     return undefined;
@@ -51,8 +127,7 @@ async function executeHttpRequest(
     timeoutMs?: number;
   }
 ): Promise<{ status: number; data: any; rawText: string }> {
-  const parsedUrl = new URL(targetUrl);
-  const isHttps = parsedUrl.protocol === 'https:';
+  const parsedUrl = assertSafeOutboundUrl(targetUrl, 'api');
   const timeout = options.timeoutMs || 20000;
   const agent = await getProxyAgent(options.proxyUrl);
 
@@ -60,7 +135,7 @@ async function executeHttpRequest(
     const reqOptions: https.RequestOptions = {
       protocol: parsedUrl.protocol,
       hostname: parsedUrl.hostname,
-      port: parsedUrl.port || (isHttps ? 443 : 80),
+      port: parsedUrl.port || 443,
       path: parsedUrl.pathname + parsedUrl.search,
       method: options.method,
       headers: {
@@ -71,7 +146,7 @@ async function executeHttpRequest(
       timeout: timeout,
     };
 
-    const req = (isHttps ? https : http).request(reqOptions, (res) => {
+    const req = https.request(reqOptions, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
       res.on('end', () => {
@@ -108,19 +183,20 @@ function buildMultipartPayload(
   fields: Record<string, string | number | undefined | null>,
   fileField: { name: string; filename: string; content: string | Buffer; contentType?: string }
 ): { body: Buffer; contentType: string } {
-  const boundary = '----AnbarMehFormBoundary' + Math.random().toString(36).substring(2) + Date.now().toString(36);
+  const boundary = '----AnbarMehFormBoundary' + crypto.randomBytes(12).toString('hex');
+  const sanitizeHeaderParam = (val: string) => String(val || '').replace(/[\r\n"]/g, '_');
   const chunks: Buffer[] = [];
 
   for (const [key, value] of Object.entries(fields)) {
     if (value !== undefined && value !== null) {
       chunks.push(Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`
+        `--${boundary}\r\nContent-Disposition: form-data; name="${sanitizeHeaderParam(key)}"\r\n\r\n${value}\r\n`
       ));
     }
   }
 
   chunks.push(Buffer.from(
-    `--${boundary}\r\nContent-Disposition: form-data; name="${fileField.name}"; filename="${fileField.filename}"\r\nContent-Type: ${fileField.contentType || 'application/json'}\r\n\r\n`
+    `--${boundary}\r\nContent-Disposition: form-data; name="${sanitizeHeaderParam(fileField.name)}"; filename="${sanitizeHeaderParam(fileField.filename)}"\r\nContent-Type: ${sanitizeHeaderParam(fileField.contentType || 'application/json')}\r\n\r\n`
   ));
   chunks.push(Buffer.isBuffer(fileField.content) ? fileField.content : Buffer.from(fileField.content, 'utf8'));
   chunks.push(Buffer.from('\r\n'));
@@ -186,6 +262,16 @@ export function generateBackupSummary(state: any, customTitle?: string, compress
  */
 function translateMessengerError(platform: 'telegram' | 'bale', errorObj: any, status: number, rawMsg: string): string {
   const desc = (errorObj?.description || errorObj?.message || rawMsg || '').toLowerCase();
+
+  if (
+    rawMsg.includes('INVALID_OUTBOUND_URL') ||
+    rawMsg.includes('OUTBOUND_API_REQUIRES_HTTPS') ||
+    rawMsg.includes('BLOCKED_PRIVATE_OUTBOUND_HOST') ||
+    rawMsg.includes('INVALID_PROXY_PROTOCOL') ||
+    rawMsg.includes('BLOCKED_PROXY_METADATA_HOST')
+  ) {
+    return 'آدرس API یا پروکسی وارد شده از نظر امنیتی مجاز نیست (باید HTTPS عمومی و معتبر باشد).';
+  }
 
   if (rawMsg.includes('TIMEOUT_EXCEEDED') || rawMsg.includes('ETIMEDOUT') || rawMsg.includes('ECONNREFUSED')) {
     if (platform === 'telegram') {

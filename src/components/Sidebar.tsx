@@ -207,8 +207,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Header / Brand */}
         <div className="h-20 flex items-center justify-between px-4 border-b border-slate-200/50 relative">
           <div className="flex items-center gap-3 overflow-hidden">
-            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 via-purple-500 to-pink-500 p-0.5 shadow-md shadow-indigo-500/20 shrink-0 flex items-center justify-center text-white">
-              <Boxes className="w-6 h-6" />
+            <div className="w-11 h-11 rounded-2xl bg-white border border-indigo-200/80 p-1.5 shadow-md shadow-indigo-500/15 shrink-0 flex items-center justify-center">
+              <img src="/app-logo.png" alt="AnbarMeh" className="w-full h-full object-contain" />
             </div>
             {!isCollapsed && (
               <div className="flex flex-col truncate">

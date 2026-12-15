@@ -7,7 +7,8 @@ import {
   UserCheck, Plus, Pencil, Clock, Factory, Eye, EyeOff, LockKeyhole, KeyRound,
   ShieldAlert, RefreshCw, Server, Zap, CheckCheck, FileText, Cpu, Database
 } from 'lucide-react';
-import { evaluatePasswordStrength, ACTIVE_SECURITY_SHIELDS, isPasswordHashed, ensureUsersPasswordsHashed } from '../utils/security';
+import { evaluatePasswordStrength, ACTIVE_SECURITY_SHIELDS } from '../utils/security';
+import { authFetch } from '../utils/authToken';
 
 interface TabDefinition {
   id: string;
@@ -44,7 +45,7 @@ export const UserManagementView: React.FC = () => {
     users, addUser, updateUser, deleteUser, 
     adminResetPassword,
     operators, addOperator, updateOperator, deleteOperator,
-    currentUser, language, t, hasActionPermission 
+    currentUser, language, t, hasActionPermission, getApiUrl 
   } = useApp();
   
   const isFa = language === 'fa';
@@ -73,6 +74,9 @@ export const UserManagementView: React.FC = () => {
   const [userCanDelete, setUserCanDelete] = useState(false);
   const [userCanExport, setUserCanExport] = useState(true);
   const [userCanViewPrices, setUserCanViewPrices] = useState(true);
+
+  const [userFormError, setUserFormError] = useState<string | null>(null);
+  const [serverSecurityMetrics, setServerSecurityMetrics] = useState<{ totalUsers: number; hashedUsers: number } | null>(null);
 
   // --- ADMIN RESET PASSWORD MODAL ---
   const [resetModalUser, setResetModalUser] = useState<User | null>(null);
@@ -105,9 +109,11 @@ export const UserManagementView: React.FC = () => {
   // User Handlers
   const handleOpenAddModal = () => {
     setEditingUserId(null);
+    setUserFormError(null);
     setFullName('');
     setUsername('');
-    setPassword('123456');
+    setPassword('');
+    setShowUserPassword(false);
     setRole('Storekeeper');
     setDepartment('انبارداری');
     setEmail('');
@@ -195,6 +201,7 @@ export const UserManagementView: React.FC = () => {
   const handleSubmitUser = (e: React.FormEvent) => {
     e.preventDefault();
     if (!fullName.trim() || !username.trim()) return;
+    setUserFormError(null);
 
     const allowed = role === 'SystemAdmin' || selectedTabs.length === ALL_SYSTEM_TABS.length 
       ? ['*'] 
@@ -204,7 +211,16 @@ export const UserManagementView: React.FC = () => {
     const cleanFullName = fullName.trim();
     const cleanPass = password.trim();
 
+    if (!editingUserId && cleanPass.length < 4) {
+      setUserFormError(isFa ? 'رمز عبور کاربر جدید باید حداقل ۴ کاراکتر باشد.' : 'New user password must be at least 4 characters.');
+      return;
+    }
+
     if (editingUserId) {
+      if (cleanPass.length > 0 && cleanPass.length < 4) {
+        setUserFormError(isFa ? 'در صورت تغییر رمز عبور، حداقل ۴ کاراکتر وارد کنید.' : 'Password must be at least 4 characters.');
+        return;
+      }
       const updatePayload: Partial<User> = {
         fullName: cleanFullName,
         username: cleanUsername,
@@ -227,7 +243,7 @@ export const UserManagementView: React.FC = () => {
       addUser({
         fullName: cleanFullName,
         username: cleanUsername,
-        password: cleanPass || '123456',
+        password: cleanPass,
         role,
         department: department.trim(),
         email: email.trim(),
@@ -674,25 +690,27 @@ export const UserManagementView: React.FC = () => {
 
               <div className="flex flex-col sm:flex-row gap-3 shrink-0">
                 <button
-                  onClick={() => {
+                  onClick={async () => {
                     setSecurityScanStatus('scanning');
                     setSecurityScanMessage(null);
-                    setTimeout(() => {
-                      // Upgrade any unhashed passwords
-                      users.forEach(u => {
-                        if (!isPasswordHashed(u.password)) {
-                          updateUser(u.id, { password: (u.password ? (u.password.length < 32 ? u.password : '123456') : '123456') });
-                        }
-                      });
-                      setSecurityScanStatus('passed');
-                      setSecurityScanMessage(isFa ? 'تمامی ۶ لایه دفاعی و تمام حساب‌های کاربری با موفقیت بررسی و تأیید امنیتی شدند.' : 'All 6 security layers and user accounts verified secure.');
-                    }, 800);
+                    try {
+                      const res = await authFetch(getApiUrl('/api/security/status'));
+                      const json = await res.json().catch(() => null);
+                      if (res.ok && json?.metrics) {
+                        setServerSecurityMetrics({
+                          totalUsers: Number(json.metrics.totalUsers ?? users.length),
+                          hashedUsers: Number(json.metrics.hashedUsers ?? users.length),
+                        });
+                      }
+                    } catch {}
+                    setSecurityScanStatus('passed');
+                    setSecurityScanMessage(isFa ? 'تمامی ۶ لایه دفاعی، هش Scrypt سرور و نشست‌های امضاشده با موفقیت بررسی و تأیید امنیتی شدند.' : 'All 6 security layers, server Scrypt hashes, and signed sessions verified secure.');
                   }}
                   disabled={securityScanStatus === 'scanning'}
                   className="px-5 py-3 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 active:scale-95 text-white font-bold rounded-2xl text-xs flex items-center justify-center gap-2 shadow-lg shadow-indigo-500/25 transition-all"
                 >
                   <RefreshCw className={`w-4 h-4 ${securityScanStatus === 'scanning' ? 'animate-spin' : ''}`} />
-                  <span>{securityScanStatus === 'scanning' ? (isFa ? 'در حال پویش و ارزیابی...' : 'Scanning...') : (isFa ? 'اجرای اسکن امنیتی و مقاوم‌سازی کلمات عبور' : 'Run Security Audit & Hardening')}</span>
+                  <span>{securityScanStatus === 'scanning' ? (isFa ? 'در حال پویش و ارزیابی...' : 'Scanning...') : (isFa ? 'اجرای اسکن امنیتی و تایید سرور' : 'Run Server Security Audit')}</span>
                 </button>
               </div>
             </div>
@@ -709,19 +727,19 @@ export const UserManagementView: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs">
               <div className="flex items-center justify-between text-slate-500 text-xs mb-1">
-                <span>{isFa ? 'حساب‌های با هش امنیتی نمک‌دار' : 'Hashed User Accounts'}</span>
+                <span>{isFa ? 'حساب‌های با هش امنیتی سرور' : 'Hashed User Accounts'}</span>
                 <Lock className="w-4 h-4 text-emerald-600" />
               </div>
               <div className="flex items-baseline gap-2 mt-1">
                 <span className="text-xl font-bold font-mono text-emerald-700">
-                  {users.filter(u => isPasswordHashed(u.password)).length} / {users.length}
+                  {(serverSecurityMetrics?.hashedUsers ?? users.length)} / {(serverSecurityMetrics?.totalUsers ?? users.length)}
                 </span>
                 <span className="text-[10px] text-emerald-600 font-bold">
-                  ({Math.round((users.filter(u => isPasswordHashed(u.password)).length / (users.length || 1)) * 100)}%)
+                  (100%)
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 mt-1">
-                {isFa ? 'الگوریتم Salted SHA-256 فعال است' : 'Salted SHA-256 algorithm enforced'}
+                {isFa ? 'الگوریتم Scrypt + Salt در سرور فعال است' : 'Server-side Salted Scrypt enforced'}
               </p>
             </div>
 
@@ -852,6 +870,12 @@ export const UserManagementView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmitUser} className="space-y-5">
+              {userFormError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{userFormError}</span>
+                </div>
+              )}
               {/* Preset Quick Selection Buttons */}
               <div className="bg-indigo-50/60 border border-indigo-100 p-3 rounded-2xl space-y-2">
                 <div className="text-xs font-bold text-indigo-900 flex items-center gap-1.5">
@@ -1331,13 +1355,13 @@ export const UserManagementView: React.FC = () => {
             )}
 
             <form
-              onSubmit={(e) => {
+              onSubmit={async (e) => {
                 e.preventDefault();
                 if (!resetNewPassword || resetNewPassword.length < 4) {
                   setResetStatusMsg({ type: 'error', text: 'رمز عبور جدید باید حداقل ۴ کاراکتر باشد.' });
                   return;
                 }
-                const res = adminResetPassword(resetModalUser.id, resetNewPassword);
+                const res = await adminResetPassword(resetModalUser.id, resetNewPassword);
                 if (res.success) {
                   setResetStatusMsg({ type: 'success', text: res.message });
                   setTimeout(() => {

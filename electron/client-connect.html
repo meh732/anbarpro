@@ -34,6 +34,29 @@
       height: 5px;
       background: linear-gradient(90deg, #6366f1, #0ea5e9, #10b981);
     }
+    .header-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+    .logo-box {
+      width: 54px;
+      height: 54px;
+      padding: 8px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .logo-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
     .badge {
       display: inline-flex;
       align-items: center;
@@ -45,7 +68,7 @@
       color: #38bdf8;
       font-size: 11px;
       font-weight: 700;
-      margin-bottom: 12px;
+      margin-bottom: 6px;
     }
     h1 {
       font-size: 19px;
@@ -170,8 +193,15 @@
 <body>
   <div class="card">
     <div class="top-bar"></div>
-    <div class="badge">CLIENT EDITION • اتصال امن از طریق Backend API</div>
-    <h1>تنظیمات اتصال به سرور مرکزی انبارمه</h1>
+    <div class="header-row">
+      <div class="logo-box">
+        <img src="../public/app-logo.png" alt="AnbarMeh" />
+      </div>
+      <div>
+        <div class="badge">CLIENT EDITION • اتصال امن از طریق Backend API</div>
+        <h1>تنظیمات اتصال به سرور مرکزی انبارمه</h1>
+      </div>
+    </div>
     <p class="subtitle">
       این نسخه مخصوص <strong>سیستم‌های کلاینت (کاربران)</strong> است و فاقد دیتابیس محلی می‌باشد.
       لطفاً پیش از ورود به سامانه (لاگین)، آدرس IP یا دامنه سرور مرکزی را وارد کنید.
