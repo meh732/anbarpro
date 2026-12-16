@@ -169,7 +169,7 @@ export class WindowsBackgroundServiceManager {
       const packaged = resolvePackagedElectronPaths();
       if (packaged) {
         try {
-          const taskCmd = `cmd.exe /c set ELECTRON_RUN_AS_NODE=1&& "${packaged.electronExe}" "${packaged.supervisorCjs}"`;
+          const taskCmd = `cmd.exe /c set NODE_OPTIONS=&& set ELECTRON_RUN_AS_NODE=1&& "${packaged.electronExe}" "${packaged.supervisorCjs}"`;
           execFileSync(
             'schtasks',
             ['/Create', '/F', '/TN', 'AnbarMehEnterpriseServerDaemon', '/SC', 'ONSTART', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/TR', taskCmd],
@@ -195,7 +195,10 @@ export class WindowsBackgroundServiceManager {
       try {
         const exeRuleName = 'AnbarMeh Enterprise Server App';
         const portRuleName = `AnbarMeh Enterprise Backend API (TCP ${safePort})`;
-        const psClearBlocks = "try { Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh Enterprise Server*' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}";
+        const psClearBlocks = [
+          "try { Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh*' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}",
+          `try { Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${safePort}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}`,
+        ].join('; ');
         execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psClearBlocks], {
           stdio: 'ignore',
           timeout: 8000,

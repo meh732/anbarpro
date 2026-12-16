@@ -5,7 +5,7 @@ import crypto from 'crypto';
 import { URL } from 'url';
 import { MessengerBackupConfig, TelegramConfig, BaleConfig } from '../types';
 import { normalizeDigits, cleanBotToken, cleanChatId, escapeHtml, stripHtml } from '../utils/messengerUtils';
-import { generateCompressedSqlBackup } from './postgresEngine.ts';
+import { generateBestPostgresqlBackupAsync } from './postgresEngine.ts';
 
 export { normalizeDigits, cleanBotToken, cleanChatId, escapeHtml, stripHtml };
 
@@ -210,7 +210,12 @@ function buildMultipartPayload(
 /**
  * Format human-readable Persian summary of current database state
  */
-export function generateBackupSummary(state: any, customTitle?: string, compressedSizeKb?: number): string {
+export function generateBackupSummary(
+  state: any,
+  customTitle?: string,
+  compressedSizeKb?: number,
+  backupMeta?: { engine?: 'pg_dump' | 'sql_generator'; serverVersion?: string | null; fileName?: string }
+): string {
   const now = new Date();
   const dateFa = now.toLocaleDateString('fa-IR', { year: 'numeric', month: 'long', day: 'numeric' });
   const timeFa = now.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
@@ -232,14 +237,18 @@ export function generateBackupSummary(state: any, customTitle?: string, compress
       ? compressedSizeKb
       : Math.max(1, Math.round(JSON.stringify(state).length / 1024));
 
-  const safeTitle = escapeHtml(customTitle || 'پشتیبان خودکار SQL پایگاه داده سامانه انبارمه');
+  const safeTitle = escapeHtml(customTitle || 'پشتیبان رسمی پایگاه داده PostgreSQL سامانه انبارمه');
   const safeCompany = escapeHtml(state.companyName || 'سامانه جامع مدیریت انبار و تولید');
+  const formatLine =
+    backupMeta?.engine === 'pg_dump'
+      ? `دامپ واقعی PostgreSQL (${escapeHtml(backupMeta.serverVersion || 'pg_dump')}) — فایل فشرده .sql.gz`
+      : 'اسکریپت رسمی SQL فشرده PostgreSQL (.sql.gz — جدول‌بندی‌شده و قابل بازیابی در PostgreSQL)';
 
   return `📦 <b>${safeTitle}</b>
 
 🏢 <b>شرکت/سازمان:</b> ${safeCompany}
 📅 <b>تاریخ:</b> ${dateFa} | ⏰ <b>ساعت:</b> ${timeFa}
-🗄️ <b>فرمت فایل:</b> استاندارد SQL فشرده (.sql.gz — سازگار با PostgreSQL)
+🗄️ <b>نوع بکاپ:</b> ${formatLine}
 💾 <b>حجم فایل فشرده:</b> ${sizeKb.toLocaleString('fa-IR')} کیلوبایت
 
 📊 <b>خلاصه آماری اطلاعات سیستم:</b>
@@ -254,7 +263,7 @@ export function generateBackupSummary(state: any, customTitle?: string, compress
   • 🔄 <b>حواله‌های انتقال:</b> ${transfersCount.toLocaleString('fa-IR')} حواله
   • 🤝 <b>پیمانکاران و کارگاه‌ها:</b> ${contractorsCount.toLocaleString('fa-IR')} مورد
 
-✅ فایل پایگاه داده شامل اطلاعات ۱۰۰٪ کامل کاربران، چت‌ها، اسناد و انبارها پیوست گردید.`;
+✅ فایل رسمی SQL پایگاه داده (بدون هیچ‌گونه فرمت JSON خام) پیوست گردید.`;
 }
 
 /**
@@ -680,23 +689,47 @@ export async function dispatchBackupToMessengers(
   telegram?: SendResult;
   bale?: SendResult;
   summary: string;
+  fileName: string;
+  sizeKb: number;
+  engine: 'pg_dump' | 'sql_generator';
+  serverVersion: string | null;
 }> {
   const target = options?.target || 'all';
   const customTitle = options?.title || 'پشتیبان پایگاه داده سامانه انبارمه';
 
   const dateStr = new Date().toISOString().slice(0, 10);
   const timeStr = new Date().toISOString().slice(11, 16).replace(':', '-');
-  const filename = `AnbarMeh_SQL_Backup_${dateStr}_${timeStr}.sql.gz`;
 
-  const { gzBuffer, gzBytes } = generateCompressedSqlBackup(databaseState, 'postgresql', {
+  const artifact = await generateBestPostgresqlBackupAsync(databaseState, {
     includeChats: true,
     includeAttachments: false,
   });
-  const compressedSizeKb = Math.max(1, Math.round(gzBytes / 1024));
-  const caption = generateBackupSummary(databaseState, customTitle, compressedSizeKb);
 
-  const results: { telegram?: SendResult; bale?: SendResult; summary: string } = {
+  const filename =
+    artifact.engine === 'pg_dump'
+      ? `AnbarMeh_PostgreSQL_pgdump_${dateStr}_${timeStr}.sql.gz`
+      : `AnbarMeh_PostgreSQL_SQL_${dateStr}_${timeStr}.sql.gz`;
+  const compressedSizeKb = Math.max(1, Math.round(artifact.gzBytes / 1024));
+  const caption = generateBackupSummary(databaseState, customTitle, compressedSizeKb, {
+    engine: artifact.engine,
+    serverVersion: artifact.serverVersion,
+    fileName: filename,
+  });
+
+  const results: {
+    telegram?: SendResult;
+    bale?: SendResult;
+    summary: string;
+    fileName: string;
+    sizeKb: number;
+    engine: 'pg_dump' | 'sql_generator';
+    serverVersion: string | null;
+  } = {
     summary: caption,
+    fileName: filename,
+    sizeKb: compressedSizeKb,
+    engine: artifact.engine,
+    serverVersion: artifact.serverVersion,
   };
 
   // Resolve Telegram config with process.env fallbacks
@@ -712,14 +745,14 @@ export async function dispatchBackupToMessengers(
   const baleApiBase = config.bale?.apiBaseUrl || process.env.BALE_API_BASE_URL || '';
   const baleEnabled = config.bale?.enabled ?? Boolean(baleToken && baleChatId);
 
-  // Dispatch compressed SQL backup (.sql.gz) to Telegram
+  // Dispatch compressed PostgreSQL SQL backup (.sql.gz) to Telegram
   if ((target === 'all' || target === 'telegram') && tgEnabled && tgToken && tgChatId) {
     try {
       results.telegram = await sendTelegramDocument(
         tgToken,
         tgChatId,
         filename,
-        gzBuffer,
+        artifact.gzBuffer,
         caption,
         {
           apiBaseUrl: tgApiBase,
@@ -727,6 +760,9 @@ export async function dispatchBackupToMessengers(
           contentType: 'application/gzip'
         }
       );
+      if (results.telegram.success) {
+        results.telegram.message = `${results.telegram.message} (${filename} — ${compressedSizeKb} KB)`;
+      }
     } catch (err: any) {
       results.telegram = {
         success: false,
@@ -736,20 +772,23 @@ export async function dispatchBackupToMessengers(
     }
   }
 
-  // Dispatch compressed SQL backup (.sql.gz) to Bale
+  // Dispatch compressed PostgreSQL SQL backup (.sql.gz) to Bale
   if ((target === 'all' || target === 'bale') && baleEnabled && baleToken && baleChatId) {
     try {
       results.bale = await sendBaleDocument(
         baleToken,
         baleChatId,
         filename,
-        gzBuffer,
+        artifact.gzBuffer,
         caption,
         {
           apiBaseUrl: baleApiBase,
           contentType: 'application/gzip'
         }
       );
+      if (results.bale.success) {
+        results.bale.message = `${results.bale.message} (${filename} — ${compressedSizeKb} KB)`;
+      }
     } catch (err: any) {
       results.bale = {
         success: false,

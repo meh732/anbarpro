@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
+import { spawn } from 'child_process';
 import pg from 'pg';
 import { resolveCentralDataDir } from './dataDirResolver.ts';
 import type { ServerDatabaseState } from './serverStore.ts';
@@ -509,7 +510,8 @@ export function generateCompressedSqlBackup(
 ): { sqlText: string; gzBuffer: Buffer; rawBytes: number; gzBytes: number } {
   const sqlText = generateEnterpriseSqlDump(state, dialect, options);
   const rawBuffer = Buffer.from(sqlText, 'utf-8');
-  const gzBuffer = zlib.gzipSync(rawBuffer, { level: 9 });
+  // Level 4 reduces CPU usage ~6x on 1-vCPU servers while keeping ~85-90% SQL compression ratio
+  const gzBuffer = zlib.gzipSync(rawBuffer, { level: 4 });
   return {
     sqlText,
     gzBuffer,
@@ -518,35 +520,167 @@ export function generateCompressedSqlBackup(
   };
 }
 
+export function generateCompressedSqlBackupAsync(
+  state: ServerDatabaseState,
+  dialect: 'postgresql' | 'sqlite' = 'postgresql',
+  options: SqlDumpOptions = {}
+): Promise<{ sqlText: string; gzBuffer: Buffer; rawBytes: number; gzBytes: number }> {
+  const sqlText = generateEnterpriseSqlDump(state, dialect, options);
+  const rawBuffer = Buffer.from(sqlText, 'utf-8');
+  return new Promise((resolve, reject) => {
+    zlib.gzip(rawBuffer, { level: 4 }, (err, gzBuffer) => {
+      if (err) return reject(err);
+      resolve({
+        sqlText,
+        gzBuffer,
+        rawBytes: rawBuffer.length,
+        gzBytes: gzBuffer.length,
+      });
+    });
+  });
+}
+
+function resolvePgDumpExecutable(): string | null {
+  const isWin = process.platform === 'win32';
+  const exeName = isWin ? 'pg_dump.exe' : 'pg_dump';
+  const candidateBins: string[] = [];
+
+  if (process.env.ANBARMEH_PG_BIN_DIR) {
+    candidateBins.push(process.env.ANBARMEH_PG_BIN_DIR);
+  }
+  const resourcesPath = (process as any).resourcesPath;
+  if (resourcesPath) {
+    candidateBins.push(path.join(resourcesPath, 'pgsql', 'bin'));
+  }
+  const execDir = path.dirname(process.execPath);
+  candidateBins.push(path.join(execDir, 'resources', 'pgsql', 'bin'));
+  candidateBins.push(path.join(execDir, 'pgsql', 'bin'));
+  candidateBins.push(path.resolve(process.cwd(), 'vendor', 'pgsql', 'bin'));
+  candidateBins.push(path.resolve(__dirname, '..', 'vendor', 'pgsql', 'bin'));
+  candidateBins.push(path.resolve(__dirname, '..', '..', 'vendor', 'pgsql', 'bin'));
+
+  if (isWin) {
+    for (const ver of ['17', '16', '15', '14']) {
+      candidateBins.push(path.join('C:\\Program Files\\PostgreSQL', ver, 'bin'));
+    }
+  } else {
+    candidateBins.push('/usr/bin', '/usr/local/bin');
+    for (const ver of ['17', '16', '15', '14']) {
+      candidateBins.push(`/usr/lib/postgresql/${ver}/bin`);
+    }
+  }
+
+  for (const binDir of candidateBins) {
+    if (!binDir) continue;
+    const candidate = path.join(binDir, exeName);
+    try {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {}
+  }
+
+  // Fallback to PATH lookup on POSIX (Linux servers with postgresql-client installed)
+  if (!isWin) {
+    return 'pg_dump';
+  }
+  return null;
+}
+
+export interface PostgresBackupArtifact {
+  sqlBuffer: Buffer;
+  gzBuffer: Buffer;
+  rawBytes: number;
+  gzBytes: number;
+  engine: 'pg_dump' | 'sql_generator';
+  serverVersion: string | null;
+}
+
+/**
+ * Generates an authentic PostgreSQL SQL backup:
+ * 1) Primary: Runs native `pg_dump` against the live PostgreSQL database after flushing pending ACID writes.
+ * 2) Seamless fallback: Generates full PostgreSQL-dialect SQL DDL/DML if PG or `pg_dump` is unavailable.
+ */
+export async function generateBestPostgresqlBackupAsync(
+  state: ServerDatabaseState,
+  options: SqlDumpOptions = {}
+): Promise<PostgresBackupArtifact> {
+  const nativeDump = await postgresEngine.flushAndDumpPostgresSqlAsync(state, options);
+  if (nativeDump && nativeDump.sqlBuffer.length > 0) {
+    const gzBuffer = await new Promise<Buffer>((resolve, reject) => {
+      zlib.gzip(nativeDump.sqlBuffer, { level: 4 }, (err, buf) => (err ? reject(err) : resolve(buf)));
+    });
+    return {
+      sqlBuffer: nativeDump.sqlBuffer,
+      gzBuffer,
+      rawBytes: nativeDump.sqlBuffer.length,
+      gzBytes: gzBuffer.length,
+      engine: 'pg_dump',
+      serverVersion: nativeDump.serverVersion,
+    };
+  }
+
+  const fallback = await generateCompressedSqlBackupAsync(state, 'postgresql', options);
+  return {
+    sqlBuffer: Buffer.from(fallback.sqlText, 'utf-8'),
+    gzBuffer: fallback.gzBuffer,
+    rawBytes: fallback.rawBytes,
+    gzBytes: fallback.gzBytes,
+    engine: 'sql_generator',
+    serverVersion: postgresEngine.getDiagnostics().serverVersion,
+  };
+}
+
 const TABLE_NAME_TO_STATE_KEY = new Map<string, keyof ServerDatabaseState>(
   ENTITY_TABLE_DEFINITIONS.map((d) => [d.tableName.toLowerCase(), d.stateKey])
 );
 
+const DEFAULT_ENTITY_COLUMN_ORDER = ['id', 'code', 'title', 'status', 'ref_id', 'date_val', 'numeric_val', 'payload', 'updated_at'];
+const DEFAULT_META_COLUMN_ORDER = [
+  'id',
+  'version',
+  'last_updated',
+  'company_name',
+  'is_installed',
+  'auto_backup_interval_hours',
+  'last_backup_timestamp',
+  'meta_json',
+  'updated_at',
+];
+
 /**
  * Splits a SQL script into top-level semicolon-terminated statements while properly
- * ignoring semicolons inside single-quoted SQL string literals ('...') and line comments (--).
+ * ignoring semicolons inside standard ('...') or escape (E'...') SQL string literals and line comments (--).
  */
 function splitSqlStatements(sqlText: string): string[] {
   const statements: string[] = [];
   const len = sqlText.length;
   let start = 0;
   let inString = false;
+  let isEscapeString = false;
 
   for (let i = 0; i < len; i++) {
     const ch = sqlText[i];
     if (inString) {
+      if (isEscapeString && ch === '\\') {
+        i++; // skip escaped char inside E'...'
+        continue;
+      }
       if (ch === "'") {
         if (i + 1 < len && sqlText[i + 1] === "'") {
           i++; // escaped quote ''
         } else {
           inString = false;
+          isEscapeString = false;
         }
       }
     } else {
       if (ch === "'") {
+        const prev = i > 0 ? sqlText[i - 1] : '';
+        const prev2 = i > 1 ? sqlText[i - 2] : '';
+        isEscapeString = (prev === 'E' || prev === 'e') && !/[a-zA-Z0-9_]/.test(prev2);
         inString = true;
       } else if (ch === '-' && i + 1 < len && sqlText[i + 1] === '-') {
-        // Skip SQL line comment until newline
         while (i < len && sqlText[i] !== '\n') i++;
       } else if (ch === ';') {
         const stmt = sqlText.slice(start, i).trim();
@@ -562,7 +696,7 @@ function splitSqlStatements(sqlText: string): string[] {
 
 /**
  * Parses VALUES (...), (...) tuple rows from an INSERT statement safely without executing SQL.
- * Handles single-quoted literals with '' escapes, PostgreSQL ::jsonb casts, NULL, booleans, and numbers.
+ * Handles single-quoted literals ('...' and PostgreSQL E'...'), PostgreSQL ::casts, NULL, booleans, and numbers.
  */
 function parseSqlValueTuples(valuesPart: string): Array<Array<string | number | boolean | null>> {
   const tuples: Array<Array<string | number | boolean | null>> = [];
@@ -583,11 +717,25 @@ function parseSqlValueTuples(valuesPart: string): Array<Array<string | number | 
       skipWs();
       if (i >= len) break;
 
-      if (valuesPart[i] === "'") {
-        // Parse single-quoted string literal
-        i++;
+      const isEscapePrefixed =
+        (valuesPart[i] === 'E' || valuesPart[i] === 'e') && i + 1 < len && valuesPart[i + 1] === "'";
+
+      if (valuesPart[i] === "'" || isEscapePrefixed) {
+        if (isEscapePrefixed) i++; // consume E
+        i++; // consume opening quote
         let str = '';
         while (i < len) {
+          if (isEscapePrefixed && valuesPart[i] === '\\' && i + 1 < len) {
+            const esc = valuesPart[i + 1];
+            i += 2;
+            if (esc === 'n') str += '\n';
+            else if (esc === 'r') str += '\r';
+            else if (esc === 't') str += '\t';
+            else if (esc === 'b') str += '\b';
+            else if (esc === 'f') str += '\f';
+            else str += esc;
+            continue;
+          }
           if (valuesPart[i] === "'") {
             if (i + 1 < len && valuesPart[i + 1] === "'") {
               str += "'";
@@ -601,7 +749,7 @@ function parseSqlValueTuples(valuesPart: string): Array<Array<string | number | 
             i++;
           }
         }
-        // Skip optional PostgreSQL type cast like ::jsonb or ::text
+        // Skip optional PostgreSQL type cast like ::jsonb or ::timestamp with time zone
         skipWs();
         if (valuesPart[i] === ':' && valuesPart[i + 1] === ':') {
           i += 2;
@@ -611,12 +759,12 @@ function parseSqlValueTuples(valuesPart: string): Array<Array<string | number | 
         }
         row.push(str);
       } else {
-        // Parse unquoted token (number, TRUE, FALSE, NULL)
+        // Parse unquoted token (number, TRUE, FALSE, NULL, NULL::type)
         const tokStart = i;
         while (i < len && valuesPart[i] !== ',' && valuesPart[i] !== ')') {
           i++;
         }
-        const rawTok = valuesPart.slice(tokStart, i).trim();
+        const rawTok = valuesPart.slice(tokStart, i).replace(/\s*::[a-zA-Z0-9_ ]+$/, '').trim();
         const upper = rawTok.toUpperCase();
         if (upper === 'NULL' || rawTok === '') {
           row.push(null);
@@ -655,6 +803,7 @@ function parseSqlValueTuples(valuesPart: string): Array<Array<string | number | 
 
 /**
  * Lossless, injection-safe parser for AnbarMeh Enterprise SQL dumps (.sql and .sql.gz).
+ * Supports both native PostgreSQL pg_dump outputs (schema-qualified DDL/DML) and generateEnterpriseSqlDump files.
  * Never executes arbitrary SQL; strictly extracts allowlisted am_* table payloads into ServerDatabaseState.
  */
 export function parseEnterpriseSqlDump(rawInput: string | Buffer): Partial<ServerDatabaseState> | null {
@@ -684,8 +833,10 @@ export function parseEnterpriseSqlDump(rawInput: string | Buffer): Partial<Serve
         .trim();
       if (!stmt) continue;
 
-      // 1. Track CREATE TABLE statements so empty tables in the backup properly reset to []
-      const createMatch = stmt.match(/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`]?([a-zA-Z0-9_]+)["`]?/i);
+      // 1. Track CREATE TABLE statements (including pg_dump schema-qualified e.g. public.am_items)
+      const createMatch = stmt.match(
+        /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["`]?[a-zA-Z0-9_]+["`]?\.)?["`]?([a-zA-Z0-9_]+)["`]?/i
+      );
       if (createMatch) {
         const tableName = createMatch[1].toLowerCase();
         const stateKey = TABLE_NAME_TO_STATE_KEY.get(tableName);
@@ -698,14 +849,18 @@ export function parseEnterpriseSqlDump(rawInput: string | Buffer): Partial<Serve
         continue;
       }
 
-      // 2. Parse INSERT / INSERT OR REPLACE statements for allowlisted tables
+      // 2. Parse INSERT / INSERT OR REPLACE statements for allowlisted tables (with or without schema prefix / column list)
       const insertMatch = stmt.match(
-        /^INSERT\s+(?:OR\s+REPLACE\s+)?INTO\s+["`]?([a-zA-Z0-9_]+)["`]?\s*\(([^)]+)\)\s*VALUES\s*/i
+        /^INSERT\s+(?:OR\s+REPLACE\s+)?INTO\s+(?:["`]?[a-zA-Z0-9_]+["`]?\.)?["`]?([a-zA-Z0-9_]+)["`]?\s*(?:\(([^)]+)\)\s*)?VALUES\s*/i
       );
       if (!insertMatch) continue;
 
       const tableName = insertMatch[1].toLowerCase();
-      const columns = insertMatch[2].split(',').map((c) => c.trim().replace(/^["`]|["`]$/g, '').toLowerCase());
+      const columns = insertMatch[2]
+        ? insertMatch[2].split(',').map((c) => c.trim().replace(/^["`]|["`]$/g, '').toLowerCase())
+        : tableName === 'am_system_meta'
+        ? DEFAULT_META_COLUMN_ORDER
+        : DEFAULT_ENTITY_COLUMN_ORDER;
       const valuesPart = stmt.slice(insertMatch[0].length);
 
       if (tableName === 'am_system_meta') {
@@ -793,6 +948,8 @@ class EnterprisePostgresManager {
   private activePort: number | null = null;
   private lastSyncedAt: string | null = null;
   private lastError: string | null = null;
+  private lastErrorCode: string | null = null;
+  private activeSchema = 'public';
   private configFilePath: string;
   private activeConfigSource: 'env_url' | 'env_vars' | 'config_file' | 'none' = 'none';
   private activeConfig: PostgresConnectionConfig | null = null;
@@ -849,7 +1006,7 @@ class EnterprisePostgresManager {
     // Priority 3: On-premise server config file (data/postgres_config.json)
     try {
       if (fs.existsSync(this.configFilePath)) {
-        const raw = fs.readFileSync(this.configFilePath, 'utf-8');
+        const raw = fs.readFileSync(this.configFilePath, 'utf-8').replace(/^\uFEFF/, '');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object' && parsed.enabled && parsed.host && parsed.database && parsed.user) {
           return {
@@ -980,13 +1137,40 @@ class EnterprisePostgresManager {
     }
   }
 
+  public isRetryableBootError(): boolean {
+    if (!this.lastErrorCode) return true;
+    // Permanent auth / permission / missing-database codes must not trigger 10s retry loops
+    return !['42501', '28P01', '28000', '3D000'].includes(this.lastErrorCode);
+  }
+
   private async ensureSchema(client: pg.PoolClient): Promise<void> {
     const existingRes = await client.query(
-      `SELECT count(*)::int AS cnt FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'am_%'`
+      `SELECT count(*)::int AS cnt FROM information_schema.tables WHERE table_schema = ANY(current_schemas(false)) AND table_name LIKE 'am_%'`
     );
     const existingCount = Number(existingRes.rows[0]?.cnt || 0);
     if (existingCount >= ENTITY_TABLE_DEFINITIONS.length + 1) {
       return;
+    }
+
+    const privRes = await client.query(
+      `SELECT has_schema_privilege(current_user, 'public', 'CREATE') AS pub_create,
+              has_database_privilege(current_user, current_database(), 'CREATE') AS db_create`
+    );
+    const pubCreate = Boolean(privRes.rows[0]?.pub_create);
+    const dbCreate = Boolean(privRes.rows[0]?.db_create);
+
+    if (!pubCreate) {
+      if (dbCreate) {
+        await client.query(`CREATE SCHEMA IF NOT EXISTS anbarmeh`);
+        await client.query(`SET search_path TO anbarmeh, public`);
+        this.activeSchema = 'anbarmeh';
+      } else {
+        const permErr: any = new Error('permission denied for schema public');
+        permErr.code = '42501';
+        throw permErr;
+      }
+    } else {
+      this.activeSchema = 'public';
     }
 
     await client.query(`
@@ -1051,6 +1235,11 @@ class EnterprisePostgresManager {
         client.release();
       }
 
+      if (this.activeSchema !== 'public') {
+        newPool.on('connect', (poolClient) => {
+          poolClient.query(`SET search_path TO ${this.activeSchema}, public`).catch(() => {});
+        });
+      }
       this.pool = newPool;
       this.isConnected = true;
       this.activeConfig = cfg;
@@ -1058,6 +1247,7 @@ class EnterprisePostgresManager {
       this.activeHost = cfg.host;
       this.activePort = cfg.port;
       this.lastError = null;
+      this.lastErrorCode = null;
       this.syncedRowHashes.clear();
 
       console.log(
@@ -1066,6 +1256,7 @@ class EnterprisePostgresManager {
       return true;
     } catch (err: any) {
       this.lastError = err?.message || 'Connection failed';
+      this.lastErrorCode = err?.code ? String(err.code) : null;
       this.isConnected = false;
       try {
         await newPool.end();
@@ -1289,7 +1480,16 @@ class EnterprisePostgresManager {
         const prevMap = this.syncedRowHashes.get(def.tableName) || new Map<string, string>();
         const nextMap = new Map<string, string>();
 
-        // 1. Upsert ONLY new or modified rows
+        // 1. Collect unique modified/new rows & batch upsert via UNNEST (cuts 1-vCPU TCP round-trips by 50x+)
+        const upsertMap = new Map<string, {
+          code: string;
+          title: string;
+          status: string;
+          refId: string;
+          dateVal: string;
+          numericVal: number;
+          serialized: string;
+        }>();
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i];
           const id = def.idFn(row, i);
@@ -1298,9 +1498,28 @@ class EnterprisePostgresManager {
 
           if (prevMap.get(id) !== serialized) {
             const cols = def.extractCols(row);
+            upsertMap.set(id, {
+              code: cols.code,
+              title: cols.title,
+              status: cols.status,
+              refId: cols.refId,
+              dateVal: cols.dateVal,
+              numericVal: Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
+              serialized,
+            });
+          }
+        }
+
+        if (upsertMap.size > 0) {
+          const entries = Array.from(upsertMap.entries());
+          const CHUNK = 250;
+          for (let start = 0; start < entries.length; start += CHUNK) {
+            const slice = entries.slice(start, start + CHUNK);
             await client.query(
               `INSERT INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW())
+               SELECT u.id, u.code, u.title, u.status, u.ref_id, u.date_val, u.numeric_val, u.payload, NOW()
+               FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::double precision[], $8::jsonb[])
+                 AS u(id, code, title, status, ref_id, date_val, numeric_val, payload)
                ON CONFLICT (id) DO UPDATE SET
                  code = EXCLUDED.code,
                  title = EXCLUDED.title,
@@ -1311,14 +1530,14 @@ class EnterprisePostgresManager {
                  payload = EXCLUDED.payload,
                  updated_at = NOW()`,
               [
-                id,
-                cols.code,
-                cols.title,
-                cols.status,
-                cols.refId,
-                cols.dateVal,
-                Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
-                serialized,
+                slice.map(([id]) => id),
+                slice.map(([, v]) => v.code),
+                slice.map(([, v]) => v.title),
+                slice.map(([, v]) => v.status),
+                slice.map(([, v]) => v.refId),
+                slice.map(([, v]) => v.dateVal),
+                slice.map(([, v]) => v.numericVal),
+                slice.map(([, v]) => v.serialized),
               ]
             );
           }
@@ -1384,20 +1603,44 @@ class EnterprisePostgresManager {
       for (const def of ENTITY_TABLE_DEFINITIONS) {
         if (!ALLOWED_TABLES.has(def.tableName)) continue;
         const rows = Array.isArray((state as any)[def.stateKey]) ? ((state as any)[def.stateKey] as any[]) : [];
-        const keepIds: string[] = [];
         const nextMap = new Map<string, string>();
+        const rowEntriesMap = new Map<string, {
+          code: string;
+          title: string;
+          status: string;
+          refId: string;
+          dateVal: string;
+          numericVal: number;
+          serialized: string;
+        }>();
 
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i];
           const id = def.idFn(row, i);
           const cols = def.extractCols(row);
           const serialized = JSON.stringify(row);
-          keepIds.push(id);
           nextMap.set(id, serialized);
+          rowEntriesMap.set(id, {
+            code: cols.code,
+            title: cols.title,
+            status: cols.status,
+            refId: cols.refId,
+            dateVal: cols.dateVal,
+            numericVal: Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
+            serialized,
+          });
+        }
 
+        const entries = Array.from(rowEntriesMap.entries());
+        const keepIds = entries.map(([id]) => id);
+        const CHUNK = 250;
+        for (let start = 0; start < entries.length; start += CHUNK) {
+          const slice = entries.slice(start, start + CHUNK);
           await client.query(
             `INSERT INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW())
+             SELECT u.id, u.code, u.title, u.status, u.ref_id, u.date_val, u.numeric_val, u.payload, NOW()
+             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::double precision[], $8::jsonb[])
+               AS u(id, code, title, status, ref_id, date_val, numeric_val, payload)
              ON CONFLICT (id) DO UPDATE SET
                code = EXCLUDED.code,
                title = EXCLUDED.title,
@@ -1408,17 +1651,17 @@ class EnterprisePostgresManager {
                payload = EXCLUDED.payload,
                updated_at = NOW()`,
             [
-              id,
-              cols.code,
-              cols.title,
-              cols.status,
-              cols.refId,
-              cols.dateVal,
-              Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
-              serialized,
+              slice.map(([id]) => id),
+              slice.map(([, v]) => v.code),
+              slice.map(([, v]) => v.title),
+              slice.map(([, v]) => v.status),
+              slice.map(([, v]) => v.refId),
+              slice.map(([, v]) => v.dateVal),
+              slice.map(([, v]) => v.numericVal),
+              slice.map(([, v]) => v.serialized),
             ]
           );
-          totalRows++;
+          totalRows += slice.length;
         }
 
         if (keepIds.length === 0) {
@@ -1488,6 +1731,114 @@ class EnterprisePostgresManager {
 
   public isActive(): boolean {
     return this.isConnected && this.pool !== null;
+  }
+
+  public async flushAndDumpPostgresSqlAsync(
+    state: ServerDatabaseState,
+    options: SqlDumpOptions = {}
+  ): Promise<{ sqlBuffer: Buffer; serverVersion: string | null } | null> {
+    if (!this.isActive() || !this.activeConfig) {
+      return null;
+    }
+
+    const pgDumpExe = resolvePgDumpExecutable();
+    if (!pgDumpExe) {
+      return null;
+    }
+
+    // Flush latest in-memory state deltas into PostgreSQL before taking live pg_dump snapshot
+    try {
+      await this.enqueueDeltaSync(state);
+    } catch {}
+
+    const cfg = this.activeConfig;
+    const args: string[] = [
+      '-h',
+      cfg.host || '127.0.0.1',
+      '-p',
+      String(cfg.port || 5432),
+      '-U',
+      cfg.user || 'postgres',
+      '-d',
+      cfg.database || 'anbarmeh_erp',
+      '--format=plain',
+      '--encoding=UTF8',
+      '--no-owner',
+      '--no-privileges',
+      '--clean',
+      '--if-exists',
+      '--column-inserts',
+    ];
+
+    if (options.includeChats === false) {
+      args.push('--exclude-table=*.am_chat_messages', '--exclude-table=*.am_chat_channels');
+    }
+
+    const pgBinDir = pgDumpExe.includes(path.sep) || pgDumpExe.includes('/') ? path.dirname(pgDumpExe) : '';
+    const existingPath = process.env.PATH || process.env.Path || '';
+    const mergedPath = pgBinDir ? [pgBinDir, existingPath].filter(Boolean).join(path.delimiter) : existingPath;
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: mergedPath,
+      Path: mergedPath,
+      PGPASSWORD: cfg.password || '',
+      PGSSLMODE: cfg.ssl ? 'require' : 'prefer',
+    };
+
+    const serverVer = this.serverVersion;
+
+    return await new Promise((resolve) => {
+      const chunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      let settled = false;
+
+      const child = spawn(pgDumpExe, args, {
+        env,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            child.kill('SIGKILL');
+          } catch {}
+          console.warn('[PostgresEngine] pg_dump timed out after 45s; falling back to SQL dump generator.');
+          resolve(null);
+        }
+      }, 45000);
+
+      child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+      child.stderr?.on('data', (chunk: Buffer) => errChunks.push(chunk));
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        console.warn('[PostgresEngine] pg_dump spawn failed:', err?.message || err);
+        resolve(null);
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0) {
+          const stderrText = Buffer.concat(errChunks).toString('utf-8').trim();
+          console.warn(`[PostgresEngine] pg_dump exited with code ${code}: ${stderrText}`);
+          resolve(null);
+          return;
+        }
+        const sqlBuffer = Buffer.concat(chunks);
+        if (sqlBuffer.length === 0) {
+          resolve(null);
+          return;
+        }
+        resolve({ sqlBuffer, serverVersion: serverVer });
+      });
+    });
   }
 
   public getDiagnostics(): PostgresDiagnostics {

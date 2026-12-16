@@ -183,9 +183,6 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         return '';
       }
     })();
-    if (isValidRealLanIp(savedCustomIp)) {
-      discoveredIps.push(savedCustomIp);
-    }
 
     // 1. Query Tauri Native Rust Commands (if available)
     const winAny = window as any;
@@ -237,6 +234,14 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
                 discoveredIps.push(ip);
               }
             }
+          }
+
+          // Prefer user's saved IP ONLY if it is an active IP on this server
+          if (isValidRealLanIp(savedCustomIp) && discoveredIps.includes(savedCustomIp)) {
+            discoveredIps.splice(discoveredIps.indexOf(savedCustomIp), 1);
+            discoveredIps.unshift(savedCustomIp);
+          } else if (discoveredIps.length === 0 && isValidRealLanIp(savedCustomIp)) {
+            discoveredIps.push(savedCustomIp);
           }
 
           const effectivePort = Number(data.configuredPort || data.activePort || localStorage.getItem('electro_stock_db_v1_server_port') || 3000);
@@ -316,7 +321,7 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
       shareUrls: finalLanIps.map(ip => `http://${ip}:${portNum}`),
       primaryShareUrl: `http://${primaryIp}:${portNum}`,
       isLicenseActivated: isVerifiedLocal,
-      firewallCommand: `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${portNum})" dir=in action=allow protocol=TCP localport=${portNum}`
+      firewallCommand: `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${portNum})" dir=in action=allow protocol=TCP localport=${portNum} profile=any`
     });
     setServerPortInput(String(portNum));
     setSelectedServerIp(primaryIp);
@@ -474,9 +479,10 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
     }
   };
 
-  const checkSinglePortAttempt = async (port: number, lanIp: string): Promise<{ localOk: boolean; lanOk: boolean }> => {
+  const checkSinglePortAttempt = async (port: number, lanIp: string): Promise<{ localOk: boolean; lanOk: boolean; serverDiag?: any }> => {
     let localOk = false;
     let lanOk = false;
+    let serverDiag: any = null;
 
     const winAny = window as any;
     if (winAny.__TAURI__?.invoke) {
@@ -492,10 +498,22 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
       } catch {}
     }
 
+    const serverDiagPromise = callLocalServerApi(
+      '/api/system/test-port-reachability',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port, lanIp: isValidRealLanIp(lanIp) ? lanIp : '' })
+      },
+      [port, nodeInfo?.activePort, nodeInfo?.configuredPort]
+    )
+      .then(async (r) => (r && r.ok ? await r.json().catch(() => null) : null))
+      .catch(() => null);
+
     if (!localOk) {
       try {
         const c1 = new AbortController();
-        const t1 = setTimeout(() => c1.abort(), 1600);
+        const t1 = setTimeout(() => c1.abort(), 2400);
         const r1 = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: c1.signal });
         clearTimeout(t1);
         if (r1.ok) localOk = true;
@@ -505,21 +523,27 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
     if (!lanOk && isValidRealLanIp(lanIp)) {
       try {
         const c2 = new AbortController();
-        const t2 = setTimeout(() => c2.abort(), 1800);
+        const t2 = setTimeout(() => c2.abort(), 2800);
         const r2 = await fetch(`http://${lanIp}:${port}/api/health`, { signal: c2.signal });
         clearTimeout(t2);
         if (r2.ok) lanOk = true;
       } catch {}
     }
 
-    return { localOk, lanOk };
+    serverDiag = await serverDiagPromise;
+    if (serverDiag?.success) {
+      localOk = localOk || Boolean(serverDiag.localOk);
+      lanOk = lanOk || Boolean(serverDiag.lanSocketOk);
+    }
+
+    return { localOk, lanOk, serverDiag };
   };
 
   const testLocalAndLanPort = async (port: number, lanIp: string) => {
     setTestingPort(true);
     setPortTestResult(null);
 
-    let { localOk, lanOk } = await checkSinglePortAttempt(port, lanIp);
+    let { localOk, lanOk, serverDiag } = await checkSinglePortAttempt(port, lanIp);
 
     // Self-heal if port is not yet bound (e.g. cold starting or needs dynamic secondary port binding)
     if (!localOk) {
@@ -544,29 +568,58 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         const res = await checkSinglePortAttempt(port, lanIp);
         localOk = res.localOk;
         lanOk = res.lanOk;
+        serverDiag = res.serverDiag || serverDiag;
       }
     }
 
-    if (localOk && lanOk) {
-      setPortTestResult({
-        status: 'ok',
-        localOk: true,
-        lanOk: true,
-        message: `✓ تست موفق: پورت ${port} و آدرس ${lanIp}:${port} کاملاً فعال و آماده اتصال موبایل‌ها و کامپیوترها در شبکه محلی است.`
-      });
-    } else if (localOk && !lanOk) {
-      setPortTestResult({
-        status: 'firewall_blocked',
-        localOk: true,
-        lanOk: false,
-        message: `⚠️ پروسه سرور روی پورت ${port} فعال است اما فایروال ویندوز یا نوع شبکه، ارتباط از آدرس ${lanIp} را مسدود کرده است. روی دکمه «⚡ باز کردن فایروال (UAC)» کلیک کنید و در ویندوز Yes را بزنید.`
-      });
-    } else {
+    const fw = serverDiag?.firewall;
+    const hasExplicitBlock = Boolean(fw?.checked && fw?.hasBlockingRule);
+    const missingFwAllow = Boolean(fw?.checked && fw?.firewallEnabled && !fw?.hasAllowRule);
+    const wrongServerIp = serverDiag?.isIpOnServer === false && Array.isArray(serverDiag?.detectedIps) && serverDiag.detectedIps.length > 0;
+
+    if (!localOk) {
       setPortTestResult({
         status: 'failed',
         localOk: false,
         lanOk: false,
         message: `پورت ${port} هنوز به درخواست‌ها پاسخ نمی‌دهد. لطفاً چند لحظه صبر کرده یا دکمه «ذخیره و اشتراک پورت» را مجدداً بزنید.`
+      });
+    } else if (wrongServerIp) {
+      setPortTestResult({
+        status: 'firewall_blocked',
+        localOk: true,
+        lanOk: false,
+        message: `⚠️ آدرس ${lanIp} روی کارت شبکه فعلی سرور وجود ندارد! آدرس واقعی سرور: ${serverDiag.detectedIps.join(' یا ')} — لطفاً IP صحیح را از لیست بالا انتخاب و ذخیره کنید.`
+      });
+    } else if (hasExplicitBlock) {
+      const blockList = Array.isArray(fw.blockingRuleNames) && fw.blockingRuleNames.length > 0 ? ` (${fw.blockingRuleNames.join('، ')})` : '';
+      setPortTestResult({
+        status: 'firewall_blocked',
+        localOk: true,
+        lanOk: false,
+        message: `⚠️ یک قانون مسدودکننده (Block) در فایروال ویندوز${blockList} وجود دارد که با وجود قانون Allow مانع اتصال شبکه می‌شود. روی دکمه «رفع فوری مسدودی» کلیک کنید تا قانون مسدودکننده حذف شود.`
+      });
+    } else if (missingFwAllow) {
+      const profs = Array.isArray(fw.activeProfiles) && fw.activeProfiles.length > 0 ? fw.activeProfiles.join('/') : 'Public/Private';
+      setPortTestResult({
+        status: 'firewall_blocked',
+        localOk: true,
+        lanOk: false,
+        message: `⚠️ پروسه سرور روی پورت ${port} فعال است اما در فایروال ویندوز (پروفایل ${profs}) قانون مجازسازی ثبت نشده است. روی «⚡ باز کردن فایروال (UAC)» کلیک کنید.`
+      });
+    } else if (localOk && lanOk) {
+      setPortTestResult({
+        status: 'ok',
+        localOk: true,
+        lanOk: true,
+        message: `✓ تست موفق: پورت ${port} و آدرس ${lanIp}:${port} کاملاً فعال، در فایروال ویندوز مجاز و آماده اتصال موبایل‌ها و کامپیوترها در شبکه محلی است.`
+      });
+    } else {
+      setPortTestResult({
+        status: 'firewall_blocked',
+        localOk: true,
+        lanOk: false,
+        message: `⚠️ پروسه سرور روی پورت ${port} فعال است اما فایروال ویندوز یا نوع شبکه، ارتباط از آدرس ${lanIp} را مسدود کرده است. روی دکمه «⚡ باز کردن فایروال (UAC)» کلیک کنید و در ویندوز Yes را بزنید.`
       });
     }
     setTestingPort(false);
@@ -637,8 +690,8 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         await winAny.__TAURI__.invoke('save_and_apply_server_port', { port: portNum, lanIp: cleanIp }).catch(() => {});
       }
 
-      // 3. Trigger server-side firewall opener as well
-      callLocalServerApi(
+      // 3. Trigger server-side firewall opener and wait before running reachability verification
+      await callLocalServerApi(
         '/api/system/open-firewall',
         {
           method: 'POST',
@@ -666,7 +719,7 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         lanIps: Array.from(new Set([cleanIp, ...(prev.lanIps || []).filter(isValidRealLanIp)])),
         primaryShareUrl: newShareUrl,
         shareUrls: [`http://${cleanIp}:${portNum}`],
-        firewallCommand: `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${portNum})" dir=in action=allow protocol=TCP localport=${portNum}`
+        firewallCommand: `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${portNum})" dir=in action=allow protocol=TCP localport=${portNum} profile=any`
       } : prev);
 
       setServerStatusMsg({
@@ -781,12 +834,13 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
       if (handledByTauri || (res && res.ok)) {
         setServerStatusMsg({
           type: 'success',
-          message: `دستور بازگشایی پورت ${portNum} و 3000 در فایروال ویندوز صادر شد. در صورت مشاهده پنجره تایید UAC ویندوز، گزینه Yes را بزنید تا مسدودی شبکه رفع شود.`
+          message: data?.message || `دستور بازگشایی پورت ${portNum} در فایروال ویندوز صادر شد.`
         });
+        await testLocalAndLanPort(portNum, effectiveLanIp);
       } else {
         setServerStatusMsg({
           type: 'info',
-          message: data?.manualCommand || 'برای باز کردن پورت در فایروال، دستور را در CMD به صورت Run as Administrator اجرا کنید.'
+          message: data?.error || data?.manualCommand || 'برای باز کردن پورت در فایروال، دستور را در CMD به صورت Run as Administrator اجرا کنید.'
         });
       }
     } catch {

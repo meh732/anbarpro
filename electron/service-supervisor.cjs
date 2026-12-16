@@ -13,6 +13,7 @@ const path = require('path');
 const http = require('http');
 const net = require('net');
 const crypto = require('crypto');
+const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
 
 let activePort = 3000;
@@ -24,6 +25,8 @@ let embeddedPgDataDir = null;
 let supervisorPidFile = null;
 let supervisorLogFile = null;
 let supervisorStateFile = null;
+let lastWrittenStateKey = '';
+let lastStateWriteMs = 0;
 
 function appendSupervisorLog(level, msg) {
   const line = `[${new Date().toISOString()}] [${level}] ${msg}\n`;
@@ -149,6 +152,18 @@ function acquireSupervisorLock(dataDir) {
 function writeSupervisorState(extra = {}) {
   if (!supervisorStateFile) return;
   try {
+    const coreKey = JSON.stringify({
+      pid: process.pid,
+      activePort,
+      activePgPort,
+      childPid: serverProcess?.pid || null,
+      extra,
+    });
+    const now = Date.now();
+    // Skip redundant disk writes every 30s if supervisor state hasn't changed (refreshes at least every 5 min)
+    if (coreKey === lastWrittenStateKey && now - lastStateWriteMs < 5 * 60 * 1000) {
+      return;
+    }
     const payload = {
       pid: process.pid,
       mode: 'windows-boot-supervisor',
@@ -160,6 +175,8 @@ function writeSupervisorState(extra = {}) {
       ...extra,
     };
     fs.writeFileSync(supervisorStateFile, JSON.stringify(payload, null, 2), 'utf-8');
+    lastWrittenStateKey = coreKey;
+    lastStateWriteMs = now;
   } catch {}
 }
 
@@ -167,7 +184,7 @@ function resolveConfiguredPort(dataDir) {
   try {
     const cfgPath = path.join(dataDir, 'server_node_config.json');
     if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, ''));
       const p = Number(parsed?.configuredPort);
       if (!isNaN(p) && p >= 1024 && p <= 65535 && p !== 5432 && p !== 5439) {
         return p;
@@ -182,7 +199,7 @@ function persistConfiguredPort(dataDir, newPort) {
     const cfgPath = path.join(dataDir, 'server_node_config.json');
     let existing = {};
     if (fs.existsSync(cfgPath)) {
-      existing = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
+      existing = JSON.parse(fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, '')) || {};
     }
     existing.configuredPort = newPort;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -379,7 +396,7 @@ async function ensureEmbeddedPostgresReady(dataDir) {
   let existingCfg = null;
   if (fs.existsSync(pgConfigFile)) {
     try {
-      existingCfg = JSON.parse(fs.readFileSync(pgConfigFile, 'utf-8'));
+      existingCfg = JSON.parse(fs.readFileSync(pgConfigFile, 'utf-8').replace(/^\uFEFF/, ''));
     } catch {}
   }
 
@@ -404,6 +421,22 @@ async function ensureEmbeddedPostgresReady(dataDir) {
       } catch {}
     }
     fs.mkdirSync(pgDataDir, { recursive: true });
+    if (process.platform === 'win32') {
+      try {
+        execFileSync(
+          'icacls',
+          [
+            pgDataDir,
+            '/grant', '*S-1-5-18:(OI)(CI)F',
+            '/grant', '*S-1-5-32-544:(OI)(CI)F',
+            '/grant', '*S-1-5-32-545:(OI)(CI)F',
+            '/grant', '*S-1-5-11:(OI)(CI)F',
+            '/T', '/C', '/Q',
+          ],
+          { windowsHide: true, timeout: 10000, stdio: 'ignore' }
+        );
+      } catch {}
+    }
     pgPort = await pickAvailablePostgresPort(5439);
 
     const tmpPwFile = path.join(dataDir, `.pginit_${Date.now()}.tmp`);
@@ -431,22 +464,36 @@ async function ensureEmbeddedPostgresReady(dataDir) {
       } catch {}
     }
 
+    const cpuCount = Math.max(1, os.cpus()?.length || 1);
+    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+    const pgSharedBuffers = totalMemMb <= 4096 ? '128MB' : totalMemMb <= 8192 ? '256MB' : '512MB';
+    const pgEffectiveCache = totalMemMb <= 4096 ? '512MB' : totalMemMb <= 8192 ? '1GB' : '2GB';
+    const isLowCoreServer = cpuCount <= 2;
+
     const confPath = path.join(pgDataDir, 'postgresql.conf');
     const hardenedConf = [
       '',
-      '# AnbarMeh Enterprise Security Hardening — STRICT LOOPBACK ISOLATION & 500-USER WIN SERVER TUNING',
+      '# AnbarMeh Enterprise Security Hardening — LOOPBACK ISOLATION & 1-vCPU / 500-USER TUNING',
       "listen_addresses = '127.0.0.1'",
       `port = ${pgPort}`,
       'max_connections = 200',
-      'shared_buffers = 512MB',
-      'effective_cache_size = 2GB',
+      `shared_buffers = ${pgSharedBuffers}`,
+      `effective_cache_size = ${pgEffectiveCache}`,
       'work_mem = 4MB',
       'maintenance_work_mem = 64MB',
+      `max_worker_processes = ${isLowCoreServer ? 2 : 4}`,
+      `max_parallel_workers = ${isLowCoreServer ? 0 : 2}`,
+      `max_parallel_workers_per_gather = ${isLowCoreServer ? 0 : 1}`,
+      `autovacuum_max_workers = ${isLowCoreServer ? 1 : 2}`,
+      'autovacuum_naptime = 60s',
       'checkpoint_timeout = 15min',
+      'checkpoint_completion_target = 0.9',
       'max_wal_size = 1GB',
       'wal_level = minimal',
+      'wal_compression = pglz',
       'max_wal_senders = 0',
       'synchronous_commit = on',
+      'commit_delay = 5000',
       'logging_collector = off',
       "password_encryption = 'scram-sha-256'",
       '',
@@ -463,16 +510,36 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     fs.writeFileSync(hbaPath, hardenedHba, 'utf-8');
   } else {
     pgPort = pgPort || 5439;
-    // Upgrade legacy 60/120-connection & 64MB/256MB buffer configs safely for 500+ concurrent users
+    // Upgrade legacy 60/120-connection & 64MB/256MB buffer configs safely + tune for 1-vCPU servers
     try {
+      const cpuCount = Math.max(1, os.cpus()?.length || 1);
+      const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+      const pgSharedBuffers = totalMemMb <= 4096 ? '128MB' : totalMemMb <= 8192 ? '256MB' : '512MB';
+      const pgEffectiveCache = totalMemMb <= 4096 ? '512MB' : totalMemMb <= 8192 ? '1GB' : '2GB';
+      const isLowCoreServer = cpuCount <= 2;
+
       const confPath = path.join(pgDataDir, 'postgresql.conf');
       if (fs.existsSync(confPath)) {
         const rawConf = fs.readFileSync(confPath, 'utf-8');
         let nextConf = rawConf
           .replace(/^\s*max_connections\s*=\s*(?:60|120)\b/gm, 'max_connections = 200')
-          .replace(/^\s*shared_buffers\s*=\s*(?:64MB|256MB)\b/gm, 'shared_buffers = 512MB')
-          .replace(/^\s*effective_cache_size\s*=\s*(?:192MB|1GB)\b/gm, 'effective_cache_size = 2GB')
+          .replace(/^\s*shared_buffers\s*=\s*(?:64MB|256MB|512MB)\b/gm, `shared_buffers = ${pgSharedBuffers}`)
+          .replace(/^\s*effective_cache_size\s*=\s*(?:192MB|1GB|2GB)\b/gm, `effective_cache_size = ${pgEffectiveCache}`)
           .replace(/^\s*maintenance_work_mem\s*=\s*32MB\b/gm, 'maintenance_work_mem = 64MB');
+
+        if (isLowCoreServer && !/^\s*max_parallel_workers_per_gather\s*=/m.test(nextConf)) {
+          nextConf += [
+            '',
+            '# 1-vCPU Low-Contention PostgreSQL Tuning',
+            'max_worker_processes = 2',
+            'max_parallel_workers = 0',
+            'max_parallel_workers_per_gather = 0',
+            'autovacuum_max_workers = 1',
+            'checkpoint_completion_target = 0.9',
+            'wal_compression = pglz',
+            '',
+          ].join('\n');
+        }
         if (nextConf !== rawConf) {
           fs.writeFileSync(confPath, nextConf, 'utf-8');
         }
@@ -687,17 +754,23 @@ async function startCentralServer(dataDir) {
     return false;
   }
 
+  const cpuCount = Math.max(1, os.cpus()?.length || 1);
+  const uvPoolSize = String(Math.min(16, Math.max(4, cpuCount * 2)));
+  const childEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_ENV: 'production',
+    UV_THREADPOOL_SIZE: uvPoolSize,
+    PORT: String(activePort),
+    DATA_DIR: dataDir,
+    ...(embeddedPgBinDir ? { ANBARMEH_PG_BIN_DIR: embeddedPgBinDir } : {}),
+  };
+  delete childEnv.NODE_OPTIONS;
+
   let earlyExitCode = null;
   const spawnedProc = spawn(process.execPath, [serverPath], {
     cwd: resolved.isOverride ? path.dirname(resolveBundledServerPath()) : path.dirname(path.dirname(serverPath)),
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      NODE_ENV: 'production',
-      UV_THREADPOOL_SIZE: '16',
-      PORT: String(activePort),
-      DATA_DIR: dataDir,
-    },
+    env: childEnv,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -779,6 +852,16 @@ async function isEmbeddedPostgresHealthyFast(dataDir) {
 
 async function main() {
   const dataDir = resolveAppDataDir();
+  const isPgInitOnly = process.argv.includes('--init-pg-only');
+  if (isPgInitOnly) {
+    supervisorLogFile = path.join(dataDir, 'supervisor.log');
+    appendSupervisorLog('INFO', `Installer pre-provisioning Embedded PostgreSQL 16 in: ${dataDir}`);
+    const pgReady = await ensureEmbeddedPostgresReady(dataDir);
+    appendSupervisorLog(pgReady ? 'INFO' : 'WARN', `Installer PostgreSQL pre-provisioning finished (ready=${pgReady})`);
+    process.exit(pgReady ? 0 : 1);
+    return;
+  }
+
   acquireSupervisorLock(dataDir);
   appendSupervisorLog('INFO', `AnbarMeh 24/7 Boot Supervisor started (PID ${process.pid}, DataDir: ${dataDir})`);
 

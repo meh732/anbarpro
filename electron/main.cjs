@@ -4,6 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const net = require('net');
 const crypto = require('crypto');
+const os = require('os');
 const { spawn, execFile, execFileSync } = require('child_process');
 
 let mainWindow = null;
@@ -18,23 +19,73 @@ let activePgPort = null;
 let activeDataDir = null;
 let embeddedPgBinDir = null;
 let embeddedPgDataDir = null;
+let serverStartupFinished = false;
 
 const startHiddenInTray = process.argv.includes('--background') || process.argv.includes('--tray');
 
-// Prevent Chromium D3D/SwiftShader GPU stalls on headless Windows Server 2022 & RDP sessions
-app.disableHardwareAcceleration();
+function getGuiLogFilePath() {
+  try {
+    const dir = activeDataDir || resolveAppDataDir();
+    if (dir) return path.join(dir, 'electron-gui.log');
+  } catch {}
+  try {
+    const fallbackDir = app.getPath('userData');
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    return path.join(fallbackDir, 'electron-gui.log');
+  } catch {}
+  return null;
+}
 
-// Enforce single GUI instance so duplicate windows are never spawned
+function appendGuiLog(level, message) {
+  const line = `[${new Date().toISOString()}] [${level}] ${message}\n`;
+  if (level === 'ERR') console.error(line.trim());
+  else console.log(line.trim());
+  try {
+    const logPath = getGuiLogFilePath();
+    if (!logPath) return;
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > 2 * 1024 * 1024) {
+      try {
+        const rotated = `${logPath}.old`;
+        if (fs.existsSync(rotated)) fs.unlinkSync(rotated);
+        fs.renameSync(logPath, rotated);
+      } catch {}
+    }
+    fs.appendFileSync(logPath, line, 'utf-8');
+  } catch {}
+}
+
+// Prevent Chromium GPU/Renderer sandbox failures on Windows Server 2022 / RDP / elevated Administrator tokens
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('no-sandbox');
+app.commandLine.appendSwitch('disable-gpu-sandbox');
+app.commandLine.appendSwitch('disable-gpu');
+app.commandLine.appendSwitch('disable-smooth-scrolling');
+
+process.on('uncaughtException', (err) => {
+  appendGuiLog('ERR', `uncaughtException: ${err?.stack || err}`);
+});
+process.on('unhandledRejection', (reason) => {
+  appendGuiLog('ERR', `unhandledRejection: ${reason?.stack || reason}`);
+});
+app.on('child-process-gone', (_event, details) => {
+  appendGuiLog('WARN', `child-process-gone: type=${details?.type} reason=${details?.reason} exitCode=${details?.exitCode}`);
+});
+
+// Enforce single GUI instance cleanly without flashing a splash window on duplicate launches
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
-  app.quit();
+  app.exit(0);
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
-    } else {
+    } else if (splashWindow && !splashWindow.isDestroyed() && !serverStartupFinished) {
+      if (splashWindow.isMinimized()) splashWindow.restore();
+      splashWindow.show();
+      splashWindow.focus();
+    } else if (app.isReady() && serverStartupFinished) {
       createWindow(true);
     }
   });
@@ -113,7 +164,7 @@ function resolveConfiguredPort(dataDir) {
   try {
     const cfgPath = path.join(dataDir, 'server_node_config.json');
     if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, ''));
       const p = Number(parsed?.configuredPort);
       if (!isNaN(p) && p >= 1024 && p <= 65535 && p !== 5432 && p !== 5439) {
         return p;
@@ -128,7 +179,7 @@ function persistConfiguredPort(dataDir, newPort) {
     const cfgPath = path.join(dataDir, 'server_node_config.json');
     let existing = {};
     if (fs.existsSync(cfgPath)) {
-      existing = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
+      existing = JSON.parse(fs.readFileSync(cfgPath, 'utf-8').replace(/^\uFEFF/, '')) || {};
     }
     existing.configuredPort = newPort;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -370,7 +421,7 @@ async function ensureEmbeddedPostgresReady(dataDir) {
   let existingCfg = null;
   if (fs.existsSync(pgConfigFile)) {
     try {
-      existingCfg = JSON.parse(fs.readFileSync(pgConfigFile, 'utf-8'));
+      existingCfg = JSON.parse(fs.readFileSync(pgConfigFile, 'utf-8').replace(/^\uFEFF/, ''));
     } catch {}
   }
 
@@ -395,6 +446,22 @@ async function ensureEmbeddedPostgresReady(dataDir) {
       } catch {}
     }
     fs.mkdirSync(pgDataDir, { recursive: true });
+    if (process.platform === 'win32') {
+      try {
+        execFileSync(
+          'icacls',
+          [
+            pgDataDir,
+            '/grant', '*S-1-5-18:(OI)(CI)F',
+            '/grant', '*S-1-5-32-544:(OI)(CI)F',
+            '/grant', '*S-1-5-32-545:(OI)(CI)F',
+            '/grant', '*S-1-5-11:(OI)(CI)F',
+            '/T', '/C', '/Q',
+          ],
+          { windowsHide: true, timeout: 10000, stdio: 'ignore' }
+        );
+      } catch {}
+    }
     pgPort = await pickAvailablePostgresPort(5439);
 
     const tmpPwFile = path.join(dataDir, `.pginit_${Date.now()}.tmp`);
@@ -423,22 +490,36 @@ async function ensureEmbeddedPostgresReady(dataDir) {
       } catch {}
     }
 
+    const cpuCount = Math.max(1, os.cpus()?.length || 1);
+    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+    const pgSharedBuffers = totalMemMb <= 4096 ? '128MB' : totalMemMb <= 8192 ? '256MB' : '512MB';
+    const pgEffectiveCache = totalMemMb <= 4096 ? '512MB' : totalMemMb <= 8192 ? '1GB' : '2GB';
+    const isLowCoreServer = cpuCount <= 2;
+
     const confPath = path.join(pgDataDir, 'postgresql.conf');
     const hardenedConf = [
       '',
-      '# AnbarMeh Enterprise Security Hardening — STRICT LOOPBACK ISOLATION & 500-USER WIN SERVER TUNING',
+      '# AnbarMeh Enterprise Security Hardening — LOOPBACK ISOLATION & 1-vCPU / 500-USER TUNING',
       "listen_addresses = '127.0.0.1'",
       `port = ${pgPort}`,
       'max_connections = 200',
-      'shared_buffers = 512MB',
-      'effective_cache_size = 2GB',
+      `shared_buffers = ${pgSharedBuffers}`,
+      `effective_cache_size = ${pgEffectiveCache}`,
       'work_mem = 4MB',
       'maintenance_work_mem = 64MB',
+      `max_worker_processes = ${isLowCoreServer ? 2 : 4}`,
+      `max_parallel_workers = ${isLowCoreServer ? 0 : 2}`,
+      `max_parallel_workers_per_gather = ${isLowCoreServer ? 0 : 1}`,
+      `autovacuum_max_workers = ${isLowCoreServer ? 1 : 2}`,
+      'autovacuum_naptime = 60s',
       'checkpoint_timeout = 15min',
+      'checkpoint_completion_target = 0.9',
       'max_wal_size = 1GB',
       'wal_level = minimal',
+      'wal_compression = pglz',
       'max_wal_senders = 0',
       'synchronous_commit = on',
+      'commit_delay = 5000',
       'logging_collector = off',
       "password_encryption = 'scram-sha-256'",
       '',
@@ -456,14 +537,34 @@ async function ensureEmbeddedPostgresReady(dataDir) {
   } else {
     pgPort = pgPort || 5439;
     try {
+      const cpuCount = Math.max(1, os.cpus()?.length || 1);
+      const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+      const pgSharedBuffers = totalMemMb <= 4096 ? '128MB' : totalMemMb <= 8192 ? '256MB' : '512MB';
+      const pgEffectiveCache = totalMemMb <= 4096 ? '512MB' : totalMemMb <= 8192 ? '1GB' : '2GB';
+      const isLowCoreServer = cpuCount <= 2;
+
       const confPath = path.join(pgDataDir, 'postgresql.conf');
       if (fs.existsSync(confPath)) {
         const rawConf = fs.readFileSync(confPath, 'utf-8');
         let nextConf = rawConf
           .replace(/^\s*max_connections\s*=\s*(?:60|120)\b/gm, 'max_connections = 200')
-          .replace(/^\s*shared_buffers\s*=\s*(?:64MB|256MB)\b/gm, 'shared_buffers = 512MB')
-          .replace(/^\s*effective_cache_size\s*=\s*(?:192MB|1GB)\b/gm, 'effective_cache_size = 2GB')
+          .replace(/^\s*shared_buffers\s*=\s*(?:64MB|256MB|512MB)\b/gm, `shared_buffers = ${pgSharedBuffers}`)
+          .replace(/^\s*effective_cache_size\s*=\s*(?:192MB|1GB|2GB)\b/gm, `effective_cache_size = ${pgEffectiveCache}`)
           .replace(/^\s*maintenance_work_mem\s*=\s*32MB\b/gm, 'maintenance_work_mem = 64MB');
+
+        if (isLowCoreServer && !/^\s*max_parallel_workers_per_gather\s*=/m.test(nextConf)) {
+          nextConf += [
+            '',
+            '# 1-vCPU Low-Contention PostgreSQL Tuning',
+            'max_worker_processes = 2',
+            'max_parallel_workers = 0',
+            'max_parallel_workers_per_gather = 0',
+            'autovacuum_max_workers = 1',
+            'checkpoint_completion_target = 0.9',
+            'wal_compression = pglz',
+            '',
+          ].join('\n');
+        }
         if (nextConf !== rawConf) {
           fs.writeFileSync(confPath, nextConf, 'utf-8');
         }
@@ -644,9 +745,16 @@ async function pickFreeApiPort(preferredPort) {
   return preferredPort + 1;
 }
 
-async function waitForServerReady(port, maxAttempts = 50) {
+async function waitForServerReady(port, maxAttempts = 50, dataDir = null) {
   for (let i = 0; i < maxAttempts; i++) {
     if (await checkHealth(port)) return true;
+    if (dataDir) {
+      const latestCfgPort = resolveConfiguredPort(dataDir);
+      if (latestCfgPort && latestCfgPort !== port && (await checkHealth(latestCfgPort))) {
+        activePort = latestCfgPort;
+        return true;
+      }
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   return false;
@@ -696,10 +804,10 @@ async function launchDetachedSupervisorIfAvailable(dataDir) {
   const supScript = resolveSupervisorScriptPath();
   if (!supScript) return false;
 
-  // If an external supervisor is already booting PostgreSQL/API, wait patiently (up to 45s) instead of duplicating
+  // If an external supervisor is already booting PostgreSQL/API, wait patiently instead of duplicating
   if (isExternalSupervisorRunning(dataDir)) {
     updateSplashStatus('در حال تکمیل راه‌اندازی پایگاه داده PostgreSQL 16 و هسته سرور...');
-    const ready = await waitForServerReady(activePort, 180);
+    const ready = await waitForServerReady(activePort, 90, dataDir);
     if (ready) {
       isManagedByExternalDaemon = true;
       return true;
@@ -711,7 +819,7 @@ async function launchDetachedSupervisorIfAvailable(dataDir) {
     const runTask = await runCommandAsync('schtasks', ['/Run', '/TN', 'AnbarMehEnterpriseServerDaemon'], {}, 5000);
     if (runTask.ok) {
       updateSplashStatus('در حال اتصال به سرویس ۲۴ ساعته پس‌زمینه ویندوز...');
-      const ready = await waitForServerReady(activePort, 180);
+      const ready = await waitForServerReady(activePort, 80, dataDir);
       if (ready) {
         isManagedByExternalDaemon = true;
         return true;
@@ -721,24 +829,27 @@ async function launchDetachedSupervisorIfAvailable(dataDir) {
 
   // Fallback: launch headless service-supervisor.cjs detached so it keeps PostgreSQL & API alive when GUI closes
   try {
+    const supEnv = {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_ENV: 'production',
+      DATA_DIR: dataDir,
+    };
+    delete supEnv.NODE_OPTIONS;
+
     const child = spawn(process.execPath, [supScript], {
       cwd: path.dirname(supScript),
       detached: true,
       windowsHide: true,
       stdio: 'ignore',
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: '1',
-        NODE_ENV: 'production',
-        DATA_DIR: dataDir,
-      },
+      env: supEnv,
     });
     child.unref();
     isManagedByExternalDaemon = true;
     updateSplashStatus('در حال راه‌اندازی سرویس دائمی پس‌زمینه و PostgreSQL 16...');
-    return await waitForServerReady(activePort, 180);
+    return await waitForServerReady(activePort, 80, dataDir);
   } catch (err) {
-    console.warn('[Daemon] Could not launch detached supervisor:', err?.message);
+    appendGuiLog('WARN', `Could not launch detached supervisor: ${err?.message}`);
     return false;
   }
 }
@@ -810,17 +921,23 @@ async function startCentralServer(dataDir, forceRestart = false) {
       : `در حال راه‌اندازی لایه Backend API سرور مرکزی روی پورت ${activePort}...`
   );
 
+  const cpuCount = Math.max(1, os.cpus()?.length || 1);
+  const uvPoolSize = String(Math.min(16, Math.max(4, cpuCount * 2)));
+  const childEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_ENV: 'production',
+    UV_THREADPOOL_SIZE: uvPoolSize,
+    PORT: String(activePort),
+    DATA_DIR: dataDir,
+    ...(embeddedPgBinDir ? { ANBARMEH_PG_BIN_DIR: embeddedPgBinDir } : {}),
+  };
+  delete childEnv.NODE_OPTIONS;
+
   let earlyExitCode = null;
   const spawnedProc = spawn(process.execPath, [serverPath], {
     cwd: resolved.isOverride ? path.dirname(resolveBundledServerPath()) : path.dirname(path.dirname(serverPath)),
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      NODE_ENV: 'production',
-      UV_THREADPOOL_SIZE: '16',
-      PORT: String(activePort),
-      DATA_DIR: dataDir,
-    },
+    env: childEnv,
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -858,31 +975,48 @@ async function startCentralServer(dataDir, forceRestart = false) {
 }
 
 function getAppIconPath() {
-  const candidates = [
-    path.join(__dirname, '..', 'public', 'favicon.ico'),
-    path.join(__dirname, '..', 'src-tauri', 'icons', 'icon.ico'),
-    path.join(process.resourcesPath || '', 'public', 'favicon.ico'),
-  ];
-  return candidates.find((p) => fs.existsSync(p)) || undefined;
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath || '', 'public', 'favicon.ico'),
+        path.join(path.dirname(process.execPath), 'resources', 'public', 'favicon.ico'),
+        path.join(__dirname, '..', 'public', 'favicon.ico'),
+      ]
+    : [
+        path.join(__dirname, '..', 'public', 'favicon.ico'),
+        path.join(__dirname, '..', 'src-tauri', 'icons', 'icon.ico'),
+        path.join(process.resourcesPath || '', 'public', 'favicon.ico'),
+      ];
+  return candidates.find((p) => p && fs.existsSync(p)) || undefined;
 }
 
 function createSplashWindow() {
   if (startHiddenInTray) return;
-  splashWindow = new BrowserWindow({
-    width: 520,
-    height: 360,
-    frame: false,
-    resizable: false,
-    center: true,
-    alwaysOnTop: true,
-    backgroundColor: '#020617',
-    icon: getAppIconPath(),
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-    },
-  });
-  splashWindow.loadFile(path.join(__dirname, 'server-splash.html')).catch(() => {});
+  try {
+    splashWindow = new BrowserWindow({
+      width: 520,
+      height: 360,
+      frame: false,
+      resizable: false,
+      center: true,
+      alwaysOnTop: true,
+      backgroundColor: '#020617',
+      icon: getAppIconPath(),
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: false,
+      },
+    });
+    splashWindow.webContents.on('render-process-gone', (_e, details) => {
+      appendGuiLog('WARN', `Splash renderer gone: ${details?.reason} (${details?.exitCode})`);
+    });
+    splashWindow.loadFile(path.join(__dirname, 'server-splash.html')).catch((err) => {
+      appendGuiLog('WARN', `Splash loadFile warning: ${err?.message || err}`);
+    });
+  } catch (err) {
+    appendGuiLog('WARN', `createSplashWindow error: ${err?.message || err}`);
+    splashWindow = null;
+  }
 }
 
 function refreshSystemTrayMenu() {
@@ -907,8 +1041,8 @@ function refreshSystemTrayMenu() {
     },
     {
       label: activePgPort
-        ? `PostgreSQL 16 فعال روی 127.0.0.1:${activePgPort} (۲۴ ساعته و ایزوله)`
-        : 'موتور پایگاه داده: SQLite WAL (آماده اتصال PostgreSQL)',
+        ? `PostgreSQL 16 فعال روی 127.0.0.1:${activePgPort} (موتور پیش‌فرض و ایزوله)`
+        : 'PostgreSQL 16: در حال راه‌اندازی خودکار (پشتیبان موقت SQLite WAL)',
       enabled: false,
     },
     { type: 'separator' },
@@ -947,23 +1081,66 @@ function refreshSystemTrayMenu() {
 }
 
 function createSystemTray() {
-  const iconPath = getAppIconPath();
-  const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
-  tray = new Tray(icon);
-  refreshSystemTrayMenu();
-  tray.on('double-click', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
-    } else {
-      createWindow(true);
-    }
-  });
+  try {
+    const iconPath = getAppIconPath();
+    const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+    tray = new Tray(icon);
+    refreshSystemTrayMenu();
+    tray.on('double-click', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+      } else {
+        createWindow(true);
+      }
+    });
+  } catch (err) {
+    appendGuiLog('WARN', `createSystemTray failed (non-fatal): ${err?.message || err}`);
+    tray = null;
+  }
+}
+
+function buildDiagnosticErrorDataUrl(title, message, targetUrl) {
+  const esc = (v) =>
+    String(v || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  const logFile = getGuiLogFilePath() || 'C:\\ProgramData\\AnbarMeh Enterprise Server\\data\\electron-gui.log';
+  const safeTargetAttr = esc(targetUrl);
+  const html = `<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8" /><title>${esc(title)}</title>
+<style>
+  body { font-family: 'Segoe UI', Tahoma, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+  .box { max-width: 620px; width: 90%; background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.5); }
+  h1 { font-size: 20px; color: #f87171; margin: 0 0 12px; }
+  p { font-size: 14px; line-height: 1.8; color: #cbd5e1; margin: 0 0 14px; }
+  .meta { background: #020617; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-family: Consolas, monospace; font-size: 12px; color: #38bdf8; direction: ltr; text-align: left; word-break: break-all; margin-bottom: 18px; }
+  button { background: #4f46e5; color: #fff; border: 0; border-radius: 10px; padding: 10px 20px; font-size: 14px; font-weight: bold; cursor: pointer; font-family: inherit; }
+</style></head>
+<body>
+  <div class="box">
+    <h1>${esc(title)}</h1>
+    <p>${esc(message)}</p>
+    <div class="meta">Target URL: ${safeTargetAttr}<br/>Log File: ${esc(logFile)}</div>
+    <button id="retry-btn">تلاش مجدد برای اتصال به سرور</button>
+  </div>
+  <script>
+    document.getElementById('retry-btn').addEventListener('click', function () {
+      window.location.href = ${JSON.stringify(String(targetUrl || 'http://127.0.0.1:3000'))};
+    });
+  </script>
+</body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
 function createWindow(showImmediately = !startHiddenInTray) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (showImmediately) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
     }
@@ -975,6 +1152,8 @@ function createWindow(showImmediately = !startHiddenInTray) {
     height: 860,
     minWidth: 960,
     minHeight: 620,
+    center: true,
+    backgroundColor: '#0f172a',
     title: 'AnbarMeh Enterprise Server — سرور مرکزی انبار، تولید و پروژه (PostgreSQL 16 + Backend API)',
     icon: getAppIconPath(),
     autoHideMenuBar: true,
@@ -982,19 +1161,132 @@ function createWindow(showImmediately = !startHiddenInTray) {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: true,
+      sandbox: false,
+      backgroundThrottling: false,
       preload: path.join(__dirname, 'preload.cjs'),
     },
   });
 
-  mainWindow.once('ready-to-show', () => {
-    if (splashWindow && !splashWindow.isDestroyed()) {
-      splashWindow.close();
-      splashWindow = null;
+  mainWindow.on('minimize', () => {
+    try { mainWindow?.webContents.setBackgroundThrottling(true); } catch {}
+  });
+  mainWindow.on('hide', () => {
+    try { mainWindow?.webContents.setBackgroundThrottling(true); } catch {}
+  });
+  mainWindow.on('show', () => {
+    try { mainWindow?.webContents.setBackgroundThrottling(false); } catch {}
+  });
+  mainWindow.on('restore', () => {
+    try { mainWindow?.webContents.setBackgroundThrottling(false); } catch {}
+  });
+  mainWindow.on('focus', () => {
+    try { mainWindow?.webContents.setBackgroundThrottling(false); } catch {}
+  });
+
+  let windowShownOnce = false;
+  const revealMainWindow = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (showImmediately && !windowShownOnce) {
+      windowShownOnce = true;
+      try {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        setTimeout(() => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            try { mainWindow.maximize(); } catch {}
+            try { mainWindow.focus(); } catch {}
+          }
+        }, 60);
+      } catch (err) {
+        appendGuiLog('ERR', `revealMainWindow failed: ${err?.message || err}`);
+      }
     }
-    if (showImmediately) {
-      mainWindow?.maximize();
-      mainWindow?.show();
+    if (splashWindow && !splashWindow.isDestroyed()) {
+      setTimeout(() => {
+        try {
+          if (splashWindow && !splashWindow.isDestroyed()) {
+            splashWindow.close();
+          }
+        } catch {}
+        splashWindow = null;
+      }, 180);
+    }
+  };
+
+  mainWindow.once('ready-to-show', () => {
+    appendGuiLog('INFO', 'mainWindow ready-to-show fired.');
+    revealMainWindow();
+  });
+
+  // Safety fallback: never leave mainWindow stuck invisible if ready-to-show is delayed
+  const fallbackShowTimer = setTimeout(() => {
+    if (!windowShownOnce) {
+      appendGuiLog('WARN', 'mainWindow fallback 5s show timer triggered.');
+      revealMainWindow();
+    }
+  }, 5000);
+  mainWindow.once('closed', () => clearTimeout(fallbackShowTimer));
+
+  let loadRetryCount = 0;
+  let renderCrashCount = 0;
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    const loadedUrl = mainWindow?.webContents.getURL() || '';
+    if (loadedUrl.startsWith('http://')) {
+      loadRetryCount = 0;
+      renderCrashCount = 0;
+      appendGuiLog('INFO', `mainWindow finished loading ${loadedUrl}`);
+      revealMainWindow();
+    }
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || isQuitting) return;
+    if (errorCode === -3) return; // Aborted navigation
+    appendGuiLog('WARN', `mainWindow did-fail-load (${errorCode}: ${errorDescription}) url=${validatedURL} attempt=${loadRetryCount + 1}`);
+    if (loadRetryCount < 10 && mainWindow && !mainWindow.isDestroyed()) {
+      loadRetryCount += 1;
+      const retryPort = resolveConfiguredPort(activeDataDir || resolveAppDataDir());
+      activePort = retryPort || activePort;
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
+          void mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
+        }
+      }, 1500);
+    } else if (mainWindow && !mainWindow.isDestroyed()) {
+      revealMainWindow();
+      const targetUrl = `http://127.0.0.1:${activePort}`;
+      void mainWindow.loadURL(
+        buildDiagnosticErrorDataUrl(
+          'عدم دریافت پاسخ از سرویس مرکزی انبارمه',
+          `رابط کاربری نتوانست به آدرس ${targetUrl} متصل شود (${errorDescription || errorCode}). لطفاً وضعیت سرویس را بررسی یا دکمه تلاش مجدد را بزنید.`,
+          targetUrl
+        )
+      );
+    }
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    appendGuiLog('ERR', `mainWindow render-process-gone: reason=${details?.reason} exitCode=${details?.exitCode} crashCount=${renderCrashCount + 1}`);
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+    if (renderCrashCount < 3) {
+      renderCrashCount += 1;
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed() && !isQuitting) {
+          void mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
+        }
+      }, 1200);
+    } else {
+      revealMainWindow();
+      const targetUrl = `http://127.0.0.1:${activePort}`;
+      void mainWindow.loadURL(
+        buildDiagnosticErrorDataUrl(
+          'خطا در موتور نمایشگر پنجره سرور',
+          `پردازش گرافیکی پنجره با خطا متوقف شد (${details?.reason || 'crashed'}, code ${details?.exitCode ?? 'unknown'}). سرویس وب در پس‌زمینه همچنان فعال است و فایل لاگ جهت بررسی ذخیره شد.`,
+          targetUrl
+        )
+      );
     }
   });
 
@@ -1021,7 +1313,11 @@ function createWindow(showImmediately = !startHiddenInTray) {
     activePort = latestConfiguredPort;
     refreshSystemTrayMenu();
   }
-  mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
+  const targetUrl = `http://127.0.0.1:${activePort}`;
+  appendGuiLog('INFO', `Loading mainWindow URL: ${targetUrl}`);
+  void mainWindow.loadURL(targetUrl).catch((err) => {
+    appendGuiLog('ERR', `mainWindow.loadURL initial error: ${err?.message || err}`);
+  });
 }
 
 ipcMain.handle('server:get-active-port', () => {
@@ -1137,34 +1433,57 @@ ipcMain.handle('server:launch-installer-upgrade', async (_event, rawInstallerPat
   }
 });
 
-app.whenReady().then(async () => {
-  const dataDir = resolveAppDataDir();
-  activeDataDir = dataDir;
+if (gotTheLock) {
+  app.whenReady()
+    .then(async () => {
+      const dataDir = resolveAppDataDir();
+      activeDataDir = dataDir;
+      appendGuiLog('INFO', `Electron GUI booting (packaged=${app.isPackaged}, dataDir=${dataDir}, execPath=${process.execPath})`);
 
-  if (app.isPackaged && process.platform === 'win32') {
-    // 24/7 Boot Daemon (AnbarMehEnterpriseServerDaemon) handles startup as SYSTEM;
-    // do not auto-launch heavy Chromium GUI at every Windows Server RDP login.
-    try {
-      app.setLoginItemSettings({
-        openAtLogin: false,
-        args: ['--background'],
+      if (app.isPackaged && process.platform === 'win32') {
+        // 24/7 Boot Daemon (AnbarMehEnterpriseServerDaemon) handles startup as SYSTEM;
+        // do not auto-launch heavy Chromium GUI at every Windows Server RDP login.
+        try {
+          app.setLoginItemSettings({
+            openAtLogin: false,
+            args: ['--background'],
+          });
+        } catch {}
+      }
+
+      createSplashWindow();
+      const serverStarted = await startCentralServer(dataDir);
+      appendGuiLog('INFO', `startCentralServer finished: ok=${serverStarted} port=${activePort} pgPort=${activePgPort} externalDaemon=${isManagedByExternalDaemon}`);
+      serverStartupFinished = true;
+
+      createSystemTray();
+      if (!startHiddenInTray) {
+        createWindow(true);
+      }
+
+      app.on('activate', () => {
+        if (BrowserWindow.getAllWindows().length === 0) {
+          createWindow(true);
+        } else {
+          mainWindow?.show();
+        }
       });
-    } catch {}
-  }
-
-  createSplashWindow();
-  await startCentralServer(dataDir);
-  createSystemTray();
-  createWindow(!startHiddenInTray);
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow(true);
-    } else {
-      mainWindow?.show();
-    }
-  });
-});
+    })
+    .catch((err) => {
+      serverStartupFinished = true;
+      appendGuiLog('ERR', `Fatal startup error in app.whenReady(): ${err?.stack || err}`);
+      try {
+        if (splashWindow && !splashWindow.isDestroyed()) {
+          splashWindow.close();
+        }
+      } catch {}
+      splashWindow = null;
+      dialog.showErrorBox(
+        'AnbarMeh Enterprise Server — خطای راه‌اندازی',
+        `اجرای پنجره سرور با خطا مواجه شد:\n${err?.message || err}\n\nفایل لاگ جهت بررسی:\n${getGuiLogFilePath() || ''}`
+      );
+    });
+}
 
 app.on('before-quit', () => {
   isQuitting = true;
@@ -1183,7 +1502,7 @@ app.on('before-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (isQuitting && process.platform !== 'darwin') {
+  if (isQuitting && !mainWindow && process.platform !== 'darwin') {
     app.quit();
   }
 });

@@ -373,18 +373,29 @@ export function formatCurrency(amount: number | undefined | null, currency = 'ر
  * XSS & HTML Injection Sanitizer for user input strings
  * Neutralizes scripts, javascript: pseudo protocols, and malicious event handlers
  */
+const RE_SUSPICIOUS_INPUT = /[<]|javascript:|vbscript:|data:text\/html|\bon\w+\s*=/i;
+const RE_SCRIPT_TAG = /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi;
+const RE_IFRAME_TAG = /<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi;
+const RE_EMBED_TAG = /<embed\b[^<]*(?:(?!<\/embed>)<[^<]*)*<\/embed>/gi;
+const RE_OBJECT_TAG = /<object\b[^<]*(?:(?!<\/object>)<[^<]*)*<\/object>/gi;
+const RE_EVENT_ATTR = /\bon\w+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s>]+)/gi;
+const RE_JS_URI = /javascript:/gi;
+const RE_VBS_URI = /vbscript:/gi;
+const RE_DATA_HTML = /data:text\/html/gi;
+
 export function sanitizeInputString(input: unknown): string {
   if (typeof input !== 'string') return typeof input === 'number' ? String(input) : '';
-  
+  if (!RE_SUSPICIOUS_INPUT.test(input)) return input;
+
   return input
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '') // Remove <script> tags
-    .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '') // Remove <iframe> tags
-    .replace(/<embed\b[^<]*(?:(?!<\/embed>)<[^<]*)*<\/embed>/gi, '')   // Remove <embed> tags
-    .replace(/<object\b[^<]*(?:(?!<\/object>)<[^<]*)*<\/object>/gi, '') // Remove <object> tags
-    .replace(/\bon\w+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s>]+)/gi, '')         // Remove on* event attributes (onload, onerror, etc.)
-    .replace(/javascript:/gi, 'blocked-scheme:')                        // Neutralize javascript: URI
-    .replace(/vbscript:/gi, 'blocked-scheme:')                          // Neutralize vbscript: URI
-    .replace(/data:text\/html/gi, 'blocked-data:');                     // Neutralize data:text/html
+    .replace(RE_SCRIPT_TAG, '')   // Remove <script> tags
+    .replace(RE_IFRAME_TAG, '')   // Remove <iframe> tags
+    .replace(RE_EMBED_TAG, '')    // Remove <embed> tags
+    .replace(RE_OBJECT_TAG, '')   // Remove <object> tags
+    .replace(RE_EVENT_ATTR, '')   // Remove on* event attributes (onload, onerror, etc.)
+    .replace(RE_JS_URI, 'blocked-scheme:')     // Neutralize javascript: URI
+    .replace(RE_VBS_URI, 'blocked-scheme:')    // Neutralize vbscript: URI
+    .replace(RE_DATA_HTML, 'blocked-data:');   // Neutralize data:text/html
 }
 
 /**

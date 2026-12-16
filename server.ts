@@ -11,7 +11,7 @@ import { execSync, execFileSync } from 'child_process';
 import { resolveCentralDataDir } from './src/server/dataDirResolver.ts';
 import { serverStore, getDefaultServerState, MASKED_SECRET_SENTINEL } from './src/server/serverStore.ts';
 import { sqliteEngine } from './src/server/sqliteEngine.ts';
-import { postgresEngine, generateEnterpriseSqlDump } from './src/server/postgresEngine.ts';
+import { postgresEngine, generateEnterpriseSqlDump, generateBestPostgresqlBackupAsync } from './src/server/postgresEngine.ts';
 import { windowsServiceManager } from './src/server/windowsServiceManager.ts';
 import {
   validateGitHubRepoSlug,
@@ -318,7 +318,8 @@ function loadServerNodeConfig(): ServerNodeConfig {
   try {
     if (fs.existsSync(NODE_CONFIG_FILE)) {
       cfgMtimeMs = fs.statSync(NODE_CONFIG_FILE).mtimeMs;
-      const parsed = JSON.parse(fs.readFileSync(NODE_CONFIG_FILE, 'utf-8'));
+      const rawText = fs.readFileSync(NODE_CONFIG_FILE, 'utf-8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(rawText);
       const portNum = Number(parsed.configuredPort);
       result = {
         configuredPort: !isNaN(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : null,
@@ -546,22 +547,25 @@ async function startServer() {
   await serverStore.initPostgresOnBoot();
 
   // If Embedded PostgreSQL finishes initializing shortly after API startup, auto-attach transparently
-  const pgRetryTimer = setInterval(async () => {
-    if (postgresEngine.isActive()) {
-      clearInterval(pgRetryTimer);
-      return;
-    }
-    try {
-      const cfg = postgresEngine.loadEffectiveConfig();
-      if (cfg.config && cfg.config.enabled) {
-        const connected = await serverStore.initPostgresOnBoot();
-        if (connected) {
-          clearInterval(pgRetryTimer);
-        }
+  // (Skip endless 10s retry loops on permanent permission/auth errors such as SQLSTATE 42501)
+  if (!postgresEngine.isActive() && postgresEngine.isRetryableBootError()) {
+    const pgRetryTimer = setInterval(async () => {
+      if (postgresEngine.isActive() || !postgresEngine.isRetryableBootError()) {
+        clearInterval(pgRetryTimer);
+        return;
       }
-    } catch {}
-  }, 10000);
-  pgRetryTimer.unref?.();
+      try {
+        const cfg = postgresEngine.loadEffectiveConfig();
+        if (cfg.config && cfg.config.enabled) {
+          const connected = await serverStore.initPostgresOnBoot();
+          if (connected || !postgresEngine.isRetryableBootError()) {
+            clearInterval(pgRetryTimer);
+          }
+        }
+      } catch {}
+    }, 10000);
+    pgRetryTimer.unref?.();
+  }
 
   const app = express();
   const sseClients = new Set<express.Response>();
@@ -572,17 +576,34 @@ async function startServer() {
   const savedNodeConfig = loadServerNodeConfig();
 
   // Exclusive Port Detection:
-  // 1. User-configured port saved during installation or in Settings (server_node_config.json) always takes priority
-  //    so a stale PORT=3000 env/script can never override the user's chosen port.
-  // 2. Explicit valid process.env.PORT (e.g. Linux systemd / cloud sandbox).
-  // 3. Fallback to 3000 ONLY when no port is configured anywhere.
+  // 1. Explicit CLI --port <n> / --port=<n> (e.g. `tsx server.ts --port 3000` in dev/preview harness).
+  // 2. User-configured port saved during installation or in Settings (server_node_config.json) so a stale
+  //    PORT=3000 env/script can never override the user's chosen server port on Windows/Linux.
+  // 3. Explicit valid process.env.PORT (e.g. Linux systemd / cloud sandbox).
+  // 4. Fallback to 3000 ONLY when no port is configured anywhere.
   const isValidApiPort = (p: number) => !isNaN(p) && p >= 1024 && p <= 65535 && p !== 5432 && p !== 5439;
+  const parseCliPort = (): number | null => {
+    const argv = process.argv.slice(2);
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i];
+      if (arg === '--port' || arg === '-p') {
+        const nextVal = parseInt(String(argv[i + 1] || ''), 10);
+        if (!isNaN(nextVal)) return nextVal;
+      } else if (arg.startsWith('--port=')) {
+        const val = parseInt(arg.slice('--port='.length), 10);
+        if (!isNaN(val)) return val;
+      }
+    }
+    return null;
+  };
+  const rawCliPort = parseCliPort();
+  const cliPort = rawCliPort !== null && isValidApiPort(rawCliPort) ? rawCliPort : null;
   const envPort = parseInt(String(process.env.PORT || process.env.APP_PORT || process.env.HTTP_PORT || '').trim(), 10);
   const cfgPort = savedNodeConfig.configuredPort && isValidApiPort(savedNodeConfig.configuredPort)
     ? savedNodeConfig.configuredPort
     : null;
   const validEnvPort = isValidApiPort(envPort) ? envPort : null;
-  const PORT = cfgPort || validEnvPort || 3000;
+  const PORT = cliPort || cfgPort || validEnvPort || 3000;
   let activeListeningPort = PORT;
 
   const isProductionAssetMode =
@@ -1157,21 +1178,29 @@ async function startServer() {
   activeListeningPort = PORT;
 
   // Lightweight Disk Config Watcher: check mtime every 5s before reading JSON so CPU stays ~0% idle
+  // Baseline mtime at startup prevents overriding a CLI-enforced port unless config is edited later.
   let lastNodeCfgMtimeMs = 0;
-  setInterval(() => {
-    try {
-      if (!fs.existsSync(NODE_CONFIG_FILE)) return;
-      const mtimeMs = fs.statSync(NODE_CONFIG_FILE).mtimeMs;
-      if (mtimeMs === lastNodeCfgMtimeMs) return;
-      lastNodeCfgMtimeMs = mtimeMs;
-      const cfg = loadServerNodeConfig();
-      const target = cfg.configuredPort;
-      if (target && isValidApiPort(target) && target !== activeListeningPort) {
-        console.log(`[AutoPortWatcher] Detected new configured port ${target} on disk. Switching exclusively to 0.0.0.0:${target}...`);
-        switchToExclusivePort(target, { closeOtherPortsAfterMs: 600 }).catch(() => {});
-      }
-    } catch {}
-  }, 5000);
+  try {
+    if (fs.existsSync(NODE_CONFIG_FILE)) {
+      lastNodeCfgMtimeMs = fs.statSync(NODE_CONFIG_FILE).mtimeMs;
+    }
+  } catch {}
+  if (!cliPort) {
+    setInterval(() => {
+      try {
+        if (!fs.existsSync(NODE_CONFIG_FILE)) return;
+        const mtimeMs = fs.statSync(NODE_CONFIG_FILE).mtimeMs;
+        if (mtimeMs === lastNodeCfgMtimeMs) return;
+        lastNodeCfgMtimeMs = mtimeMs;
+        const cfg = loadServerNodeConfig();
+        const target = cfg.configuredPort;
+        if (target && isValidApiPort(target) && target !== activeListeningPort) {
+          console.log(`[AutoPortWatcher] Detected new configured port ${target} on disk. Switching exclusively to 0.0.0.0:${target}...`);
+          switchToExclusivePort(target, { closeOtherPortsAfterMs: 600 }).catch(() => {});
+        }
+      } catch {}
+    }, 5000);
+  }
 
   // 1. GET /api/system/node-info - Hardware ID, LAN IPs, License status, SQLite & Background Service info
   app.get('/api/system/node-info', requireHardwareGateAccess, (req, res) => {
@@ -1399,15 +1428,19 @@ async function startServer() {
       }
       const isWin = os.platform() === 'win32';
       const exeBase = path.basename(process.execPath).toLowerCase();
+      const safeExePath = process.execPath.replace(/"/g, '').replace(/'/g, "''");
       const allowProgramCmd =
         isWin && exeBase !== 'node.exe' && fs.existsSync(process.execPath)
-          ? `netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Server App" 2>$null; netsh advfirewall firewall add rule name="AnbarMeh Enterprise Server App" dir=in action=allow program="${process.execPath.replace(/"/g, '')}" profile=any enable=yes 2>$null;`
+          ? `netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Server App" 2>$null; netsh advfirewall firewall add rule name="AnbarMeh Enterprise Server App" dir=in action=allow program="${process.execPath.replace(/"/g, '')}" profile=any enable=yes 2>$null; Remove-NetFirewallRule -DisplayName 'AnbarMeh Enterprise Server App (PS)' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName 'AnbarMeh Enterprise Server App (PS)' -Direction Inbound -Action Allow -Program '${safeExePath}' -Profile Any -Enabled True -ErrorAction SilentlyContinue;`
           : '';
 
       const script = [
-        `try { Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh Enterprise Server*' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}`,
+        `try { Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh*' -or $_.Program -eq '${safeExePath}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}`,
+        `try { Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${effectivePort}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}`,
         `Remove-NetFirewallRule -DisplayName 'AnbarMeh-TCP-${effectivePort}' -ErrorAction SilentlyContinue`,
         `New-NetFirewallRule -DisplayName 'AnbarMeh-TCP-${effectivePort}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${effectivePort} -Profile Any -Enabled True -ErrorAction SilentlyContinue`,
+        `netsh advfirewall firewall delete rule name="AnbarMeh Central Server (TCP ${effectivePort})" 2>$null`,
+        `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${effectivePort})" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any 2>$null`,
         `netsh advfirewall firewall delete rule name="AnbarMeh-TCP-${effectivePort}" 2>$null`,
         `netsh advfirewall firewall add rule name="AnbarMeh-TCP-${effectivePort}" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any 2>$null`,
         allowProgramCmd
@@ -1417,7 +1450,7 @@ async function startServer() {
 
       const b64 = Buffer.from(script, 'utf16le').toString('base64');
       const launcherCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64}' -Verb RunAs"`;
-      const manualCommand = `netsh advfirewall firewall add rule name="AnbarMeh-TCP-${effectivePort}" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any`;
+      const manualCommand = `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${effectivePort})" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any`;
 
       if (!isWin) {
         return res.json({
@@ -1443,7 +1476,7 @@ async function startServer() {
           execFileSync(
             'powershell.exe',
             ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64],
-            { timeout: 12000, windowsHide: true }
+            { timeout: 15000, windowsHide: true }
           );
           return res.json({
             success: true,
@@ -1472,7 +1505,7 @@ async function startServer() {
             '-Command',
             `Start-Process powershell.exe -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64}' -Verb RunAs`,
           ],
-          { timeout: 15000, windowsHide: true }
+          { timeout: 25000, windowsHide: true }
         );
         return res.json({
           success: true,
@@ -1492,6 +1525,122 @@ async function startServer() {
       }
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'خطا در صدور دستور فایروال' });
+    }
+  });
+
+  // 5b. POST /api/system/test-port-reachability - Real OS socket + Windows Firewall rule inspector
+  app.post('/api/system/test-port-reachability', requireAdmin, async (req, res) => {
+    try {
+      const cfg = loadServerNodeConfig();
+      const rawPort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || activeListeningPort);
+      if (!Number.isInteger(rawPort) || rawPort < 1024 || rawPort > 65535 || rawPort === 5432 || rawPort === 5439) {
+        return res.status(400).json({ success: false, error: 'شماره پورت نامعتبر است.' });
+      }
+
+      const rawLanIp = typeof req.body?.lanIp === 'string' ? req.body.lanIp.trim() : '';
+      const validLanIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(rawLanIp) ? rawLanIp : '';
+      cachedLanIps = null;
+      const detectedIps = getDetectedLanIps();
+      const isIpOnServer = validLanIp ? detectedIps.includes(validLanIp) : true;
+
+      const probeHttpHealth = (host: string, timeoutMs: number): Promise<boolean> =>
+        new Promise((resolve) => {
+          const probeReq = http.get({ host, port: rawPort, path: '/api/health', timeout: timeoutMs }, (probeRes) => {
+            probeRes.resume();
+            resolve(probeRes.statusCode === 200);
+          });
+          probeReq.on('error', () => resolve(false));
+          probeReq.on('timeout', () => {
+            probeReq.destroy();
+            resolve(false);
+          });
+        });
+
+      const [localOk, lanSocketOk] = await Promise.all([
+        probeHttpHealth('127.0.0.1', 1800),
+        validLanIp ? probeHttpHealth(validLanIp, 2500) : Promise.resolve(false),
+      ]);
+
+      const firewall: {
+        checked: boolean;
+        firewallEnabled: boolean;
+        activeProfiles: string[];
+        hasAllowRule: boolean;
+        hasBlockingRule: boolean;
+        blockingRuleNames: string[];
+        allowRuleNames: string[];
+      } = {
+        checked: false,
+        firewallEnabled: false,
+        activeProfiles: [],
+        hasAllowRule: false,
+        hasBlockingRule: false,
+        blockingRuleNames: [],
+        allowRuleNames: [],
+      };
+
+      if (os.platform() === 'win32') {
+        try {
+          const safeExe = process.execPath.replace(/'/g, "''");
+          const inspectPs = [
+            `$activeProfs = @(); try { $activeProfs = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.NetworkCategory }) } catch {}`,
+            `if ($activeProfs.Count -eq 0) { $activeProfs = @('Private','Public','Domain') }`,
+            `$fwProfiles = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)`,
+            `$fwEnabled = $false; foreach ($fp in $fwProfiles) { if ($fp.Enabled -eq $true -and ($activeProfs -contains [string]$fp.Name -or [string]$fp.Name -eq 'Public')) { $fwEnabled = $true } }`,
+            `$portRules = @(); try { $portRules = @(Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${rawPort}' -or $_.LocalPort -eq 'Any' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true -and $_.Direction -eq 'Inbound' }) } catch {}`,
+            `$appRules = @(); try { $appRules = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh*' -or $_.Program -eq '${safeExe}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true -and $_.Direction -eq 'Inbound' }) } catch {}`,
+            `$allRules = @($portRules + $appRules)`,
+            `$blocks = @($allRules | Where-Object { $_.Action -eq 'Block' } | ForEach-Object { [string]$_.DisplayName } | Select-Object -Unique)`,
+            `$allows = @($allRules | Where-Object { $_.Action -eq 'Allow' -and ($_.DisplayName -like '*AnbarMeh*' -or $_.LocalPort -eq '${rawPort}' -or $portRules.Name -contains $_.Name) } | ForEach-Object { [string]$_.DisplayName } | Select-Object -Unique)`,
+            `if ($allows.Count -eq 0) { $allows = @($portRules | Where-Object { $_.Action -eq 'Allow' } | ForEach-Object { [string]$_.DisplayName } | Select-Object -Unique) }`,
+            `[PSCustomObject]@{ firewallEnabled = $fwEnabled; activeProfiles = $activeProfs; blockingRuleNames = $blocks; allowRuleNames = $allows } | ConvertTo-Json -Compress`,
+          ].join('; ');
+          const b64Inspect = Buffer.from(inspectPs, 'utf16le').toString('base64');
+          const out = execFileSync(
+            'powershell.exe',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64Inspect],
+            { encoding: 'utf-8', timeout: 7000, windowsHide: true }
+          ).trim();
+          if (out) {
+            const parsed = JSON.parse(out.replace(/^\uFEFF/, ''));
+            const blocks = Array.isArray(parsed.blockingRuleNames)
+              ? parsed.blockingRuleNames.filter(Boolean)
+              : parsed.blockingRuleNames
+              ? [String(parsed.blockingRuleNames)]
+              : [];
+            const allows = Array.isArray(parsed.allowRuleNames)
+              ? parsed.allowRuleNames.filter(Boolean)
+              : parsed.allowRuleNames
+              ? [String(parsed.allowRuleNames)]
+              : [];
+            const profs = Array.isArray(parsed.activeProfiles)
+              ? parsed.activeProfiles.filter(Boolean)
+              : parsed.activeProfiles
+              ? [String(parsed.activeProfiles)]
+              : [];
+            firewall.checked = true;
+            firewall.firewallEnabled = Boolean(parsed.firewallEnabled);
+            firewall.activeProfiles = profs;
+            firewall.blockingRuleNames = blocks;
+            firewall.allowRuleNames = allows;
+            firewall.hasBlockingRule = blocks.length > 0;
+            firewall.hasAllowRule = allows.length > 0;
+          }
+        } catch {}
+      }
+
+      res.json({
+        success: true,
+        port: rawPort,
+        lanIp: validLanIp,
+        detectedIps,
+        isIpOnServer,
+        localOk,
+        lanSocketOk,
+        firewall,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در تست شبکه و فایروال' });
     }
   });
 
@@ -2407,8 +2556,8 @@ async function startServer() {
       const record = {
         id: `bk-msg-${Date.now()}`,
         timestamp: timeFa,
-        fileName: `messenger_backup_${nowStr.slice(0, 10)}.json`,
-        sizeKb: Math.round(JSON.stringify(state).length / 1024),
+        fileName: results.fileName || `AnbarMeh_PostgreSQL_SQL_${nowStr.slice(0, 10)}.sql.gz`,
+        sizeKb: results.sizeKb || 1,
         type: 'Manual' as const,
       };
 
@@ -2784,7 +2933,7 @@ async function startServer() {
       const normalizedDialect: 'postgresql' | 'sqlite' =
         String(dialect).toLowerCase() === 'sqlite' ? 'sqlite' : 'postgresql';
 
-      const { record, filePath, rawBytes, gzBytes } = serverStore.createOfficialBackupFile(normalizedType, {
+      const { record, filePath, rawBytes, gzBytes, engine } = await serverStore.createOfficialBackupFileAsync(normalizedType, {
         includeChats: includeChats !== false,
         includeAttachments: includeAttachments === true,
         dialect: normalizedDialect,
@@ -2792,7 +2941,11 @@ async function startServer() {
 
       res.json({
         success: true,
-        message: 'فایل پشتیبان کامل و فشرده SQL (.sql.gz) با موفقیت روی دیسک سرور ذخیره شد.',
+        engine,
+        message:
+          engine === 'pg_dump'
+            ? 'دامپ واقعی PostgreSQL (.sql.gz) با موفقیت روی دیسک سرور ذخیره شد.'
+            : 'فایل پشتیبان کامل و فشرده SQL (.sql.gz) با موفقیت روی دیسک سرور ذخیره شد.',
         backup: record,
         filePath,
         backupsDir: serverStore.getBackupsDir(),
@@ -2826,7 +2979,7 @@ async function startServer() {
   });
 
   // Direct HTTP attachment download endpoint (.sql.gz by default — authenticated)
-  app.get('/api/backups/download-file', requireAuth, (req, res) => {
+  app.get('/api/backups/download-file', requireAuth, async (req, res) => {
     try {
       const backupsDir = path.resolve(serverStore.getBackupsDir());
       const requestedFile = req.query.fileName ? path.basename(String(req.query.fileName)) : '';
@@ -2852,7 +3005,7 @@ async function startServer() {
       const dialect: 'postgresql' | 'sqlite' =
         String(req.query.dialect || 'postgresql').toLowerCase() === 'sqlite' ? 'sqlite' : 'postgresql';
 
-      const { record, gzBuffer, rawBytes, gzBytes } = serverStore.createOfficialBackupFile(type, {
+      const { record, gzBuffer, rawBytes, gzBytes } = await serverStore.createOfficialBackupFileAsync(type, {
         includeChats,
         includeAttachments,
         dialect,
@@ -2959,7 +3112,7 @@ async function startServer() {
   // =========================================================================
 
   // 1. Official Ultra-Compact Standard SQL Dump Export (authenticated)
-  app.get('/api/backups/export-sql', requireAuth, (req, res) => {
+  app.get('/api/backups/export-sql', requireAuth, async (req, res) => {
     try {
       const rawDialect = String(req.query.dialect || 'postgresql').toLowerCase();
       const dialect: 'postgresql' | 'sqlite' = rawDialect === 'sqlite' ? 'sqlite' : 'postgresql';
@@ -2968,18 +3121,47 @@ async function startServer() {
       const includeAttachments = String(req.query.includeAttachments || 'false').toLowerCase() === 'true';
 
       const state = serverStore.getState();
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
+
+      if (dialect === 'postgresql') {
+        const artifact = await generateBestPostgresqlBackupAsync(state, {
+          includeChats,
+          includeAttachments,
+        });
+        const basePrefix =
+          artifact.engine === 'pg_dump' ? 'AnbarMeh_PostgreSQL_pgdump' : 'AnbarMeh_SQL_Backup_postgresql';
+
+        if (compressed) {
+          const fileName = `${basePrefix}_${stamp}.sql.gz`;
+          res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+          res.setHeader('Content-Type', 'application/gzip');
+          res.setHeader('X-Uncompressed-Bytes', String(artifact.rawBytes));
+          res.setHeader('X-Compressed-Bytes', String(artifact.gzBytes));
+          res.setHeader('X-Backup-Engine', artifact.engine);
+          return res.send(artifact.gzBuffer);
+        }
+
+        const fileName = `${basePrefix}_${stamp}.sql`;
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+        res.setHeader('X-Backup-Engine', artifact.engine);
+        return res.send(artifact.sqlBuffer);
+      }
+
       const sqlContent = generateEnterpriseSqlDump(state, dialect, {
         includeChats,
         includeAttachments,
       });
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
 
       if (compressed) {
-        const gzBuffer = zlib.gzipSync(Buffer.from(sqlContent, 'utf-8'), { level: 9 });
+        const rawBuf = Buffer.from(sqlContent, 'utf-8');
+        const gzBuffer = await new Promise<Buffer>((resolve, reject) => {
+          zlib.gzip(rawBuf, { level: 4 }, (err, buf) => (err ? reject(err) : resolve(buf)));
+        });
         const fileName = `AnbarMeh_SQL_Backup_${dialect}_${stamp}.sql.gz`;
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
         res.setHeader('Content-Type', 'application/gzip');
-        res.setHeader('X-Uncompressed-Bytes', String(Buffer.byteLength(sqlContent, 'utf-8')));
+        res.setHeader('X-Uncompressed-Bytes', String(rawBuf.length));
         res.setHeader('X-Compressed-Bytes', String(gzBuffer.length));
         return res.send(gzBuffer);
       }
@@ -3121,7 +3303,7 @@ async function startServer() {
         const autoIntervalMs = autoHours * 60 * 60 * 1000;
         if (now - lastServerDiskAutoBackupMs >= autoIntervalMs) {
           lastServerDiskAutoBackupMs = now;
-          const { record, filePath } = serverStore.createOfficialBackupFile('Auto');
+          const { record, filePath } = await serverStore.createOfficialBackupFileAsync('Auto');
           console.log(`[AutoBackup-Disk] Created scheduled ${autoHours}h disk backup: ${record.fileName} at ${filePath}`);
         }
       }

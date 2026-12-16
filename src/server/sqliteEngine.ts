@@ -3,7 +3,7 @@ import path from 'path';
 import { createRequire } from 'module';
 import type { ServerDatabaseState } from './serverStore.ts';
 import { resolveCentralDataDir } from './dataDirResolver.ts';
-import { ENTITY_TABLE_DEFINITIONS } from './postgresEngine.ts';
+import { ENTITY_TABLE_DEFINITIONS, postgresEngine } from './postgresEngine.ts';
 
 function loadNativeSqliteModule(): any {
   try {
@@ -71,12 +71,14 @@ class EmbeddedSqliteManager {
         this.db = new sqlite.DatabaseSync(this.dbFilePath);
         this.isNativeSqliteAvailable = true;
 
-        // Configure high-concurrency WAL mode for multi-client LAN access
+        // Configure high-concurrency WAL mode & RAM page cache for low-CPU/low-IOPS VMs
         this.db.exec(`
           PRAGMA journal_mode = WAL;
           PRAGMA synchronous = NORMAL;
           PRAGMA temp_store = MEMORY;
           PRAGMA busy_timeout = 5000;
+          PRAGMA cache_size = -16000;
+          PRAGMA wal_autocheckpoint = 1000;
 
           CREATE TABLE IF NOT EXISTS system_state_snapshot (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -121,6 +123,16 @@ class EmbeddedSqliteManager {
 
   public getDbFilePath(): string {
     return this.dbFilePath;
+  }
+
+  public getStoredSnapshotVersion(): number | null {
+    if (!this.isNativeSqliteAvailable || !this.db) return null;
+    try {
+      const row = this.db.prepare('SELECT version FROM system_state_snapshot WHERE id = 1').get() as { version?: number } | undefined;
+      return typeof row?.version === 'number' ? row.version : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -187,11 +199,12 @@ class EmbeddedSqliteManager {
       if (this.relationalSyncTimer) {
         clearTimeout(this.relationalSyncTimer);
       }
+      const syncDelayMs = postgresEngine.isActive() ? 4500 : 900;
       this.relationalSyncTimer = setTimeout(() => {
         const keys = Array.from(this.pendingChangedKeys);
         this.pendingChangedKeys.clear();
         this.syncRelationalTablesIncremental(state, keys);
-      }, 600);
+      }, syncDelayMs);
 
       return true;
     } catch (err) {

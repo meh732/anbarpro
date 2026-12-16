@@ -28,7 +28,7 @@
     StrCpy $AnbarMehDataDir "$0\AnbarMeh Enterprise Server\data"
 
     ; Resolve authoritative data dir (existing pointer -> legacy APPDATA -> ProgramData)
-    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; $$ptr = Join-Path $$pd 'data_path.txt'; $$legacy = Join-Path $$env:APPDATA 'AnbarMeh Enterprise Server\data'; $$fresh = Join-Path $$pd 'data'; $$chosen = $$fresh; if (Test-Path $$ptr) { $$t = (Get-Content $$ptr -Raw).Trim(); if ($$t) { $$chosen = $$t } } elseif ((Test-Path (Join-Path $$legacy 'pgdata')) -or (Test-Path (Join-Path $$legacy 'server_database.json'))) { $$chosen = $$legacy }; [Console]::Write($$chosen)"`
+    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; $$ptr = Join-Path $$pd 'data_path.txt'; $$legacy = Join-Path $$env:APPDATA 'AnbarMeh Enterprise Server\data'; $$fresh = Join-Path $$pd 'data'; $$chosen = $$fresh; if (Test-Path $$ptr) { $$t = (Get-Content $$ptr -Raw).Trim([char]0xFEFF).Trim(); if ($$t) { $$chosen = $$t } } elseif ((Test-Path (Join-Path $$legacy 'pgdata')) -or (Test-Path (Join-Path $$legacy 'server_database.json')) -or (Test-Path (Join-Path $$legacy 'server_node_config.json'))) { $$chosen = $$legacy }; [Console]::Write($$chosen)"`
     Pop $0
     Pop $1
     ${If} $0 == 0
@@ -37,7 +37,7 @@
       ${EndIf}
     ${EndIf}
 
-    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$file = Join-Path '$AnbarMehDataDir' 'server_node_config.json'; if (Test-Path $$file) { try { $$c = Get-Content $$file -Raw | ConvertFrom-Json; if ($$c.configuredPort -ge 1024 -and $$c.configuredPort -le 65535 -and $$c.configuredPort -ne 5432 -and $$c.configuredPort -ne 5439) { [Console]::Write([string]$$c.configuredPort) } } catch {} }"`
+    nsExec::ExecToStack `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$file = Join-Path '$AnbarMehDataDir' 'server_node_config.json'; if (Test-Path $$file) { try { $$raw = ([System.IO.File]::ReadAllText($$file)).Trim([char]0xFEFF); $$c = $$raw | ConvertFrom-Json; if ($$c.configuredPort -ge 1024 -and $$c.configuredPort -le 65535 -and $$c.configuredPort -ne 5432 -and $$c.configuredPort -ne 5439) { [Console]::Write([string]$$c.configuredPort) } } catch {} }"`
     Pop $0
     Pop $1
     ${If} $0 == 0
@@ -105,16 +105,17 @@
       StrCpy $AnbarMehPort "3000"
     ${EndIf}
 
-    DetailPrint "Stopping any previous AnbarMeh 24/7 daemon and PostgreSQL before installing updates..."
+    DetailPrint "Stopping any previous AnbarMeh 24/7 daemon, API server, and PostgreSQL before installing updates..."
     nsExec::ExecToLog 'schtasks /End /TN "AnbarMehEnterpriseServerDaemon"'
-    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.CommandLine -match 'service-supervisor\.cjs|AnbarMeh Enterprise Server' } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }"`
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'AnbarMeh Enterprise Server.exe' -or $$_.CommandLine -match 'service-supervisor\.cjs|server\.cjs|AnbarMeh Enterprise Server' } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }"`
     ${If} ${FileExists} "$INSTDIR\resources\pgsql\bin\pg_ctl.exe"
       nsExec::ExecToLog `"$INSTDIR\resources\pgsql\bin\pg_ctl.exe" -D "$AnbarMehDataDir\pgdata" -m fast stop`
     ${EndIf}
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'postgres.exe' -and $$_.CommandLine -like '*AnbarMeh*' } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }"`
 
-    DetailPrint "Configuring unified machine-wide database directory ($AnbarMehDataDir) & permissions..."
-    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; New-Item -ItemType Directory -Force -Path $$pd | Out-Null; New-Item -ItemType Directory -Force -Path '$AnbarMehDataDir' | Out-Null; Set-Content -Path (Join-Path $$pd 'data_path.txt') -Value '$AnbarMehDataDir' -Encoding UTF8; $$file = Join-Path '$AnbarMehDataDir' 'server_node_config.json'; $$obj = [pscustomobject]@{}; if (Test-Path $$file) { try { $$parsed = Get-Content $$file -Raw | ConvertFrom-Json; if ($$parsed) { $$obj = $$parsed } } catch {} }; $$obj | Add-Member -NotePropertyName 'configuredPort' -NotePropertyValue ([int]$AnbarMehPort) -Force; $$obj | ConvertTo-Json -Depth 4 | Set-Content -Path $$file -Encoding UTF8"`
-    nsExec::ExecToLog `icacls "$AnbarMehDataDir" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)F" /T /C`
+    DetailPrint "Configuring unified machine-wide database directory ($AnbarMehDataDir) & permissions (BOM-free UTF-8)..."
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$utf8NoBom = [System.Text.UTF8Encoding]::new($$false); $$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; New-Item -ItemType Directory -Force -Path $$pd | Out-Null; New-Item -ItemType Directory -Force -Path '$AnbarMehDataDir' | Out-Null; [System.IO.File]::WriteAllText((Join-Path $$pd 'data_path.txt'), '$AnbarMehDataDir', $$utf8NoBom); $$file = Join-Path '$AnbarMehDataDir' 'server_node_config.json'; $$obj = [pscustomobject]@{}; if (Test-Path $$file) { try { $$raw = ([System.IO.File]::ReadAllText($$file)).Trim([char]0xFEFF); $$parsed = $$raw | ConvertFrom-Json; if ($$parsed) { $$obj = $$parsed } } catch {} }; $$obj | Add-Member -NotePropertyName 'configuredPort' -NotePropertyValue ([int]$AnbarMehPort) -Force; $$jsonOut = ($$obj | ConvertTo-Json -Depth 4); [System.IO.File]::WriteAllText($$file, $$jsonOut, $$utf8NoBom)"`
+    nsExec::ExecToLog `icacls "$AnbarMehDataDir" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)F" "*S-1-5-11:(OI)(CI)F" /T /C`
 
     DetailPrint "Adding Microsoft Defender exclusions for database & server directories (prevents 100% CPU I/O lag)..."
     nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) { Add-MpPreference -ExclusionPath '$AnbarMehDataDir','$INSTDIR' -ErrorAction SilentlyContinue } } catch {}"`
@@ -127,13 +128,17 @@
     nsExec::ExecToLog 'netsh advfirewall firewall add rule name="AnbarMeh Enterprise Server App" dir=in action=allow program="$INSTDIR\AnbarMeh Enterprise Server.exe" profile=any enable=yes'
 
     DetailPrint "Registering 24/7 Windows Boot Daemon (AnbarMehEnterpriseServerDaemon - ONSTART as SYSTEM)..."
-    nsExec::ExecToLog `schtasks /Create /F /TN "AnbarMehEnterpriseServerDaemon" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c set ELECTRON_RUN_AS_NODE=1&& \"$INSTDIR\AnbarMeh Enterprise Server.exe\" \"$INSTDIR\resources\service-supervisor.cjs\""`
+    nsExec::ExecToLog `schtasks /Create /F /TN "AnbarMehEnterpriseServerDaemon" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c set NODE_OPTIONS=&& set ELECTRON_RUN_AS_NODE=1&& \"$INSTDIR\AnbarMeh Enterprise Server.exe\" \"$INSTDIR\resources\service-supervisor.cjs\""`
     nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { $$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'AnbarMehEnterpriseServerDaemon' -Settings $$s | Out-Null } catch {}"`
 
     DetailPrint "Ensuring Microsoft Visual C++ 2015-2022 Redistributable (x64) is installed..."
     ${If} ${FileExists} "$INSTDIR\resources\vcredist\vc_redist.x64.exe"
       nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$ok = $$false; try { $$r = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue; if ($$r -and $$r.Installed -eq 1 -and (Test-Path (Join-Path $$env:SystemRoot 'System32\vcruntime140_1.dll')) -and (Test-Path (Join-Path $$env:SystemRoot 'System32\msvcp140.dll'))) { $$ok = $$true } } catch {}; if (-not $$ok) { $$p = Start-Process -FilePath '$INSTDIR\resources\vcredist\vc_redist.x64.exe' -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru; Write-Output ('vc_redist.x64.exe exit code: ' + $$p.ExitCode) } else { Write-Output 'VC++ 2015-2022 x64 already installed.' }"`
     ${EndIf}
+
+    DetailPrint "Initializing and activating Embedded PostgreSQL 16 database engine (default)..."
+    nsExec::ExecToLog `cmd.exe /c set NODE_OPTIONS=&& set ELECTRON_RUN_AS_NODE=1&& set "DATA_DIR=$AnbarMehDataDir"&& "$INSTDIR\AnbarMeh Enterprise Server.exe" "$INSTDIR\resources\service-supervisor.cjs" --init-pg-only`
+    nsExec::ExecToLog `icacls "$AnbarMehDataDir" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)F" "*S-1-5-11:(OI)(CI)F" /T /C`
 
     DetailPrint "Starting AnbarMeh 24/7 PostgreSQL + Backend API service immediately..."
     nsExec::ExecToLog 'schtasks /Run /TN "AnbarMehEnterpriseServerDaemon"'
@@ -145,11 +150,17 @@
 
 !ifdef BUILD_UNINSTALLER
   !macro customUnInstall
-    DetailPrint "Stopping AnbarMeh 24/7 Windows Boot Service (preserving database and license)..."
+    DetailPrint "Stopping AnbarMeh 24/7 Windows Boot Service, Backend API, and PostgreSQL (preserving database and license)..."
     nsExec::ExecToLog 'schtasks /End /TN "AnbarMehEnterpriseServerDaemon"'
     nsExec::ExecToLog 'schtasks /Delete /F /TN "AnbarMehEnterpriseServerDaemon"'
-    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.CommandLine -match 'service-supervisor\.cjs' } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }"`
+
+    ; Stop Embedded PostgreSQL cleanly via pg_ctl before removing application files
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; $$ptr = Join-Path $$pd 'data_path.txt'; $$dd = Join-Path $$pd 'data'; if (Test-Path $$ptr) { $$t = (Get-Content $$ptr -Raw).Trim([char]0xFEFF).Trim(); if ($$t) { $$dd = $$t } }; $$pgCtl = Join-Path '$INSTDIR' 'resources\pgsql\bin\pg_ctl.exe'; $$pgData = Join-Path $$dd 'pgdata'; if ((Test-Path $$pgCtl) -and (Test-Path $$pgData)) { try { & $$pgCtl -D $$pgData -m fast stop | Out-Null } catch {} }"`
+
+    ; Terminate ALL remaining AnbarMeh supervisor, API server, GUI, and embedded postgres processes
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'AnbarMeh Enterprise Server.exe' -or $$_.CommandLine -match 'service-supervisor\.cjs|server\.cjs|AnbarMeh Enterprise Server' -or ($$_.Name -eq 'postgres.exe' -and $$_.CommandLine -like '*AnbarMeh*') } | ForEach-Object { try { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }"`
+
     DetailPrint "Cleaning up AnbarMeh Enterprise Backend API firewall rules..."
-    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -DisplayName 'AnbarMeh Enterprise Backend API*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"`
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -DisplayName 'AnbarMeh Enterprise Backend API*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; Get-NetFirewallRule -DisplayName 'AnbarMeh Enterprise Server App' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"`
   !macroend
 !endif

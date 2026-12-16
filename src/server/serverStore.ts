@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { EventEmitter } from 'events';
 import { 
@@ -21,6 +22,8 @@ import { sqliteEngine } from './sqliteEngine.ts';
 import {
   postgresEngine,
   generateCompressedSqlBackup,
+  generateCompressedSqlBackupAsync,
+  generateBestPostgresqlBackupAsync,
   parseEnterpriseSqlDump,
   type SqlDumpOptions,
 } from './postgresEngine.ts';
@@ -293,6 +296,34 @@ class ServerStoreManager {
     }
   }
 
+  public async createSnapshotBackupAsync(reason: string = 'auto', customState?: ServerDatabaseState): Promise<string | null> {
+    this.ensureDir();
+    try {
+      const stateToDump = customState || this.state;
+      if (!stateToDump) return null;
+      const now = new Date();
+      const timeStr = now.toISOString().replace(/[:.]/g, '-');
+      const { gzBuffer, gzBytes, rawBytes, engine } = await generateBestPostgresqlBackupAsync(stateToDump, {
+        includeChats: true,
+        includeAttachments: false,
+      });
+      const filename =
+        engine === 'pg_dump'
+          ? `backup_pgdump_${reason}_${timeStr}.sql.gz`
+          : `backup_${reason}_${timeStr}.sql.gz`;
+      const targetPath = path.join(this.backupsDir, filename);
+      await fs.promises.writeFile(targetPath, gzBuffer);
+      console.log(
+        `[ServerStore] Saved async SQL snapshot backup (${engine}): ${filename} (${Math.max(1, Math.round(gzBytes / 1024))} KB compressed from ${Math.max(1, Math.round(rawBytes / 1024))} KB, Reason: ${reason})`
+      );
+      this.rotateBackups(15);
+      return targetPath;
+    } catch (err) {
+      console.error('[ServerStore] Error creating async SQL snapshot backup:', err);
+      return null;
+    }
+  }
+
   private isBackupFileName(fileName: string): boolean {
     const lower = fileName.toLowerCase();
     return lower.endsWith('.sql.gz') || lower.endsWith('.sql') || lower.endsWith('.json');
@@ -376,7 +407,10 @@ class ServerStoreManager {
             version: activeSource.version || Date.now(),
             lastUpdated: activeSource.lastUpdated || new Date().toISOString(),
           };
-          sqliteEngine.syncStateToSqlite(loadedState);
+          const storedSqliteVer = sqliteEngine.getStoredSnapshotVersion();
+          if (storedSqliteVer !== loadedState.version) {
+            sqliteEngine.syncStateToSqlite(loadedState);
+          }
           return loadedState;
         }
       } catch (err) {
@@ -487,11 +521,11 @@ class ServerStoreManager {
         `[ServerStore] Central database saved (${postgresEngine.isActive() ? 'PostgreSQL + SQLite WAL' : 'SQLite WAL + Disk'}). Version: ${stateToSave.version} (Items: ${stateToSave.items?.length || 0})`
       );
 
-      // Automatically create a disk backup snapshot every 10 minutes or when items exist
+      // Automatically create a non-blocking disk backup snapshot every 10 minutes or when items exist
       const now = Date.now();
       if (now - this.lastAutoBackupMs > 10 * 60 * 1000 && (stateToSave.items?.length || 0) > 0) {
         this.lastAutoBackupMs = now;
-        this.createSnapshotBackup('auto_sync', stateToSave);
+        setImmediate(() => { void this.createSnapshotBackupAsync('auto_sync', stateToSave); });
       }
     } catch (err) {
       console.error('[ServerStore] Error saving database to disk:', err);
@@ -530,7 +564,7 @@ class ServerStoreManager {
         const now = Date.now();
         if (now - this.lastAutoBackupMs > 10 * 60 * 1000 && (stateSnapshot.items?.length || 0) > 0) {
           this.lastAutoBackupMs = now;
-          this.createSnapshotBackup('auto_sync', stateSnapshot);
+          void this.createSnapshotBackupAsync('auto_sync', stateSnapshot);
         }
       }
     } catch (err) {
@@ -602,15 +636,16 @@ class ServerStoreManager {
       this.emitter.emit('state_change', this.state, safePartial, sourceClientId);
     }
 
-    // Debounced incremental ACID sync to disk, SQLite WAL & PostgreSQL (coalesced 800ms + non-blocking async flush)
+    // Debounced incremental ACID sync to disk, SQLite WAL & PostgreSQL (coalesced adaptively for 1-vCPU hosts)
     if (this.writeTimer) {
       clearTimeout(this.writeTimer);
     }
+    const flushDelayMs = (os.cpus()?.length || 1) <= 2 ? 1200 : 800;
     this.writeTimer = setTimeout(() => {
       const keys = Array.from(this.pendingChangedKeys);
       this.pendingChangedKeys.clear();
       void this.enqueueAsyncDiskFlush(keys);
-    }, 800);
+    }, flushDelayMs);
 
     return this.state;
   }
@@ -789,6 +824,81 @@ class ServerStoreManager {
   public getBackupsDir(): string {
     this.ensureDir();
     return this.backupsDir;
+  }
+
+  public async createOfficialBackupFileAsync(
+    type: 'Manual' | 'Auto' = 'Manual',
+    options?: SqlDumpOptions & { dialect?: 'postgresql' | 'sqlite'; customState?: ServerDatabaseState }
+  ): Promise<{
+    record: { id: string; timestamp: string; fileName: string; sizeKb: number; type: 'Manual' | 'Auto' };
+    filePath: string;
+    gzBuffer: Buffer;
+    rawBytes: number;
+    gzBytes: number;
+    engine: 'pg_dump' | 'sql_generator';
+  }> {
+    this.ensureDir();
+    const now = new Date();
+    const isoStamp = now.toISOString().replace(/[:.]/g, '-').substring(0, 19);
+    const dialect: 'postgresql' | 'sqlite' = options?.dialect === 'sqlite' ? 'sqlite' : 'postgresql';
+    const stateToExport = options?.customState || this.state;
+
+    let gzBuffer: Buffer;
+    let rawBytes: number;
+    let gzBytes: number;
+    let engine: 'pg_dump' | 'sql_generator' = 'sql_generator';
+
+    if (dialect === 'postgresql') {
+      const pgArtifact = await generateBestPostgresqlBackupAsync(stateToExport, {
+        includeChats: options?.includeChats !== false,
+        includeAttachments: options?.includeAttachments === true,
+      });
+      gzBuffer = pgArtifact.gzBuffer;
+      rawBytes = pgArtifact.rawBytes;
+      gzBytes = pgArtifact.gzBytes;
+      engine = pgArtifact.engine;
+    } else {
+      const sqliteArtifact = await generateCompressedSqlBackupAsync(stateToExport, 'sqlite', {
+        includeChats: options?.includeChats !== false,
+        includeAttachments: options?.includeAttachments === true,
+      });
+      gzBuffer = sqliteArtifact.gzBuffer;
+      rawBytes = sqliteArtifact.rawBytes;
+      gzBytes = sqliteArtifact.gzBytes;
+    }
+
+    const fileName =
+      engine === 'pg_dump'
+        ? `AnbarMeh_PostgreSQL_pgdump_${type}_${isoStamp}.sql.gz`
+        : `AnbarMeh_SQL_Backup_${type}_${isoStamp}.sql.gz`;
+    const filePath = path.join(this.backupsDir, fileName);
+
+    await fs.promises.writeFile(filePath, gzBuffer);
+    this.rotateBackups(30);
+
+    const sizeKb = Math.max(1, Math.round(gzBytes / 1024));
+    const faTimestamp =
+      now.toLocaleDateString('fa-IR') +
+      ' ' +
+      now.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
+
+    const record = {
+      id: `bk-${Date.now()}`,
+      timestamp: faTimestamp,
+      fileName,
+      sizeKb,
+      type,
+    };
+
+    const existingHistory = (this.state.backupHistory || []).filter((h) => h.fileName !== fileName);
+    const updatedHistory = [record, ...existingHistory].slice(0, 50);
+
+    this.updateState({
+      lastBackupTimestamp: faTimestamp,
+      backupHistory: updatedHistory,
+    });
+
+    return { record, filePath, gzBuffer, rawBytes, gzBytes, engine };
   }
 
   public createOfficialBackupFile(
