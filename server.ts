@@ -57,13 +57,22 @@ const RUNTIME_SESSION_SECRET =
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const activeSessions = new Map<string, { sessionId: string; userId: string; role: string; expiresAt: number }>();
 
-function hashPasswordServerScrypt(plainPassword: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(String(plainPassword).trim(), salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
+function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
 }
 
-function verifyPasswordServer(plainPassword: string, storedHash: string | undefined, username = ''): boolean {
+async function hashPasswordServerScryptAsync(plainPassword: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await scryptAsync(String(plainPassword).trim(), salt, 64);
+  return `scrypt$${salt}$${derived.toString('hex')}`;
+}
+
+async function verifyPasswordServerAsync(plainPassword: string, storedHash: string | undefined, username = ''): Promise<boolean> {
   if (!storedHash || !plainPassword) return false;
   if (storedHash.startsWith('scrypt$')) {
     const parts = storedHash.split('$');
@@ -74,7 +83,7 @@ function verifyPasswordServer(plainPassword: string, storedHash: string | undefi
     const trimmed = String(plainPassword).trim();
     const candidates = Array.from(new Set([trimmed, toEnglishDigits(trimmed), toPersianDigits(trimmed)]));
     for (const cand of candidates) {
-      const derived = crypto.scryptSync(cand, salt, expectedBuf.length);
+      const derived = await scryptAsync(cand, salt, expectedBuf.length);
       if (derived.length === expectedBuf.length && crypto.timingSafeEqual(derived, expectedBuf)) {
         return true;
       }
@@ -84,15 +93,17 @@ function verifyPasswordServer(plainPassword: string, storedHash: string | undefi
   return verifyPassword(plainPassword, storedHash, username);
 }
 
-function hashUserPasswordsOnServer(usersList: any[]): any[] {
+async function hashUserPasswordsOnServerAsync(usersList: any[]): Promise<any[]> {
   if (!Array.isArray(usersList)) return [];
-  return usersList.map((u) => {
-    const rawPass = typeof u?.password === 'string' ? u.password : '';
-    if (!rawPass || rawPass === MASKED_SECRET_SENTINEL || rawPass.startsWith('scrypt$') || isPasswordHashed(rawPass)) {
-      return u;
-    }
-    return { ...u, password: hashPasswordServerScrypt(rawPass) };
-  });
+  return Promise.all(
+    usersList.map(async (u) => {
+      const rawPass = typeof u?.password === 'string' ? u.password : '';
+      if (!rawPass || rawPass === MASKED_SECRET_SENTINEL || rawPass.startsWith('scrypt$') || isPasswordHashed(rawPass)) {
+        return u;
+      }
+      return { ...u, password: await hashPasswordServerScryptAsync(rawPass) };
+    })
+  );
 }
 
 function createSignedSessionToken(user: { id: string; role: string }): string {
@@ -325,9 +336,9 @@ function loadServerNodeConfig(): ServerNodeConfig {
     console.warn('[NodeConfig] Failed to read server_node_config.json:', e);
   }
 
-  // Also check if anbarmeh_server_runner.bat was updated more recently by Tauri service installer
+  // Use runner bat port ONLY as a fallback when server_node_config.json has no configuredPort yet
   const runnerInfo = extractPortFromRunnerBat();
-  if (runnerInfo.port && (!result.configuredPort || runnerInfo.mtimeMs > cfgMtimeMs + 500)) {
+  if (runnerInfo.port && !result.configuredPort) {
     result.configuredPort = runnerInfo.port;
   }
 
@@ -534,6 +545,24 @@ async function startServer() {
   // Initialize PostgreSQL Enterprise engine on startup if configured (falls back seamlessly to SQLite WAL)
   await serverStore.initPostgresOnBoot();
 
+  // If Embedded PostgreSQL finishes initializing shortly after API startup, auto-attach transparently
+  const pgRetryTimer = setInterval(async () => {
+    if (postgresEngine.isActive()) {
+      clearInterval(pgRetryTimer);
+      return;
+    }
+    try {
+      const cfg = postgresEngine.loadEffectiveConfig();
+      if (cfg.config && cfg.config.enabled) {
+        const connected = await serverStore.initPostgresOnBoot();
+        if (connected) {
+          clearInterval(pgRetryTimer);
+        }
+      }
+    } catch {}
+  }, 10000);
+  pgRetryTimer.unref?.();
+
   const app = express();
   const sseClients = new Set<express.Response>();
 
@@ -542,15 +571,19 @@ async function startServer() {
 
   const savedNodeConfig = loadServerNodeConfig();
 
-  // Robust Port Detection: Explicit process.env.PORT takes first precedence (e.g. from background supervisor or CLI),
-  // followed by user configuredPort in server_node_config.json, falling back cleanly to 3000
+  // Exclusive Port Detection:
+  // 1. User-configured port saved during installation or in Settings (server_node_config.json) always takes priority
+  //    so a stale PORT=3000 env/script can never override the user's chosen port.
+  // 2. Explicit valid process.env.PORT (e.g. Linux systemd / cloud sandbox).
+  // 3. Fallback to 3000 ONLY when no port is configured anywhere.
+  const isValidApiPort = (p: number) => !isNaN(p) && p >= 1024 && p <= 65535 && p !== 5432 && p !== 5439;
   const envPort = parseInt(String(process.env.PORT || process.env.APP_PORT || process.env.HTTP_PORT || '').trim(), 10);
-  const cfgPort = savedNodeConfig.configuredPort && savedNodeConfig.configuredPort >= 1024 && savedNodeConfig.configuredPort <= 65535
+  const cfgPort = savedNodeConfig.configuredPort && isValidApiPort(savedNodeConfig.configuredPort)
     ? savedNodeConfig.configuredPort
     : null;
-  const PORT = (envPort && !isNaN(envPort) && envPort >= 1024 && envPort <= 65535)
-    ? envPort
-    : (cfgPort || 3000);
+  const validEnvPort = isValidApiPort(envPort) ? envPort : null;
+  const PORT = cfgPort || validEnvPort || 3000;
+  let activeListeningPort = PORT;
 
   const isProductionAssetMode =
     process.env.NODE_ENV === 'production' ||
@@ -574,7 +607,7 @@ async function startServer() {
     next();
   });
 
-  // 3. Security: Global Sliding-Window IP Rate Limiter (Protection against DDoS and automated flood)
+  // 3. Security: Global Sliding-Window IP Rate Limiter (Scaled for 500+ concurrent LAN/NAT users while blocking floods)
   app.use((req, res, next) => {
     if (req.path.startsWith('/assets/') || req.path.match(/\.(js|css|png|jpg|svg|ico|woff2)$/)) {
       return next();
@@ -583,7 +616,7 @@ async function startServer() {
     const clientIp = getTrustedClientIp(req);
     const now = Date.now();
     const WINDOW_MS = 10000; // 10 seconds
-    const MAX_REQUESTS = 300; // max 300 requests per 10s
+    const MAX_REQUESTS = 6000; // supports 500+ concurrent users behind single NAT gateway while blocking DDoS
 
     let record = ipGlobalTracker.get(clientIp);
     if (!record || record.resetAt <= now) {
@@ -635,17 +668,22 @@ async function startServer() {
     next();
   });
 
-  // 5. Rate Limiter Helper for Sensitive Admin / Auth Endpoints
+  // 5. Rate Limiter Helper for Sensitive Admin / Auth Endpoints (NAT-aware per user+IP on login)
   const sensitiveRateLimiter = (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const clientIp = getTrustedClientIp(req);
     const now = Date.now();
     const WINDOW_MS = 60000; // 1 minute
-    const MAX_REQUESTS = 15; // max 15 attempts per minute
+    const isLoginRoute = req.path === '/api/auth/login';
+    const loginUser = isLoginRoute && typeof req.body?.username === 'string'
+      ? normalizeUsername(req.body.username)
+      : '';
+    const trackerKey = loginUser ? `${clientIp}::${loginUser}` : clientIp;
+    const MAX_REQUESTS = isLoginRoute && !loginUser ? 750 : (isLoginRoute ? 15 : 60);
 
-    let record = ipSensitiveTracker.get(clientIp);
+    let record = ipSensitiveTracker.get(trackerKey);
     if (!record || record.resetAt <= now) {
       record = { count: 1, resetAt: now + WINDOW_MS };
-      ipSensitiveTracker.set(clientIp, record);
+      ipSensitiveTracker.set(trackerKey, record);
     } else {
       record.count += 1;
       if (record.count > MAX_REQUESTS) {
@@ -655,6 +693,26 @@ async function startServer() {
           success: false,
           error: 'تعداد دفعات تلاش برای عملیات حساس بیش از حد مجاز است. لطفاً ۱ دقیقه صبر نمایید.'
         });
+      }
+    }
+
+    // Secondary IP-level flood ceiling on login so 500 distinct NAT users succeed while credential stuffing fails
+    if (isLoginRoute && loginUser) {
+      const ipCeilingKey = `${clientIp}::@login_burst`;
+      let burstRecord = ipSensitiveTracker.get(ipCeilingKey);
+      if (!burstRecord || burstRecord.resetAt <= now) {
+        burstRecord = { count: 1, resetAt: now + WINDOW_MS };
+        ipSensitiveTracker.set(ipCeilingKey, burstRecord);
+      } else {
+        burstRecord.count += 1;
+        if (burstRecord.count > 750) {
+          totalBlockedAttempts += 1;
+          res.setHeader('Retry-After', '60');
+          return res.status(429).json({
+            success: false,
+            error: 'تعداد درخواست‌های ورود از این شبکه موقتاً بیش از حد مجاز است. لطفاً ۱ دقیقه صبر نمایید.'
+          });
+        }
       }
     }
     next();
@@ -712,7 +770,7 @@ async function startServer() {
   app.get('/api/health', (req, res) => {
     const cfg = loadServerNodeConfig();
     const state = serverStore.getState();
-    const effectivePort = activeCustomPort || cfg.configuredPort || PORT;
+    const effectivePort = activeCustomPort || cfg.configuredPort || activeListeningPort;
     res.json({ 
       status: 'ok', 
       service: 'AnbarMeh-Central-Server',
@@ -738,7 +796,7 @@ async function startServer() {
     const cfg = loadServerNodeConfig();
     res.json({
       service: 'AnbarMeh-Central-Server',
-      port: activeCustomPort || cfg.configuredPort || PORT,
+      port: activeCustomPort || cfg.configuredPort || activeListeningPort,
       serverMode: 'centralized_multiuser',
       isInstalled: Boolean(state.isInstalled),
       companyName: state.companyName || (state.isInstalled ? 'سامانه انبارمه' : ''),
@@ -782,8 +840,8 @@ async function startServer() {
     });
   });
 
-  // API Route: Secure Server-Authoritative Login Endpoint
-  app.post('/api/auth/login', sensitiveRateLimiter, (req, res) => {
+  // API Route: Secure Server-Authoritative Login Endpoint (Async non-blocking scrypt for 50+ concurrent logins)
+  app.post('/api/auth/login', sensitiveRateLimiter, async (req, res) => {
     try {
       const { username, password } = req.body || {};
       if (!username || !password) {
@@ -822,7 +880,7 @@ async function startServer() {
         });
       }
 
-      const isValid = verifyPasswordServer(String(password), user.password, user.username);
+      const isValid = await verifyPasswordServerAsync(String(password), user.password, user.username);
       if (!isValid) {
         const lockRes = recordFailedLogin(cleanUser);
         if (lockRes.isNowLocked) {
@@ -844,7 +902,7 @@ async function startServer() {
 
       // Transparently upgrade legacy SHA-256 or plaintext credentials to salted scrypt
       if (!user.password || !user.password.startsWith('scrypt$')) {
-        const secureHash = hashPasswordServerScrypt(String(password));
+        const secureHash = await hashPasswordServerScryptAsync(String(password));
         const updatedUsers = currentUsers.map(u => u.id === user.id ? { ...u, password: secureHash } : u);
         serverStore.updateState({ users: updatedUsers });
       }
@@ -862,9 +920,13 @@ async function startServer() {
         description: `ورود موفق کاربر ${user.fullName} (${user.username}) به پنل مدیریت با اعتبارسنجی رمزنگاری‌شده`,
         details: { ip: getTrustedClientIp(req), userAgent: req.headers['user-agent'] }
       };
-      serverStore.updateState({
-        auditLogs: [auditEntry as any, ...(state.auditLogs || []).slice(0, 199)]
-      });
+      serverStore.updateState(
+        {
+          auditLogs: [auditEntry as any, ...(state.auditLogs || []).slice(0, 199)]
+        },
+        undefined,
+        { skipSse: true }
+      );
 
       res.json({
         success: true,
@@ -894,7 +956,7 @@ async function startServer() {
   });
 
   // Server-Verified Password Change (Authenticated User)
-  app.post('/api/auth/change-password', requireAuth, sensitiveRateLimiter, (req, res) => {
+  app.post('/api/auth/change-password', requireAuth, sensitiveRateLimiter, async (req, res) => {
     try {
       const authUser = (req as any).authUser;
       const currentSid = (req as any).authSessionId;
@@ -908,14 +970,14 @@ async function startServer() {
         });
       }
 
-      if (!verifyPasswordServer(oldPassword, authUser.password, authUser.username)) {
+      if (!(await verifyPasswordServerAsync(oldPassword, authUser.password, authUser.username))) {
         return res.status(403).json({
           success: false,
           error: 'کلمه عبور فعلی نادرست است.',
         });
       }
 
-      const newHash = hashPasswordServerScrypt(newPassword);
+      const newHash = await hashPasswordServerScryptAsync(newPassword);
       const state = serverStore.getState();
       const updatedUsers = (state.users || []).map((u) =>
         u.id === authUser.id ? { ...u, password: newHash } : u
@@ -933,7 +995,7 @@ async function startServer() {
   });
 
   // Admin Password Reset (SystemAdmin only)
-  app.post('/api/auth/admin-reset-password', requireAdmin, sensitiveRateLimiter, (req, res) => {
+  app.post('/api/auth/admin-reset-password', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const targetUserId = String(req.body?.userId || '').trim();
       const newPassword = String(req.body?.newPassword || '').trim();
@@ -950,7 +1012,7 @@ async function startServer() {
         return res.status(404).json({ success: false, error: 'کاربر موردنظر یافت نشد.' });
       }
 
-      const newHash = hashPasswordServerScrypt(newPassword);
+      const newHash = await hashPasswordServerScryptAsync(newPassword);
       const updatedUsers = (state.users || []).map((u) =>
         u.id === targetUserId ? { ...u, password: newHash } : u
       );
@@ -973,7 +1035,7 @@ async function startServer() {
     const hwInfo = getServerHardwareFingerprint();
     const nodeCfg = loadServerNodeConfig();
     const ipList = getDetectedLanIps();
-    const effectivePort = activeCustomPort || nodeCfg.configuredPort || PORT;
+    const effectivePort = activeCustomPort || nodeCfg.configuredPort || activeListeningPort;
     const isLicenseActivated = Boolean(
       nodeCfg.activatedLicenseKey &&
       verifyServerActivationCode(hwInfo.hardwareCode, nodeCfg.activatedLicenseKey)
@@ -991,7 +1053,7 @@ async function startServer() {
       nodeVersion: process.version,
       ipAddresses: ipList,
       port: effectivePort,
-      configuredPort: nodeCfg.configuredPort || PORT,
+      configuredPort: nodeCfg.configuredPort || activeListeningPort,
       hardwareCode: hwInfo.hardwareCode,
       isLicenseActivated,
       shareUrls: ipList.map(ip => `http://${ip}:${effectivePort}`),
@@ -1018,31 +1080,71 @@ async function startServer() {
   //  TAURI / WINDOWS SERVER HARDWARE LOCK, LAN IP & PORT MANAGEMENT ENDPOINTS
   // =========================================================================
 
-  // Helper to dynamically bind custom LAN port without dropping main port 3000 or other active ports
-  const bindSecondaryPortIfNeeded = (targetPort: number, setAsActive: boolean = true): Promise<{ bound: boolean; error?: string }> => {
-    return new Promise((resolve) => {
-      if (!targetPort || targetPort < 1024 || targetPort > 65535) {
-        return resolve({ bound: false, error: 'شماره پورت نامعتبر است.' });
+  // Helper to close all HTTP listeners except the active exclusive target port
+  const closeOtherBoundPorts = (keepPort: number, delayMs: number = 0) => {
+    const executeClose = () => {
+      for (const [oldPort, oldSrv] of Array.from(boundPortServers.entries())) {
+        if (oldPort === keepPort) continue;
+        boundPortServers.delete(oldPort);
+        try {
+          oldSrv.close(() => {
+            console.log(`[PortManager] Closed previous listener 0.0.0.0:${oldPort}. Exclusive port is now ${keepPort}.`);
+          });
+          setTimeout(() => {
+            try {
+              (oldSrv as any).closeIdleConnections?.();
+              (oldSrv as any).closeAllConnections?.();
+            } catch {}
+          }, 250);
+        } catch {}
       }
-      if (targetPort === PORT || boundPortServers.has(targetPort)) {
-        if (setAsActive) {
-          activeCustomPort = targetPort;
-        }
+    };
+    if (delayMs > 0) {
+      setTimeout(executeClose, delayMs);
+    } else {
+      executeClose();
+    }
+  };
+
+  // Switch central server exclusively to targetPort and close any previous ports (including 3000)
+  const switchToExclusivePort = (
+    targetPort: number,
+    options?: { closeOtherPortsAfterMs?: number }
+  ): Promise<{ bound: boolean; error?: string }> => {
+    const closeDelay = options?.closeOtherPortsAfterMs ?? 1500;
+    return new Promise((resolve) => {
+      if (!targetPort || !isValidApiPort(targetPort)) {
+        return resolve({ bound: false, error: 'شماره پورت نامعتبر یا رزرو شده برای PostgreSQL است.' });
+      }
+      if (boundPortServers.has(targetPort)) {
+        activeCustomPort = targetPort;
+        activeListeningPort = targetPort;
+        closeOtherBoundPorts(targetPort, closeDelay);
         return resolve({ bound: true });
       }
 
       try {
         const srv = http.createServer(app);
+        srv.keepAliveTimeout = 65000;
+        srv.headersTimeout = 66000;
+        srv.requestTimeout = 0;
+        srv.maxRequestsPerSocket = 0;
+
         srv.on('error', (err: any) => {
-          console.warn(`[CustomPort] Could not bind secondary port ${targetPort}:`, err?.message);
-          resolve({ bound: false, error: err?.code === 'EADDRINUSE' ? `پورت ${targetPort} در حال حاضر توسط برنامه دیگری اشغال شده است.` : err?.message });
+          console.warn(`[CustomPort] Could not bind exclusive port ${targetPort}:`, err?.message);
+          resolve({
+            bound: false,
+            error: err?.code === 'EADDRINUSE'
+              ? `پورت ${targetPort} در حال حاضر توسط برنامه دیگری اشغال شده است.`
+              : err?.message,
+          });
         });
         srv.listen(targetPort, '0.0.0.0', () => {
           boundPortServers.set(targetPort, srv);
-          if (setAsActive) {
-            activeCustomPort = targetPort;
-          }
-          console.log(`[CustomPort] Central Server also listening on 0.0.0.0:${targetPort}`);
+          activeCustomPort = targetPort;
+          activeListeningPort = targetPort;
+          console.log(`[PortManager] Central Server now listening EXCLUSIVELY on 0.0.0.0:${targetPort}`);
+          closeOtherBoundPorts(targetPort, closeDelay);
           resolve({ bound: true });
         });
       } catch (e: any) {
@@ -1051,32 +1153,25 @@ async function startServer() {
     });
   };
 
-  // Respect user's custom configuredPort as primary port; only keep 3000 fallback in dev mode
-  if (PORT !== 3000) {
-    activeCustomPort = PORT;
-    if (process.env.NODE_ENV !== 'production') {
-      bindSecondaryPortIfNeeded(3000, false).catch(() => {});
-    }
-  } else if (savedNodeConfig.configuredPort && savedNodeConfig.configuredPort !== 3000) {
-    bindSecondaryPortIfNeeded(savedNodeConfig.configuredPort, true).catch(() => {});
-  }
+  activeCustomPort = PORT;
+  activeListeningPort = PORT;
 
-  // Real-time Disk Config Watcher: if Tauri writes a new port to server_node_config.json or anbarmeh_server_runner.bat,
-  // bind that port on 0.0.0.0 automatically within 1.5 seconds!
+  // Lightweight Disk Config Watcher: check mtime every 5s before reading JSON so CPU stays ~0% idle
+  let lastNodeCfgMtimeMs = 0;
   setInterval(() => {
     try {
+      if (!fs.existsSync(NODE_CONFIG_FILE)) return;
+      const mtimeMs = fs.statSync(NODE_CONFIG_FILE).mtimeMs;
+      if (mtimeMs === lastNodeCfgMtimeMs) return;
+      lastNodeCfgMtimeMs = mtimeMs;
       const cfg = loadServerNodeConfig();
       const target = cfg.configuredPort;
-      if (target && target >= 1024 && target <= 65535) {
-        if (target !== PORT && !boundPortServers.has(target)) {
-          console.log(`[AutoPortWatcher] Detected new configured port ${target} on disk. Binding 0.0.0.0:${target}...`);
-          bindSecondaryPortIfNeeded(target, true).catch(() => {});
-        } else if (activeCustomPort !== target) {
-          activeCustomPort = target;
-        }
+      if (target && isValidApiPort(target) && target !== activeListeningPort) {
+        console.log(`[AutoPortWatcher] Detected new configured port ${target} on disk. Switching exclusively to 0.0.0.0:${target}...`);
+        switchToExclusivePort(target, { closeOtherPortsAfterMs: 600 }).catch(() => {});
       }
     } catch {}
-  }, 1500);
+  }, 5000);
 
   // 1. GET /api/system/node-info - Hardware ID, LAN IPs, License status, SQLite & Background Service info
   app.get('/api/system/node-info', requireHardwareGateAccess, (req, res) => {
@@ -1084,7 +1179,7 @@ async function startServer() {
     const cfg = loadServerNodeConfig();
     const lanIps = getDetectedLanIps();
     const primaryLanIp = lanIps[0] || '192.168.1.100';
-    const effectivePort = activeCustomPort || cfg.configuredPort || PORT;
+    const effectivePort = activeCustomPort || cfg.configuredPort || activeListeningPort;
     const isLicenseActivated = isServerHardwareLicenseValid();
     const sqlDiag = sqliteEngine.getDiagnostics(serverStore.getState());
     const bgStatus = windowsServiceManager.getStatus(effectivePort);
@@ -1100,7 +1195,7 @@ async function startServer() {
       lanIps,
       primaryLanIp,
       activePort: effectivePort,
-      configuredPort: cfg.configuredPort || PORT,
+      configuredPort: cfg.configuredPort || activeListeningPort,
       shareUrls: lanIps.map(ip => `http://${ip}:${effectivePort}`),
       primaryShareUrl: `http://${primaryLanIp}:${effectivePort}`,
       isLicenseActivated,
@@ -1175,9 +1270,9 @@ async function startServer() {
         ...(hasValidRequestedPort ? { configuredPort: requestedPort } : {}),
       });
 
-      const effectivePort = hasValidRequestedPort ? requestedPort : (activeCustomPort || cfg.configuredPort || PORT);
+      const effectivePort = hasValidRequestedPort ? requestedPort : (activeCustomPort || cfg.configuredPort || activeListeningPort);
       if (hasValidRequestedPort) {
-        await bindSecondaryPortIfNeeded(requestedPort, true);
+        await switchToExclusivePort(requestedPort, { closeOtherPortsAfterMs: 1500 });
       }
       sqliteEngine.syncStateToSqlite(serverStore.getState());
       windowsServiceManager.registerAndStartBackgroundService(effectivePort);
@@ -1196,7 +1291,7 @@ async function startServer() {
     }
   });
 
-  // 3. POST /api/system/configure-port - Set Server LAN Port & dynamically listen on 0.0.0.0:<port>
+  // 3. POST /api/system/configure-port - Set Server LAN Port & switch exclusively to 0.0.0.0:<port>
   app.post('/api/system/configure-port', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const rawNewPort = Number(req.body?.port);
@@ -1213,7 +1308,8 @@ async function startServer() {
         });
       }
 
-      const bindResult = await bindSecondaryPortIfNeeded(rawNewPort);
+      const previousPort = activeListeningPort;
+      const bindResult = await switchToExclusivePort(rawNewPort, { closeOtherPortsAfterMs: 1500 });
       if (!bindResult.bound) {
         return res.status(409).json({
           success: false,
@@ -1223,6 +1319,16 @@ async function startServer() {
 
       saveServerNodeConfig({ configuredPort: rawNewPort });
       windowsServiceManager.registerAndStartBackgroundService(rawNewPort);
+
+      if (os.platform() === 'win32' && previousPort && previousPort !== rawNewPort) {
+        try {
+          execSync(`netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Backend API (TCP ${previousPort})"`, {
+            stdio: 'ignore',
+            timeout: 3000,
+            windowsHide: true,
+          });
+        } catch {}
+      }
 
       const lanIps = getDetectedLanIps();
       const customLanIp = typeof req.body?.customLanIp === 'string' && req.body.customLanIp.trim() ? req.body.customLanIp.trim() : null;
@@ -1250,7 +1356,7 @@ async function startServer() {
   app.post('/api/system/background-service', requireAdmin, (req, res) => {
     try {
       const cfg = loadServerNodeConfig();
-      const candidatePort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || PORT);
+      const candidatePort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || activeListeningPort);
       if (!Number.isInteger(candidatePort) || candidatePort < 1024 || candidatePort > 65535 || candidatePort === 5432 || candidatePort === 5439) {
         return res.status(400).json({ success: false, error: 'پورت سرویس پس‌زمینه نامعتبر است.' });
       }
@@ -1283,52 +1389,107 @@ async function startServer() {
     }
   });
 
-  // 5. POST /api/system/open-firewall - Open Windows Firewall for validated port using elevated PowerShell
+  // 5. POST /api/system/open-firewall - Open Windows Firewall directly when elevated (SYSTEM/Admin) or via UAC
   app.post('/api/system/open-firewall', requireAdmin, sensitiveRateLimiter, (req, res) => {
     try {
       const cfg = loadServerNodeConfig();
-      const effectivePort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || PORT);
+      const effectivePort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || activeListeningPort);
       if (!Number.isInteger(effectivePort) || effectivePort < 1024 || effectivePort > 65535 || effectivePort === 5432 || effectivePort === 5439) {
         return res.status(400).json({ success: false, error: 'شماره پورت برای باز کردن فایروال نامعتبر است.' });
       }
       const isWin = os.platform() === 'win32';
-      
+      const exeBase = path.basename(process.execPath).toLowerCase();
+      const allowProgramCmd =
+        isWin && exeBase !== 'node.exe' && fs.existsSync(process.execPath)
+          ? `netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Server App" 2>$null; netsh advfirewall firewall add rule name="AnbarMeh Enterprise Server App" dir=in action=allow program="${process.execPath.replace(/"/g, '')}" profile=any enable=yes 2>$null;`
+          : '';
+
       const script = [
+        `try { Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh Enterprise Server*' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}`,
         `Remove-NetFirewallRule -DisplayName 'AnbarMeh-TCP-${effectivePort}' -ErrorAction SilentlyContinue`,
-        `New-NetFirewallRule -DisplayName 'AnbarMeh-TCP-${effectivePort}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${effectivePort} -Profile Any -Enabled True`,
-        `netsh advfirewall firewall delete rule name=AnbarMeh-TCP-${effectivePort} 2>$null`,
-        `netsh advfirewall firewall add rule name=AnbarMeh-TCP-${effectivePort} dir=in action=allow protocol=TCP localport=${effectivePort} profile=any 2>$null`,
-        `Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' } | Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue`
-      ].join('; ');
+        `New-NetFirewallRule -DisplayName 'AnbarMeh-TCP-${effectivePort}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${effectivePort} -Profile Any -Enabled True -ErrorAction SilentlyContinue`,
+        `netsh advfirewall firewall delete rule name="AnbarMeh-TCP-${effectivePort}" 2>$null`,
+        `netsh advfirewall firewall add rule name="AnbarMeh-TCP-${effectivePort}" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any 2>$null`,
+        allowProgramCmd
+      ]
+        .filter(Boolean)
+        .join('; ');
 
       const b64 = Buffer.from(script, 'utf16le').toString('base64');
       const launcherCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64}' -Verb RunAs"`;
+      const manualCommand = `netsh advfirewall firewall add rule name="AnbarMeh-TCP-${effectivePort}" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any`;
 
-      if (isWin) {
+      if (!isWin) {
+        return res.json({
+          success: true,
+          port: effectivePort,
+          powershellCommand: launcherCmd,
+          manualCommand,
+          message: `این دستور مخصوص ویندوز است (در لینوکس از ufw allow ${effectivePort}/tcp استفاده کنید).`,
+        });
+      }
+
+      // Check if running elevated (Session-0 SYSTEM boot service or Run as Administrator)
+      let isElevated = false;
+      try {
+        execFileSync('net', ['session'], { stdio: 'ignore', timeout: 2500, windowsHide: true });
+        isElevated = true;
+      } catch {
+        isElevated = false;
+      }
+
+      if (isElevated) {
         try {
           execFileSync(
             'powershell.exe',
-            [
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-Command',
-              `Start-Process powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64}' -Verb RunAs`,
-            ],
-            { timeout: 4500, windowsHide: true }
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64],
+            { timeout: 12000, windowsHide: true }
           );
-        } catch (e) {
-          console.warn('[OpenFirewall] Elevation trigger notice:', e);
+          return res.json({
+            success: true,
+            port: effectivePort,
+            powershellCommand: launcherCmd,
+            manualCommand,
+            message: `پورت ${effectivePort} و مسیر برنامه سرور با دسترسی سرویس سیستم در فایروال ویندوز با موفقیت باز شدند.`,
+          });
+        } catch (fwErr: any) {
+          return res.status(500).json({
+            success: false,
+            port: effectivePort,
+            manualCommand,
+            error: `اجرای دستور فایروال ناموفق بود: ${fwErr?.message || 'دسترسی یا سرویس Windows Defender Firewall بررسی شود.'}`,
+          });
         }
       }
 
-      res.json({
-        success: true,
-        port: effectivePort,
-        powershellCommand: launcherCmd,
-        manualCommand: `netsh advfirewall firewall add rule name=AnbarMeh-TCP-${effectivePort} dir=in action=allow protocol=TCP localport=${effectivePort} profile=any`,
-        message: `دستور بازگشایی پورت ${effectivePort} در فایروال ویندوز صادر شد. پنجره تایید UAC ویندوز (Yes/No) را تایید نمایید.`
-      });
+      try {
+        execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-Command',
+            `Start-Process powershell.exe -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64}' -Verb RunAs`,
+          ],
+          { timeout: 15000, windowsHide: true }
+        );
+        return res.json({
+          success: true,
+          port: effectivePort,
+          powershellCommand: launcherCmd,
+          manualCommand,
+          message: `پورت ${effectivePort} پس از تایید UAC در فایروال ویندوز باز شد.`,
+        });
+      } catch (e: any) {
+        return res.status(403).json({
+          success: false,
+          port: effectivePort,
+          powershellCommand: launcherCmd,
+          manualCommand,
+          error: `تایید UAC انجام نشد یا سرویس فایروال دسترسی نداد. دستور زیر را در CMD با دسترسی Administrator اجرا کنید: ${manualCommand}`,
+        });
+      }
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'خطا در صدور دستور فایروال' });
     }
@@ -1610,7 +1771,7 @@ async function startServer() {
   // =========================================================================
   //  FIRST-RUN ATOMIC INSTALLATION BOOTSTRAP (Company + Master Admin)
   // =========================================================================
-  app.post('/api/setup/complete', sensitiveRateLimiter, (req, res) => {
+  app.post('/api/setup/complete', sensitiveRateLimiter, async (req, res) => {
     try {
       const current = serverStore.getState();
       if (current.isInstalled === true && Array.isArray(current.users) && current.users.length > 0) {
@@ -1647,7 +1808,7 @@ async function startServer() {
       const adminUserObj = {
         id: 'usr-1',
         username: rawUsername,
-        password: hashPasswordServerScrypt(rawPassword),
+        password: await hashPasswordServerScryptAsync(rawPassword),
         fullName: rawFullName,
         role: 'SystemAdmin' as const,
         department: 'مدیریت',
@@ -1720,16 +1881,54 @@ async function startServer() {
   //  CENTRALIZED SERVER DATA & REAL-TIME MULTI-CLIENT SYNC ENDPOINTS
   // =========================================================================
 
-  // 1. GET /api/data - Full state retrieval (authenticated, secrets redacted)
-  app.get('/api/data', requireAuth, (req, res) => {
-    try {
-      const state = serverStore.getState();
-      res.json({
+  // Version-keyed response cache for GET /api/data so 50+ simultaneous syncs serialize & gzip ONCE per state version
+  let cachedDataVersion: number | null = null;
+  let cachedDataEtag = '';
+  let cachedDataJsonBuf: Buffer | null = null;
+  let cachedDataGzipBuf: Buffer | null = null;
+
+  const getSerializedDataSnapshot = (state: ReturnType<typeof serverStore.getState>) => {
+    if (cachedDataVersion !== state.version || !cachedDataJsonBuf) {
+      const jsonStr = JSON.stringify({
         success: true,
         version: state.version,
         lastUpdated: state.lastUpdated,
         data: sanitizeStateForClient(state),
       });
+      cachedDataVersion = state.version;
+      cachedDataEtag = `"v-${state.version}"`;
+      cachedDataJsonBuf = Buffer.from(jsonStr, 'utf-8');
+      // Use fast zlib level 4 so compression takes <2ms on 1-vCPU while saving ~85% LAN bandwidth
+      cachedDataGzipBuf = zlib.gzipSync(cachedDataJsonBuf, { level: 4 });
+    }
+    return {
+      etag: cachedDataEtag,
+      jsonBuf: cachedDataJsonBuf,
+      gzipBuf: cachedDataGzipBuf,
+    };
+  };
+
+  // 1. GET /api/data - Full state retrieval (authenticated, secrets redacted, zero-recompute cached & gzipped)
+  app.get('/api/data', requireAuth, (req, res) => {
+    try {
+      const state = serverStore.getState();
+      const snapshot = getSerializedDataSnapshot(state);
+
+      if (req.headers['if-none-match'] === snapshot.etag) {
+        return res.status(304).end();
+      }
+
+      res.setHeader('ETag', snapshot.etag);
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+      const acceptEncoding = String(req.headers['accept-encoding'] || '');
+      if (snapshot.gzipBuf && acceptEncoding.includes('gzip')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        return res.send(snapshot.gzipBuf);
+      }
+      return res.send(snapshot.jsonBuf);
     } catch (err: any) {
       console.error('Error in GET /api/data:', err);
       res.status(500).json({ success: false, error: err.message });
@@ -1751,8 +1950,13 @@ async function startServer() {
     }
   });
 
-  // 2.1 SSE: Authenticated Real-Time Server-Sent Events stream
+  // 2.1 SSE: Authenticated Real-Time Server-Sent Events stream (hardened for 500+ concurrent streams)
   app.get('/api/events', requireAuth, (req, res) => {
+    req.setTimeout(0);
+    res.setTimeout(0);
+    req.socket?.setTimeout?.(0);
+    req.socket?.setNoDelay?.(true);
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -1764,15 +1968,23 @@ async function startServer() {
 
     sseClients.add(res);
 
-    req.on('close', () => {
+    const cleanup = () => {
       sseClients.delete(res);
-      res.end();
-    });
+      try { res.end(); } catch {}
+    };
+    req.on('close', cleanup);
+    res.on('error', cleanup);
   });
 
   // Keep-alive heartbeat every 15s to keep connections alive through proxies / networks
+  const SSE_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
   setInterval(() => {
     for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed || client.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
+        sseClients.delete(client);
+        try { client.destroy(); } catch {}
+        continue;
+      }
       try {
         client.write(`: heartbeat\n\n`);
       } catch {
@@ -1781,20 +1993,25 @@ async function startServer() {
     }
   }, 15000);
 
-  // Broadcast state changes in real time (< 30ms) with secret redaction
+  // Broadcast state changes in real time (< 30ms) with secret redaction and OOM backpressure guard
   serverStore.onStateChange((newState, partialUpdates, sourceClientId) => {
     if (sseClients.size === 0) return;
-    const payload = JSON.stringify({
+    const serializedEvent = `data: ${JSON.stringify({
       type: 'sync',
       version: newState.version,
       lastUpdated: newState.lastUpdated,
       sourceClientId: sourceClientId || null,
       updates: partialUpdates ? sanitizePartialForClient(partialUpdates) : null,
       data: partialUpdates ? undefined : sanitizeStateForClient(newState)
-    });
+    })}\n\n`;
     for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed || client.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
+        sseClients.delete(client);
+        try { client.destroy(); } catch {}
+        continue;
+      }
       try {
-        client.write(`data: ${payload}\n\n`);
+        client.write(serializedEvent);
       } catch {
         sseClients.delete(client);
       }
@@ -1802,7 +2019,7 @@ async function startServer() {
   });
 
   // 3. POST /api/sync - Authenticated real-time synchronization & delta merge
-  app.post('/api/sync', requireAuth, (req, res) => {
+  app.post('/api/sync', requireAuth, async (req, res) => {
     try {
       const authUser = (req as any).authUser;
       const { updates, clientId } = req.body || {};
@@ -1816,7 +2033,7 @@ async function startServer() {
           delete filteredUpdates.isInstalled;
           delete filteredUpdates.companyName;
         } else if (Array.isArray(filteredUpdates.users)) {
-          filteredUpdates.users = hashUserPasswordsOnServer(filteredUpdates.users);
+          filteredUpdates.users = await hashUserPasswordsOnServerAsync(filteredUpdates.users);
         }
 
         const updatedState = serverStore.updateState(filteredUpdates, clientId);
@@ -1842,7 +2059,7 @@ async function startServer() {
   });
 
   // 4. POST /api/data - Authenticated state update
-  app.post('/api/data', requireAuth, (req, res) => {
+  app.post('/api/data', requireAuth, async (req, res) => {
     try {
       const authUser = (req as any).authUser;
       const payload = req.body;
@@ -1857,7 +2074,7 @@ async function startServer() {
         delete filteredPayload.isInstalled;
         delete filteredPayload.companyName;
       } else if (Array.isArray(filteredPayload.users)) {
-        filteredPayload.users = hashUserPasswordsOnServer(filteredPayload.users);
+        filteredPayload.users = await hashUserPasswordsOnServerAsync(filteredPayload.users);
       }
 
       const updated = serverStore.updateState(filteredPayload);
@@ -3081,17 +3298,25 @@ async function startServer() {
   });
 
   const serverInstance = app.listen(PORT, '0.0.0.0', () => {
+    boundPortServers.set(PORT, serverInstance);
+    activeCustomPort = PORT;
+    activeListeningPort = PORT;
     console.log(`=======================================================`);
     console.log(` AnbarMeh Enterprise Central Server is LIVE!`);
-    console.log(` Running on:`);
+    console.log(` Running EXCLUSIVELY on port: ${PORT}`);
     console.log(`   - Local:    http://127.0.0.1:${PORT}`);
     console.log(`   - Network:  http://0.0.0.0:${PORT}`);
-    console.log(` Port Mode:   ${PORT} (Custom or ENV configured)`);
     console.log(` Storage Path: ${serverStore.getStorageInfo().filePath}`);
     console.log(` Storage Size: ${serverStore.getStorageInfo().sizeKb} KB`);
     console.log(` Multi-client Real-Time Sync: ENABLED`);
     console.log(`=======================================================`);
   });
+
+  // Keep HTTP & SSE sockets warm for 500+ concurrent LAN/Browser clients without 5-min requestTimeout drops
+  serverInstance.keepAliveTimeout = 65000;
+  serverInstance.headersTimeout = 66000;
+  serverInstance.requestTimeout = 0;
+  serverInstance.maxRequestsPerSocket = 0;
 
   let isShuttingDown = false;
   async function handleGracefulShutdown(signal: string) {
@@ -3118,6 +3343,12 @@ async function startServer() {
     } catch (err) {
       console.error('[Server] Error during pre-update backup dispatch:', err);
     } finally {
+      for (const [, srv] of boundPortServers.entries()) {
+        try {
+          srv.close();
+          (srv as any).closeAllConnections?.();
+        } catch {}
+      }
       try {
         await postgresEngine.disconnect();
       } catch {}
@@ -3131,12 +3362,8 @@ async function startServer() {
 
   serverInstance.on('error', (err: any) => {
     if (err.code === 'EADDRINUSE') {
-      if (boundPortServers.size > 0) {
-        console.warn(`[Server] Port ${PORT} is already in use, but server is actively listening on secondary port(s): ${Array.from(boundPortServers.keys()).join(', ')}`);
-      } else {
-        console.error(`[CRITICAL] Port ${PORT} is already in use by another process!`);
-        process.exit(1);
-      }
+      console.error(`[CRITICAL] Configured port ${PORT} is already in use by another process!`);
+      process.exit(1);
     } else {
       console.error('[Server Fatal Error]:', err);
       process.exit(1);

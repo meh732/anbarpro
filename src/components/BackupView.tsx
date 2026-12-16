@@ -412,7 +412,25 @@ export const BackupView: React.FC = () => {
         if (winAny.__ANBARMEH_ELECTRON__?.edition === 'server' && typeof winAny.__ANBARMEH_ELECTRON__.applyNewPort === 'function') {
           setTimeout(() => {
             void winAny.__ANBARMEH_ELECTRON__.applyNewPort(portNum);
-          }, 900);
+          }, 700);
+        } else if (serverUrl) {
+          try {
+            const parsedUrl = new URL(serverUrl);
+            parsedUrl.port = String(portNum);
+            setServerUrl(parsedUrl.toString().replace(/\/+$/, ''));
+          } catch {}
+          setTimeout(() => {
+            void forceSyncWithServer();
+          }, 800);
+        } else if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+          const currentPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80));
+          if (currentPort !== portNum) {
+            setTimeout(() => {
+              window.location.href = `${window.location.protocol}//${window.location.hostname}:${portNum}`;
+            }, 850);
+          } else {
+            await forceSyncWithServer();
+          }
         } else {
           await forceSyncWithServer();
         }

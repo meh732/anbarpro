@@ -148,17 +148,17 @@ class EmbeddedSqliteManager {
    * Persist snapshot immediately (<0.5ms) and perform incremental row-level ACID diff sync
    * (NEVER wipes/rewrites unchanged rows!)
    */
-  public syncStateToSqlite(state: ServerDatabaseState, changedKeys?: string[]): boolean {
+  public syncStateToSqlite(state: ServerDatabaseState, changedKeys?: string[], preSerializedJson?: string): boolean {
     if (!this.isNativeSqliteAvailable || !this.db) {
       try {
-        fs.writeFileSync(this.dbFilePath, JSON.stringify(state), 'utf-8');
+        fs.writeFileSync(this.dbFilePath, preSerializedJson || JSON.stringify(state), 'utf-8');
         this.lastSyncedAt = new Date().toLocaleString('fa-IR');
       } catch {}
       return false;
     }
 
     try {
-      const stateJson = JSON.stringify(state);
+      const stateJson = preSerializedJson || JSON.stringify(state);
       const upsertSnap = this.db.prepare(`
         INSERT INTO system_state_snapshot (id, version, last_updated, company_name, is_installed, state_json)
         VALUES (1, ?, ?, ?, ?, ?)

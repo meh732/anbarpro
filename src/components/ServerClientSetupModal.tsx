@@ -677,12 +677,20 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
       // 4. Run live verification test (with automatic retry loop)
       await testLocalAndLanPort(portNum, cleanIp);
 
-      // 5. Notify AppContext & Electron Server to switch cleanly to the new port
+      // 5. Notify AppContext & Electron Server / Browser to switch cleanly to the new exclusive port
       window.dispatchEvent(new Event('anbarmeh-node-config-changed'));
       if (winAny.__ANBARMEH_ELECTRON__?.edition === 'server' && typeof winAny.__ANBARMEH_ELECTRON__.applyNewPort === 'function') {
         await winAny.__ANBARMEH_ELECTRON__.applyNewPort(portNum).catch(() => {});
+      } else if (typeof window !== 'undefined' && !winAny.__TAURI__?.invoke && window.location.protocol.startsWith('http')) {
+        const currentBrowserPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80));
+        if (currentBrowserPort !== portNum) {
+          window.location.href = `${window.location.protocol}//${window.location.hostname}:${portNum}`;
+          return;
+        }
+        await forceSyncWithServer();
+      } else {
+        await forceSyncWithServer();
       }
-      await forceSyncWithServer();
     } catch {
       const newShareUrl = `http://${cleanIp}:${portNum}`;
       setNodeInfo(prev => prev ? {

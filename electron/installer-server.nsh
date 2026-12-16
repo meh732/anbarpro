@@ -116,13 +116,24 @@
     nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$pd = Join-Path $$env:ProgramData 'AnbarMeh Enterprise Server'; New-Item -ItemType Directory -Force -Path $$pd | Out-Null; New-Item -ItemType Directory -Force -Path '$AnbarMehDataDir' | Out-Null; Set-Content -Path (Join-Path $$pd 'data_path.txt') -Value '$AnbarMehDataDir' -Encoding UTF8; $$file = Join-Path '$AnbarMehDataDir' 'server_node_config.json'; $$obj = [pscustomobject]@{}; if (Test-Path $$file) { try { $$parsed = Get-Content $$file -Raw | ConvertFrom-Json; if ($$parsed) { $$obj = $$parsed } } catch {} }; $$obj | Add-Member -NotePropertyName 'configuredPort' -NotePropertyValue ([int]$AnbarMehPort) -Force; $$obj | ConvertTo-Json -Depth 4 | Set-Content -Path $$file -Encoding UTF8"`
     nsExec::ExecToLog `icacls "$AnbarMehDataDir" /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)F" /T /C`
 
-    DetailPrint "Opening Windows Firewall ONLY for Backend API Port $AnbarMehPort (NEVER PostgreSQL 5432)..."
+    DetailPrint "Adding Microsoft Defender exclusions for database & server directories (prevents 100% CPU I/O lag)..."
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) { Add-MpPreference -ExclusionPath '$AnbarMehDataDir','$INSTDIR' -ErrorAction SilentlyContinue } } catch {}"`
+
+    DetailPrint "Opening Windows Firewall for Backend API Port $AnbarMehPort & Server Executable (NEVER PostgreSQL 5432)..."
+    nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $$_.Program -like '*AnbarMeh Enterprise Server*' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $$_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}"`
     nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Backend API (TCP $AnbarMehPort)"'
     nsExec::ExecToLog 'netsh advfirewall firewall add rule name="AnbarMeh Enterprise Backend API (TCP $AnbarMehPort)" dir=in action=allow protocol=TCP localport=$AnbarMehPort profile=any'
+    nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Server App"'
+    nsExec::ExecToLog 'netsh advfirewall firewall add rule name="AnbarMeh Enterprise Server App" dir=in action=allow program="$INSTDIR\AnbarMeh Enterprise Server.exe" profile=any enable=yes'
 
     DetailPrint "Registering 24/7 Windows Boot Daemon (AnbarMehEnterpriseServerDaemon - ONSTART as SYSTEM)..."
     nsExec::ExecToLog `schtasks /Create /F /TN "AnbarMehEnterpriseServerDaemon" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "cmd.exe /c set ELECTRON_RUN_AS_NODE=1&& \"$INSTDIR\AnbarMeh Enterprise Server.exe\" \"$INSTDIR\resources\service-supervisor.cjs\""`
     nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { $$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; Set-ScheduledTask -TaskName 'AnbarMehEnterpriseServerDaemon' -Settings $$s | Out-Null } catch {}"`
+
+    DetailPrint "Ensuring Microsoft Visual C++ 2015-2022 Redistributable (x64) is installed..."
+    ${If} ${FileExists} "$INSTDIR\resources\vcredist\vc_redist.x64.exe"
+      nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$ok = $$false; try { $$r = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue; if ($$r -and $$r.Installed -eq 1 -and (Test-Path (Join-Path $$env:SystemRoot 'System32\vcruntime140_1.dll')) -and (Test-Path (Join-Path $$env:SystemRoot 'System32\msvcp140.dll'))) { $$ok = $$true } } catch {}; if (-not $$ok) { $$p = Start-Process -FilePath '$INSTDIR\resources\vcredist\vc_redist.x64.exe' -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru; Write-Output ('vc_redist.x64.exe exit code: ' + $$p.ExitCode) } else { Write-Output 'VC++ 2015-2022 x64 already installed.' }"`
+    ${EndIf}
 
     DetailPrint "Starting AnbarMeh 24/7 PostgreSQL + Backend API service immediately..."
     nsExec::ExecToLog 'schtasks /Run /TN "AnbarMehEnterpriseServerDaemon"'

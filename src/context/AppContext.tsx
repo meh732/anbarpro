@@ -553,18 +553,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
-  // Lite Mode State for Low-Performance Devices
+  // Optimized Lite Mode State (Default ON across all platforms to prevent UI lag/freeze; user can opt into Glass mode)
   const [liteMode, setLiteModeState] = useState<boolean>(() => {
+    let initialLite = true;
     try {
-      return localStorage.getItem(`${STORAGE_KEY}_lite_mode`) === 'true';
+      const saved = localStorage.getItem(`${STORAGE_KEY}_lite_mode`);
+      if (saved === 'false') {
+        initialLite = false;
+      }
     } catch {
-      return false;
+      initialLite = true;
     }
+    try {
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.classList.toggle('lite-mode-active', initialLite);
+      }
+    } catch {}
+    return initialLite;
   });
 
   const setLiteMode = (lite: boolean) => {
     setLiteModeState(lite);
     try {
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.classList.toggle('lite-mode-active', lite);
+      }
       localStorage.setItem(`${STORAGE_KEY}_lite_mode`, String(lite));
     } catch {}
   };
@@ -1457,9 +1470,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (isMounted && !currentSignal.aborted && getAuthToken()) {
         setIsRealtimeLive(false);
         if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
+        const jitterMs = 2000 + Math.floor(Math.random() * 5000);
         sseReconnectTimer = setTimeout(() => {
           void connectSSE();
-        }, 2500);
+        }, jitterMs);
       }
     };
 
@@ -1499,11 +1513,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         initServerConnection();
         return;
       }
-      authFetch(getApiUrl('/api/data'))
+      authFetch(getApiUrl('/api/data/version'))
         .then(r => (r.ok ? r.json() : null))
-        .then(json => {
-          if (json?.success && json.data && json.version > serverVersionRef.current) {
-            applyServerState(json.data, json.version);
+        .then(verData => {
+          if (verData?.version && verData.version > serverVersionRef.current) {
+            return authFetch(getApiUrl('/api/data'))
+              .then(r => (r.ok ? r.json() : null))
+              .then(json => {
+                if (json?.success && json.data && json.version > serverVersionRef.current) {
+                  applyServerState(json.data, json.version);
+                }
+              });
           }
         })
         .catch(() => {});

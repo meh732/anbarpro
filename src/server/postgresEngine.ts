@@ -903,9 +903,10 @@ class EnterprisePostgresManager {
     const poolConfig: pg.PoolConfig = cfg.connectionString
       ? {
           connectionString: cfg.connectionString,
-          max: 20,
+          max: 40,
           idleTimeoutMillis: 30000,
           connectionTimeoutMillis: 5000,
+          statement_timeout: 30000,
           ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
         }
       : {
@@ -914,9 +915,10 @@ class EnterprisePostgresManager {
           database: cfg.database,
           user: cfg.user,
           password: cfg.password,
-          max: 20,
+          max: 40,
           idleTimeoutMillis: 30000,
           connectionTimeoutMillis: 5000,
+          statement_timeout: 30000,
           ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
         };
 

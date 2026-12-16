@@ -458,6 +458,10 @@ class ServerStoreManager {
     return null;
   }
 
+  private isFlushingAsync = false;
+  private pendingFlushKeys: string[] | null = null;
+  private hasQueuedFlush = false;
+
   private saveToDiskSync(
     stateToSave: ServerDatabaseState,
     _allowEmptyWipe = false,
@@ -472,9 +476,10 @@ class ServerStoreManager {
 
     const tempPath = `${this.filePath}.tmp`;
     try {
-      fs.writeFileSync(tempPath, JSON.stringify(stateToSave), 'utf-8');
+      const serialized = JSON.stringify(stateToSave);
+      fs.writeFileSync(tempPath, serialized, 'utf-8');
       fs.renameSync(tempPath, this.filePath);
-      sqliteEngine.syncStateToSqlite(stateToSave, changedKeys);
+      sqliteEngine.syncStateToSqlite(stateToSave, changedKeys, serialized);
       if (!skipPostgresSync && postgresEngine.isActive()) {
         void postgresEngine.enqueueDeltaSync(stateToSave, changedKeys);
       }
@@ -490,6 +495,48 @@ class ServerStoreManager {
       }
     } catch (err) {
       console.error('[ServerStore] Error saving database to disk:', err);
+    }
+  }
+
+  private async enqueueAsyncDiskFlush(changedKeys?: string[]): Promise<void> {
+    if (changedKeys && changedKeys.length > 0) {
+      this.pendingFlushKeys = Array.from(new Set([...(this.pendingFlushKeys || []), ...changedKeys]));
+    }
+    this.hasQueuedFlush = true;
+    if (this.isFlushingAsync) return;
+
+    this.isFlushingAsync = true;
+    try {
+      while (this.hasQueuedFlush) {
+        this.hasQueuedFlush = false;
+        const keys = this.pendingFlushKeys ? [...this.pendingFlushKeys] : undefined;
+        this.pendingFlushKeys = null;
+        const stateSnapshot = this.state;
+        this.ensureDir();
+
+        if (!Array.isArray(stateSnapshot.items)) {
+          stateSnapshot.items = [];
+        }
+
+        const serialized = JSON.stringify(stateSnapshot);
+        const tempPath = `${this.filePath}.tmp`;
+        await fs.promises.writeFile(tempPath, serialized, 'utf-8');
+        await fs.promises.rename(tempPath, this.filePath);
+        sqliteEngine.syncStateToSqlite(stateSnapshot, keys, serialized);
+        if (postgresEngine.isActive()) {
+          void postgresEngine.enqueueDeltaSync(stateSnapshot, keys);
+        }
+
+        const now = Date.now();
+        if (now - this.lastAutoBackupMs > 10 * 60 * 1000 && (stateSnapshot.items?.length || 0) > 0) {
+          this.lastAutoBackupMs = now;
+          this.createSnapshotBackup('auto_sync', stateSnapshot);
+        }
+      }
+    } catch (err) {
+      console.error('[ServerStore] Async flush error:', err);
+    } finally {
+      this.isFlushingAsync = false;
     }
   }
 
@@ -522,7 +569,11 @@ class ServerStoreManager {
 
   private pendingChangedKeys = new Set<string>();
 
-  public updateState(partial: Partial<ServerDatabaseState>, sourceClientId?: string): ServerDatabaseState {
+  public updateState(
+    partial: Partial<ServerDatabaseState>,
+    sourceClientId?: string,
+    options?: { skipSse?: boolean }
+  ): ServerDatabaseState {
     const newVersion = Date.now();
     const safePartial: Partial<ServerDatabaseState> = { ...partial };
     if (safePartial.users !== undefined) {
@@ -546,18 +597,20 @@ class ServerStoreManager {
       this.pendingChangedKeys.add(k);
     }
 
-    // Broadcast instant state change to all SSE subscribers with delta & sourceClientId
-    this.emitter.emit('state_change', this.state, safePartial, sourceClientId);
+    // Broadcast instant state change to all SSE subscribers (skipped for routine login audit logs at 500-user scale)
+    if (!options?.skipSse) {
+      this.emitter.emit('state_change', this.state, safePartial, sourceClientId);
+    }
 
-    // Debounced incremental ACID sync to disk, SQLite WAL & PostgreSQL
+    // Debounced incremental ACID sync to disk, SQLite WAL & PostgreSQL (coalesced 800ms + non-blocking async flush)
     if (this.writeTimer) {
       clearTimeout(this.writeTimer);
     }
     this.writeTimer = setTimeout(() => {
       const keys = Array.from(this.pendingChangedKeys);
       this.pendingChangedKeys.clear();
-      this.saveToDiskSync(this.state, false, keys);
-    }, 250);
+      void this.enqueueAsyncDiskFlush(keys);
+    }, 800);
 
     return this.state;
   }

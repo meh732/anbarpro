@@ -191,14 +191,45 @@ export class WindowsBackgroundServiceManager {
         }
       }
 
-      // Open Windows Firewall Inbound Rule ONLY for Backend API port (never PostgreSQL 5432/5439)
+      // Open Windows Firewall Inbound Rule ONLY for Backend API port + executable (never PostgreSQL 5432/5439)
       try {
+        const exeRuleName = 'AnbarMeh Enterprise Server App';
+        const portRuleName = `AnbarMeh Enterprise Backend API (TCP ${safePort})`;
+        const psClearBlocks = "try { Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh Enterprise Server*' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Action -eq 'Block' } | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch {}";
+        execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psClearBlocks], {
+          stdio: 'ignore',
+          timeout: 8000,
+          windowsHide: true,
+        });
+        try {
+          execFileSync('netsh', ['advfirewall', 'firewall', 'delete', 'rule', `name=${portRuleName}`], {
+            stdio: 'ignore',
+            timeout: 5000,
+            windowsHide: true,
+          });
+        } catch {}
         execFileSync(
           'netsh',
-          ['advfirewall', 'firewall', 'add', 'rule', 'name=' + `AnbarMeh Enterprise Backend API (TCP ${safePort})`, 'dir=in', 'action=allow', 'protocol=TCP', `localport=${safePort}`, 'profile=any'],
-          { stdio: 'ignore', timeout: 2500, windowsHide: true }
+          ['advfirewall', 'firewall', 'add', 'rule', `name=${portRuleName}`, 'dir=in', 'action=allow', 'protocol=TCP', `localport=${safePort}`, 'profile=any'],
+          { stdio: 'ignore', timeout: 10000, windowsHide: true }
         );
-      } catch {}
+        if (packaged && fs.existsSync(packaged.electronExe)) {
+          try {
+            execFileSync('netsh', ['advfirewall', 'firewall', 'delete', 'rule', `name=${exeRuleName}`], {
+              stdio: 'ignore',
+              timeout: 5000,
+              windowsHide: true,
+            });
+          } catch {}
+          execFileSync(
+            'netsh',
+            ['advfirewall', 'firewall', 'add', 'rule', `name=${exeRuleName}`, 'dir=in', 'action=allow', `program=${packaged.electronExe}`, 'profile=any', 'enable=yes'],
+            { stdio: 'ignore', timeout: 10000, windowsHide: true }
+          );
+        }
+      } catch (fwErr) {
+        console.warn('[WindowsServiceManager] Firewall setup warning:', (fwErr as any)?.message || fwErr);
+      }
     }
 
     this.cachedRegistered = true;

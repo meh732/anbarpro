@@ -21,6 +21,9 @@ let embeddedPgDataDir = null;
 
 const startHiddenInTray = process.argv.includes('--background') || process.argv.includes('--tray');
 
+// Prevent Chromium D3D/SwiftShader GPU stalls on headless Windows Server 2022 & RDP sessions
+app.disableHardwareAcceleration();
+
 // Enforce single GUI instance so duplicate windows are never spawned
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -292,12 +295,16 @@ function updatePostgresConfPort(confPath, newPort) {
 }
 
 function runCommandAsync(exePath, args, extraEnv = {}, timeoutMs = 45000) {
+  const exeDir = path.dirname(process.execPath);
+  const binDir = path.dirname(exePath);
+  const currentPath = process.env.PATH || process.env.Path || '';
+  const mergedPath = [binDir, exeDir, currentPath].filter(Boolean).join(path.delimiter);
   return new Promise((resolve) => {
     execFile(
       exePath,
       args,
       {
-        env: { ...process.env, ...extraEnv },
+        env: { ...process.env, PATH: mergedPath, Path: mergedPath, ...extraEnv },
         windowsHide: true,
         timeout: timeoutMs,
       },
@@ -382,6 +389,11 @@ async function ensureEmbeddedPostgresReady(dataDir) {
 
   if (isFirstInit) {
     updateSplashStatus('نصب و پیکربندی اولیه پایگاه داده PostgreSQL 16 (فقط یک‌بار)...');
+    if (fs.existsSync(pgDataDir)) {
+      try {
+        fs.rmSync(pgDataDir, { recursive: true, force: true });
+      } catch {}
+    }
     fs.mkdirSync(pgDataDir, { recursive: true });
     pgPort = await pickAvailablePostgresPort(5439);
 
@@ -397,7 +409,12 @@ async function ensureEmbeddedPostgresReady(dataDir) {
         `--pwfile=${tmpPwFile}`,
       ], {}, 60000);
       if (!initRes.ok) {
-        console.error('[EmbeddedPG] initdb failed:', initRes.stderr || initRes.stdout);
+        const isMissingDll = initRes.code === 3221225781 || initRes.code === -1073741515;
+        console.error(
+          isMissingDll
+            ? '[EmbeddedPG] initdb failed with 0xC0000135: Visual C++ 2015-2022 Redistributable (x64) missing.'
+            : `[EmbeddedPG] initdb failed (code ${initRes.code}): ${initRes.stderr || initRes.stdout}`
+        );
         return false;
       }
     } finally {
@@ -409,13 +426,18 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     const confPath = path.join(pgDataDir, 'postgresql.conf');
     const hardenedConf = [
       '',
-      '# AnbarMeh Enterprise Security Hardening — STRICT LOOPBACK ISOLATION',
+      '# AnbarMeh Enterprise Security Hardening — STRICT LOOPBACK ISOLATION & 500-USER WIN SERVER TUNING',
       "listen_addresses = '127.0.0.1'",
       `port = ${pgPort}`,
-      'max_connections = 100',
-      'shared_buffers = 128MB',
-      'effective_cache_size = 256MB',
-      'wal_level = replica',
+      'max_connections = 200',
+      'shared_buffers = 512MB',
+      'effective_cache_size = 2GB',
+      'work_mem = 4MB',
+      'maintenance_work_mem = 64MB',
+      'checkpoint_timeout = 15min',
+      'max_wal_size = 1GB',
+      'wal_level = minimal',
+      'max_wal_senders = 0',
       'synchronous_commit = on',
       'logging_collector = off',
       "password_encryption = 'scram-sha-256'",
@@ -433,6 +455,20 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     fs.writeFileSync(hbaPath, hardenedHba, 'utf-8');
   } else {
     pgPort = pgPort || 5439;
+    try {
+      const confPath = path.join(pgDataDir, 'postgresql.conf');
+      if (fs.existsSync(confPath)) {
+        const rawConf = fs.readFileSync(confPath, 'utf-8');
+        let nextConf = rawConf
+          .replace(/^\s*max_connections\s*=\s*(?:60|120)\b/gm, 'max_connections = 200')
+          .replace(/^\s*shared_buffers\s*=\s*(?:64MB|256MB)\b/gm, 'shared_buffers = 512MB')
+          .replace(/^\s*effective_cache_size\s*=\s*(?:192MB|1GB)\b/gm, 'effective_cache_size = 2GB')
+          .replace(/^\s*maintenance_work_mem\s*=\s*32MB\b/gm, 'maintenance_work_mem = 64MB');
+        if (nextConf !== rawConf) {
+          fs.writeFileSync(confPath, nextConf, 'utf-8');
+        }
+      }
+    } catch {}
   }
 
   activePgPort = pgPort;
@@ -660,12 +696,22 @@ async function launchDetachedSupervisorIfAvailable(dataDir) {
   const supScript = resolveSupervisorScriptPath();
   if (!supScript) return false;
 
+  // If an external supervisor is already booting PostgreSQL/API, wait patiently (up to 45s) instead of duplicating
+  if (isExternalSupervisorRunning(dataDir)) {
+    updateSplashStatus('در حال تکمیل راه‌اندازی پایگاه داده PostgreSQL 16 و هسته سرور...');
+    const ready = await waitForServerReady(activePort, 180);
+    if (ready) {
+      isManagedByExternalDaemon = true;
+      return true;
+    }
+  }
+
   // Try starting registered SYSTEM Scheduled Task first on Windows
   if (process.platform === 'win32') {
     const runTask = await runCommandAsync('schtasks', ['/Run', '/TN', 'AnbarMehEnterpriseServerDaemon'], {}, 5000);
     if (runTask.ok) {
       updateSplashStatus('در حال اتصال به سرویس ۲۴ ساعته پس‌زمینه ویندوز...');
-      const ready = await waitForServerReady(activePort, 40);
+      const ready = await waitForServerReady(activePort, 180);
       if (ready) {
         isManagedByExternalDaemon = true;
         return true;
@@ -690,7 +736,7 @@ async function launchDetachedSupervisorIfAvailable(dataDir) {
     child.unref();
     isManagedByExternalDaemon = true;
     updateSplashStatus('در حال راه‌اندازی سرویس دائمی پس‌زمینه و PostgreSQL 16...');
-    return await waitForServerReady(activePort, 50);
+    return await waitForServerReady(activePort, 180);
   } catch (err) {
     console.warn('[Daemon] Could not launch detached supervisor:', err?.message);
     return false;
@@ -771,6 +817,7 @@ async function startCentralServer(dataDir, forceRestart = false) {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
+      UV_THREADPOOL_SIZE: '16',
       PORT: String(activePort),
       DATA_DIR: dataDir,
     },
@@ -952,6 +999,13 @@ function createWindow(showImmediately = !startHiddenInTray) {
   });
 
   mainWindow.on('close', (event) => {
+    if (!isQuitting && isManagedByExternalDaemon) {
+      // External 24/7 SYSTEM/background supervisor keeps PostgreSQL + API online:
+      // close the Chromium GUI cleanly to free ~400MB RAM on Windows Server!
+      explicitFullStop = false;
+      isQuitting = true;
+      return;
+    }
     if (!isQuitting && tray) {
       event.preventDefault();
       mainWindow?.hide();
@@ -962,13 +1016,31 @@ function createWindow(showImmediately = !startHiddenInTray) {
     mainWindow = null;
   });
 
+  const latestConfiguredPort = resolveConfiguredPort(activeDataDir || resolveAppDataDir());
+  if (latestConfiguredPort && latestConfiguredPort !== activePort) {
+    activePort = latestConfiguredPort;
+    refreshSystemTrayMenu();
+  }
   mainWindow.loadURL(`http://127.0.0.1:${activePort}`);
 }
 
-ipcMain.handle('server:get-active-port', () => activePort);
+ipcMain.handle('server:get-active-port', () => {
+  const dataDir = activeDataDir || resolveAppDataDir();
+  const latest = resolveConfiguredPort(dataDir);
+  if (latest && latest !== activePort) {
+    activePort = latest;
+    refreshSystemTrayMenu();
+  }
+  return activePort;
+});
 
 ipcMain.handle('server:get-daemon-status', () => {
   const dataDir = activeDataDir || resolveAppDataDir();
+  const latest = resolveConfiguredPort(dataDir);
+  if (latest && latest !== activePort) {
+    activePort = latest;
+    refreshSystemTrayMenu();
+  }
   return {
     activePort,
     activePgPort,
@@ -1070,9 +1142,11 @@ app.whenReady().then(async () => {
   activeDataDir = dataDir;
 
   if (app.isPackaged && process.platform === 'win32') {
+    // 24/7 Boot Daemon (AnbarMehEnterpriseServerDaemon) handles startup as SYSTEM;
+    // do not auto-launch heavy Chromium GUI at every Windows Server RDP login.
     try {
       app.setLoginItemSettings({
-        openAtLogin: true,
+        openAtLogin: false,
         args: ['--background'],
       });
     } catch {}

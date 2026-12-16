@@ -16,6 +16,9 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const VENDOR_DIR = path.join(ROOT_DIR, 'vendor');
 const PGSQL_DIR = path.join(VENDOR_DIR, 'pgsql');
 const PGSQL_BIN_EXE = path.join(PGSQL_DIR, 'bin', 'postgres.exe');
+const VCREDIST_DIR = path.join(VENDOR_DIR, 'vcredist');
+const VCREDIST_EXE = path.join(VCREDIST_DIR, 'vc_redist.x64.exe');
+const VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe';
 
 const PG_DOWNLOAD_URLS = [
   'https://get.enterprisedb.com/postgresql/postgresql-16.9-1-windows-x64-binaries.zip',
@@ -143,6 +146,54 @@ function extractZipWindows(zipPath, destDir) {
   }
 }
 
+function ensurePostgresVcRuntimeDlls() {
+  if (process.platform !== 'win32') return;
+  const pgBinDir = path.join(PGSQL_DIR, 'bin');
+  if (!fs.existsSync(pgBinDir)) return;
+  const sys32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const dlls = ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'concrt140.dll'];
+  for (const dll of dlls) {
+    const dest = path.join(pgBinDir, dll);
+    const src = path.join(sys32, dll);
+    if (!fs.existsSync(dest) && fs.existsSync(src)) {
+      try {
+        fs.copyFileSync(src, dest);
+        console.log(`   Bundled ${dll} into vendor/pgsql/bin for clean Windows Server 2022 compatibility.`);
+      } catch (_) {}
+    }
+  }
+}
+
+async function ensureBundledVcRedist() {
+  fs.mkdirSync(VCREDIST_DIR, { recursive: true });
+  const markerPath = path.join(VCREDIST_DIR, 'vcredist.info');
+  if (!fs.existsSync(markerPath)) {
+    fs.writeFileSync(markerPath, 'Microsoft Visual C++ 2015-2022 Redistributable (x64)\n', 'utf-8');
+  }
+
+  if (fs.existsSync(VCREDIST_EXE)) {
+    try {
+      if (fs.statSync(VCREDIST_EXE).size > 10 * 1024 * 1024) {
+        console.log('[OK] vendor/vcredist/vc_redist.x64.exe is already cached (skipping download).');
+        return;
+      }
+    } catch (_) {}
+  }
+
+  console.log('   Downloading Microsoft Visual C++ 2015-2022 Redistributable (x64)...');
+  try {
+    const bytes = await downloadFile(VC_REDIST_URL, VCREDIST_EXE);
+    if (bytes > 10 * 1024 * 1024) {
+      console.log(`[OK] Bundled vc_redist.x64.exe (${(bytes / (1024 * 1024)).toFixed(1)} MB) for clean Windows Server 2022 setups.`);
+      return;
+    }
+    try { fs.unlinkSync(VCREDIST_EXE); } catch (_) {}
+  } catch (err) {
+    console.warn(`[WARN] Could not download vc_redist.x64.exe (${err.message}). App-local runtime DLLs in vendor/pgsql/bin remain bundled.`);
+    try { fs.unlinkSync(VCREDIST_EXE); } catch (_) {}
+  }
+}
+
 function trimBundledPostgres() {
   const removable = ['pgAdmin 4', 'doc', 'StackBuilder', 'symbols', 'include'];
   for (const name of removable) {
@@ -161,6 +212,7 @@ async function ensureBundledPostgres() {
   if (fs.existsSync(PGSQL_BIN_EXE)) {
     console.log('[OK] vendor/pgsql/bin/postgres.exe is already ready (skipping download).');
     trimBundledPostgres();
+    ensurePostgresVcRuntimeDlls();
     return;
   }
 
@@ -223,6 +275,7 @@ async function ensureBundledPostgres() {
 
   console.log('   Trimming non-essential PostgreSQL files (pgAdmin, docs, symbols, include)...');
   trimBundledPostgres();
+  ensurePostgresVcRuntimeDlls();
   console.log('[OK] PostgreSQL 16 engine is ready inside vendor/pgsql.');
 }
 
@@ -272,6 +325,7 @@ async function main() {
 
   if (mode === 'server') {
     await ensureBundledPostgres();
+    await ensureBundledVcRedist();
 
     console.log('');
     console.log('[2/5] Installing project dependencies (npm install)...');

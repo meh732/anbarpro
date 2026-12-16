@@ -313,12 +313,16 @@ function updatePostgresConfPort(confPath, newPort) {
 }
 
 function runCommandAsync(exePath, args, extraEnv = {}, timeoutMs = 45000) {
+  const exeDir = path.dirname(process.execPath);
+  const binDir = path.dirname(exePath);
+  const currentPath = process.env.PATH || process.env.Path || '';
+  const mergedPath = [binDir, exeDir, currentPath].filter(Boolean).join(path.delimiter);
   return new Promise((resolve) => {
     execFile(
       exePath,
       args,
       {
-        env: { ...process.env, ...extraEnv },
+        env: { ...process.env, PATH: mergedPath, Path: mergedPath, ...extraEnv },
         windowsHide: true,
         timeout: timeoutMs,
       },
@@ -394,6 +398,11 @@ async function ensureEmbeddedPostgresReady(dataDir) {
 
   if (isFirstInit) {
     appendSupervisorLog('INFO', 'Initializing Embedded PostgreSQL 16 cluster (127.0.0.1 loopback-only)...');
+    if (fs.existsSync(pgDataDir)) {
+      try {
+        fs.rmSync(pgDataDir, { recursive: true, force: true });
+      } catch {}
+    }
     fs.mkdirSync(pgDataDir, { recursive: true });
     pgPort = await pickAvailablePostgresPort(5439);
 
@@ -407,7 +416,13 @@ async function ensureEmbeddedPostgresReady(dataDir) {
         60000
       );
       if (!initRes.ok) {
-        appendSupervisorLog('ERR', `initdb failed: ${initRes.stderr || initRes.stdout}`);
+        const isMissingDll = initRes.code === 3221225781 || initRes.code === -1073741515;
+        appendSupervisorLog(
+          'ERR',
+          isMissingDll
+            ? 'initdb failed with 0xC0000135 (missing Visual C++ 2015-2022 Redistributable x64 / vcruntime140.dll).'
+            : `initdb failed (code ${initRes.code}): ${initRes.stderr || initRes.stdout}`
+        );
         return false;
       }
     } finally {
@@ -419,13 +434,18 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     const confPath = path.join(pgDataDir, 'postgresql.conf');
     const hardenedConf = [
       '',
-      '# AnbarMeh Enterprise Security Hardening — STRICT LOOPBACK ISOLATION',
+      '# AnbarMeh Enterprise Security Hardening — STRICT LOOPBACK ISOLATION & 500-USER WIN SERVER TUNING',
       "listen_addresses = '127.0.0.1'",
       `port = ${pgPort}`,
-      'max_connections = 100',
-      'shared_buffers = 128MB',
-      'effective_cache_size = 256MB',
-      'wal_level = replica',
+      'max_connections = 200',
+      'shared_buffers = 512MB',
+      'effective_cache_size = 2GB',
+      'work_mem = 4MB',
+      'maintenance_work_mem = 64MB',
+      'checkpoint_timeout = 15min',
+      'max_wal_size = 1GB',
+      'wal_level = minimal',
+      'max_wal_senders = 0',
       'synchronous_commit = on',
       'logging_collector = off',
       "password_encryption = 'scram-sha-256'",
@@ -443,6 +463,21 @@ async function ensureEmbeddedPostgresReady(dataDir) {
     fs.writeFileSync(hbaPath, hardenedHba, 'utf-8');
   } else {
     pgPort = pgPort || 5439;
+    // Upgrade legacy 60/120-connection & 64MB/256MB buffer configs safely for 500+ concurrent users
+    try {
+      const confPath = path.join(pgDataDir, 'postgresql.conf');
+      if (fs.existsSync(confPath)) {
+        const rawConf = fs.readFileSync(confPath, 'utf-8');
+        let nextConf = rawConf
+          .replace(/^\s*max_connections\s*=\s*(?:60|120)\b/gm, 'max_connections = 200')
+          .replace(/^\s*shared_buffers\s*=\s*(?:64MB|256MB)\b/gm, 'shared_buffers = 512MB')
+          .replace(/^\s*effective_cache_size\s*=\s*(?:192MB|1GB)\b/gm, 'effective_cache_size = 2GB')
+          .replace(/^\s*maintenance_work_mem\s*=\s*32MB\b/gm, 'maintenance_work_mem = 64MB');
+        if (nextConf !== rawConf) {
+          fs.writeFileSync(confPath, nextConf, 'utf-8');
+        }
+      }
+    } catch {}
   }
 
   activePgPort = pgPort;
@@ -659,6 +694,7 @@ async function startCentralServer(dataDir) {
       ...process.env,
       ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
+      UV_THREADPOOL_SIZE: '16',
       PORT: String(activePort),
       DATA_DIR: dataDir,
     },
@@ -715,6 +751,32 @@ async function shutdownSupervisor(signal) {
   process.exit(0);
 }
 
+function isTcpPortAccepting(port, timeoutMs = 600) {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: '127.0.0.1', port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+  });
+}
+
+async function isEmbeddedPostgresHealthyFast(dataDir) {
+  if (!activePgPort) return false;
+  const pidInfo = readPostmasterPidInfo(path.join(dataDir, 'pgdata'));
+  if (!pidInfo.exists || !pidInfo.pid || !isPidAlive(pidInfo.pid)) {
+    return false;
+  }
+  return await isTcpPortAccepting(pidInfo.port || activePgPort, 600);
+}
+
 async function main() {
   const dataDir = resolveAppDataDir();
   acquireSupervisorLock(dataDir);
@@ -723,13 +785,22 @@ async function main() {
   await ensureEmbeddedPostgresReady(dataDir);
   await startCentralServer(dataDir);
 
-  // Lightweight self-healing watchdog: keep Embedded PostgreSQL + Backend API alive 24/7
+  // Zero-spawn lightweight self-healing watchdog (only spawns pg_ctl/recovery if PG or API stops responding)
   setInterval(async () => {
     if (isShuttingDown) return;
     try {
-      const pgReady = await ensureEmbeddedPostgresReady(dataDir);
+      const configuredPort = resolveConfiguredPort(dataDir);
+      if (configuredPort && configuredPort !== activePort) {
+        if ((await probePortIdentity(configuredPort)) === 'anbarmeh') {
+          activePort = configuredPort;
+        }
+      }
+      let pgReady = await isEmbeddedPostgresHealthyFast(dataDir);
+      if (!pgReady) {
+        pgReady = await ensureEmbeddedPostgresReady(dataDir);
+      }
       if (pgReady && !serverProcess) {
-        const identity = await probePortIdentity(resolveConfiguredPort(dataDir));
+        const identity = await probePortIdentity(configuredPort);
         if (identity !== 'anbarmeh') {
           await startCentralServer(dataDir);
         }
@@ -738,7 +809,7 @@ async function main() {
     } catch (err) {
       appendSupervisorLog('WARN', `Watchdog tick error: ${err?.message}`);
     }
-  }, 15000);
+  }, 30000);
 
   process.on('SIGTERM', () => void shutdownSupervisor('SIGTERM'));
   process.on('SIGINT', () => void shutdownSupervisor('SIGINT'));

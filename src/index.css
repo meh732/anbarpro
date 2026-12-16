@@ -49,16 +49,13 @@
 }
 
 .liquid-blob-1 {
-  animation: floatBlob1 25s infinite ease-in-out;
-  will-change: transform;
+  transform: translate3d(0, 0, 0);
 }
 .liquid-blob-2 {
-  animation: floatBlob2 30s infinite ease-in-out;
-  will-change: transform;
+  transform: translate3d(0, 0, 0) scale(1.05);
 }
 .liquid-blob-3 {
-  animation: floatBlob3 22s infinite ease-in-out;
-  will-change: transform;
+  transform: translate3d(0, 0, 0);
 }
 
 /* Realist Glass Water Droplet Effect */
@@ -92,14 +89,10 @@
   filter: blur(0.5px);
 }
 
-.droplet-anim-1 {
-  animation: floatDroplet 15s infinite ease-in-out;
-}
-.droplet-anim-2 {
-  animation: floatDroplet 18s infinite ease-in-out alternate;
-}
+.droplet-anim-1,
+.droplet-anim-2,
 .droplet-anim-3 {
-  animation: floatDroplet 16s infinite ease-in-out 2s;
+  transform: translate3d(0, 0, 0);
 }
 
 /* Custom premium iOS Liquid Glass utilities with high performance */
@@ -350,7 +343,21 @@ body.lite-mode-active .glass-dropdown {
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08) !important;
 }
 
-/* Strip transparency from other utility classes in Simple Mode */
+/* Strip transparency and backdrop blur from glass buttons & utility classes in Simple Mode */
+body.lite-mode-active .glass-btn-active {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: 0 2px 6px rgba(79, 70, 229, 0.25) !important;
+}
+
+body.lite-mode-active .glass-btn-active:hover {
+  transform: none !important;
+  box-shadow: 0 4px 10px rgba(79, 70, 229, 0.3) !important;
+}
+
+body.lite-mode-active .bg-white\/40,
+body.lite-mode-active .bg-white\/50,
+body.lite-mode-active .bg-white\/60,
 body.lite-mode-active .bg-white\/70,
 body.lite-mode-active .bg-white\/80,
 body.lite-mode-active .bg-white\/90,
@@ -360,11 +367,27 @@ body.lite-mode-active .bg-white\/95 {
   -webkit-backdrop-filter: none !important;
 }
 
+body.lite-mode-active .backdrop-blur,
+body.lite-mode-active .backdrop-blur-sm,
 body.lite-mode-active .backdrop-blur-md,
 body.lite-mode-active .backdrop-blur-lg,
-body.lite-mode-active .backdrop-blur-xl {
+body.lite-mode-active .backdrop-blur-xl,
+body.lite-mode-active .backdrop-blur-2xl,
+body.lite-mode-active .backdrop-blur-3xl {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+
+body.lite-mode-active .liquid-blob-1,
+body.lite-mode-active .liquid-blob-2,
+body.lite-mode-active .liquid-blob-3,
+body.lite-mode-active .glass-droplet {
+  display: none !important;
+}
+
+body.lite-mode-active .animate-pulse,
+body.lite-mode-active .animate-ping {
+  animation: none !important;
 }
 
 /* ========================================================================= */

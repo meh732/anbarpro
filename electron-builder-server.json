@@ -51,6 +51,10 @@
       "to": "pgsql"
     },
     {
+      "from": "vendor/vcredist",
+      "to": "vcredist"
+    },
+    {
       "from": "public/favicon.ico",
       "to": "public/favicon.ico"
     },
