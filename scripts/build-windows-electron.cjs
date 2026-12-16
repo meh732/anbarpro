@@ -241,12 +241,13 @@ function clearWinCodeSignCache() {
 function ensureElectronPackages() {
   const hasElectron = fs.existsSync(path.join(ROOT_DIR, 'node_modules', 'electron', 'package.json'));
   const hasBuilder = fs.existsSync(path.join(ROOT_DIR, 'node_modules', 'electron-builder', 'package.json'));
-  if (hasElectron && hasBuilder) {
-    console.log('[OK] electron & electron-builder are already installed.');
+  const hasRcedit = fs.existsSync(path.join(ROOT_DIR, 'node_modules', 'rcedit', 'bin', 'rcedit-x64.exe'));
+  if (hasElectron && hasBuilder && hasRcedit) {
+    console.log('[OK] electron, electron-builder & rcedit are already installed.');
     return;
   }
-  console.log('   Installing electron@33 and electron-builder@25 (--no-save)...');
-  runCmd('npm', ['install', '--no-save', 'electron@33', 'electron-builder@25']);
+  console.log('   Installing electron@33, electron-builder@25 & rcedit (--no-save)...');
+  runCmd('npm', ['install', '--no-save', 'electron@33', 'electron-builder@25', 'rcedit']);
 }
 
 function openOutputFolder(dirPath) {
@@ -322,6 +323,7 @@ async function main() {
   } else {
     console.log('[1/2] Checking Electron Builder packages...');
     ensureElectronPackages();
+    runCmd('node', ['scripts/generate-tauri-icons.cjs']);
 
     console.log('');
     console.log('[2/2] Packaging AnbarMeh Enterprise Client Setup .exe...');

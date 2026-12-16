@@ -1,6 +1,7 @@
 {
   "appId": "com.anbarmeh.enterprise.server",
   "productName": "AnbarMeh Enterprise Server",
+  "afterPack": "electron/after-pack.cjs",
   "directories": {
     "output": "dist-electron-server"
   },

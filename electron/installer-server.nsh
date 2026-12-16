@@ -126,6 +126,9 @@
 
     DetailPrint "Starting AnbarMeh 24/7 PostgreSQL + Backend API service immediately..."
     nsExec::ExecToLog 'schtasks /Run /TN "AnbarMehEnterpriseServerDaemon"'
+
+    DetailPrint "Refreshing Windows shell icon cache..."
+    nsExec::ExecToLog 'ie4uinit.exe -show'
   !macroend
 !endif
 

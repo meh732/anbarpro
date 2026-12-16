@@ -1,6 +1,7 @@
 {
   "appId": "com.anbarmeh.enterprise.client",
   "productName": "AnbarMeh Enterprise Client",
+  "afterPack": "electron/after-pack.cjs",
   "directories": {
     "output": "dist-electron-client"
   },
