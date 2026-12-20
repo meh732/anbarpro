@@ -11,7 +11,7 @@ export const PurchaseRequestsView: React.FC = () => {
   const { 
     purchaseRequests, items, inventory, warehouses, currentUser, companyName,
     createPurchaseRequest, updatePurchaseRequest, updatePurchaseRequestStatus, deletePurchaseRequest,
-    hasActionPermission
+    hasActionPermission, setActiveTab
   } = useApp();
 
   const canAdd = hasActionPermission('add');
@@ -20,19 +20,39 @@ export const PurchaseRequestsView: React.FC = () => {
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingReq, setEditingReq] = useState<PurchaseRequest | null>(null);
+  const [confirmDeleteReq, setConfirmDeleteReq] = useState<PurchaseRequest | null>(null);
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const showToast = (type: 'success' | 'error', text: string) => {
+    setToast({ type, text });
+    window.setTimeout(() => setToast(prev => (prev?.text === text ? null : prev)), 4000);
+  };
+
+  const generateNextRequestNumber = () => {
+    const existingNums = new Set(purchaseRequests.map(r => r.requestNumber.trim()));
+    const year = new Date().toLocaleDateString('fa-IR').split('/')[0].replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 1776)) || '1404';
+    let seq = purchaseRequests.length + 1;
+    let candidate = `REQ-${year}-${String(seq).padStart(3, '0')}`;
+    while (existingNums.has(candidate)) {
+      seq++;
+      candidate = `REQ-${year}-${String(seq).padStart(3, '0')}`;
+    }
+    return candidate;
+  };
 
   // Official Document Modal
   const [activeOfficialDoc, setActiveOfficialDoc] = useState<OfficialDocData | null>(null);
 
   // Form State
-  const [requestNumber, setRequestNumber] = useState(`REQ-2026-${Math.floor(100 + Math.random() * 900)}`);
+  const [requestNumber, setRequestNumber] = useState('');
   const [requestingUnit, setRequestingUnit] = useState('واحد خط مونتاژ و SMD');
   const [urgency, setUrgency] = useState<'Normal' | 'High' | 'Immediate'>('Normal');
   const [status, setStatus] = useState<PurchaseRequestStatus>('Pending');
   const [notes, setNotes] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
 
   const [reqItems, setReqItems] = useState<{ itemId: string; quantity: number; reason: string }[]>([
-    { itemId: items[0]?.id || '', quantity: 100, reason: 'کسر قطعه در پروژه جاری' }
+    { itemId: items[0]?.id || '', quantity: 1, reason: 'کسر قطعه در پروژه جاری' }
   ]);
 
   const statusBadges: Record<PurchaseRequestStatus, { label: string; style: string }> = {
@@ -73,18 +93,20 @@ export const PurchaseRequestsView: React.FC = () => {
 
   const handleOpenNew = () => {
     setEditingReq(null);
-    setRequestNumber(`REQ-2026-${Math.floor(100 + Math.random() * 900)}`);
+    setFormError(null);
+    setRequestNumber(generateNextRequestNumber());
     setRequestingUnit('واحد خط مونتاژ و SMD');
     setUrgency('Normal');
     setStatus('Pending');
     setNotes('');
-    setReqItems([{ itemId: items[0]?.id || '', quantity: 100, reason: 'کسر قطعه در پروژه جاری' }]);
+    setReqItems([{ itemId: items[0]?.id || '', quantity: 1, reason: 'کسر قطعه در پروژه جاری' }]);
     setIsModalOpen(true);
   };
 
   const handleOpenEdit = (req: PurchaseRequest, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     setEditingReq(req);
+    setFormError(null);
     setRequestNumber(req.requestNumber);
     setRequestingUnit(req.requestingUnit);
     setUrgency(req.urgency);
@@ -96,57 +118,113 @@ export const PurchaseRequestsView: React.FC = () => {
 
   const handleDelete = (req: PurchaseRequest, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    if (confirm(`آیا از حذف درخواست کالا "${req.requestNumber}" اطمینان دارید؟`)) {
-      deletePurchaseRequest(req.id);
-    }
+    setConfirmDeleteReq(req);
+  };
+
+  const handleConfirmDelete = () => {
+    if (!confirmDeleteReq) return;
+    deletePurchaseRequest(confirmDeleteReq.id);
+    showToast('success', `درخواست کالا "${confirmDeleteReq.requestNumber}" حذف شد.`);
+    setConfirmDeleteReq(null);
+  };
+
+  const handleAddReqRow = () => {
+    setReqItems(prev => [...prev, { itemId: items[0]?.id || '', quantity: 1, reason: '' }]);
+  };
+
+  const handleRemoveReqRow = (index: number) => {
+    if (reqItems.length <= 1) return;
+    setReqItems(prev => prev.filter((_, i) => i !== index));
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+
+    const trimmedNum = requestNumber.trim();
+    if (!trimmedNum) {
+      setFormError('شماره درخواست نمی‌تواند خالی باشد.');
+      return;
+    }
+
+    const duplicate = purchaseRequests.some(
+      r => r.requestNumber.trim().toLowerCase() === trimmedNum.toLowerCase() && r.id !== editingReq?.id
+    );
+    if (duplicate) {
+      setFormError(`شماره درخواست «${trimmedNum}» قبلاً ثبت شده است.`);
+      return;
+    }
+
+    const validItems = reqItems.filter(it => it.itemId && Number(it.quantity) > 0);
+    if (validItems.length === 0) {
+      setFormError('حداقل یک قلم کالا با تعداد مثبت وارد کنید.');
+      return;
+    }
+    if (validItems.length !== reqItems.length) {
+      setFormError('همه ردیف‌های کالا باید دارای نام کالا و تعداد بزرگ‌تر از صفر باشند.');
+      return;
+    }
+
     if (editingReq) {
       updatePurchaseRequest(editingReq.id, {
-        requestNumber,
-        requestingUnit,
+        requestNumber: trimmedNum,
+        requestingUnit: requestingUnit.trim(),
         urgency,
         status,
-        items: reqItems,
+        items: validItems,
         notes,
       });
-      alert('درخواست کالا با موفقیت به‌روزرسانی شد.');
+      showToast('success', `درخواست کالا "${trimmedNum}" با موفقیت به‌روزرسانی شد.`);
     } else {
       createPurchaseRequest({
-        requestNumber,
+        requestNumber: trimmedNum,
         date: new Date().toLocaleDateString('fa-IR'),
-        requestingUnit,
+        requestingUnit: requestingUnit.trim(),
         requesterName: currentUser.fullName,
         urgency,
         status: 'Pending',
-        items: reqItems,
+        items: validItems,
         notes,
       });
-      alert('درخواست کالا با موفقیت ثبت شد و جهت بررسی موجودی انبار ارسال گردید.');
+      showToast('success', `درخواست کالا "${trimmedNum}" ثبت شد و جهت بررسی موجودی انبار ارسال گردید.`);
     }
     setIsModalOpen(false);
   };
 
   return (
-    <div className="space-y-6 animate-fadeIn">
+    <div className="space-y-5 animate-fadeIn">
+      {/* Non-blocking Toast Banner */}
+      {toast && (
+        <div
+          className={`fixed bottom-20 sm:bottom-6 left-4 right-4 sm:left-6 sm:right-auto sm:max-w-md z-50 px-4 py-3 rounded-xl border shadow-lg text-xs font-bold flex items-center justify-between gap-3 ${
+            toast.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button onClick={() => setToast(null)} className="text-current opacity-70 hover:opacity-100 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Header Banner */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-5 rounded-xl border border-slate-200 shadow-2xs">
         <div>
-          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <FileCheck className="w-5 h-5 text-indigo-600" />
+          <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+            <FileCheck className="w-5 h-5 text-[#1e3a5f]" />
             درخواست‌های داخلی کالا و ارجاع به واحد خرید
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            روند هوشمند: ثبت درخواست سرشیفت ➔ بررسی خودکار موجودی انبار ➔ تحویل یا ارجاع به سفارش خرید
+            روند کاری: ثبت درخواست سرشیفت ➔ بررسی موجودی انبار ➔ تحویل/حواله یا ارجاع به سفارش خرید
           </p>
         </div>
 
         {canAdd && (
           <button
             onClick={handleOpenNew}
-            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-xs flex items-center justify-center gap-2 transition-all shadow-2xs active:scale-95 shrink-0 cursor-pointer"
+            className="px-4 py-2 bg-[#1e3a5f] hover:bg-[#162d4a] text-white font-semibold rounded-lg text-xs flex items-center justify-center gap-2 transition-colors shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             ثبت درخواست کالا / قطعه
@@ -257,16 +335,30 @@ export const PurchaseRequestsView: React.FC = () => {
                             )
                           )}
                           {req.status === 'Approved_InStock' && (
-                            canEdit ? (
+                            <div className="flex flex-wrap items-center justify-center gap-1">
                               <button
-                                onClick={() => updatePurchaseRequestStatus(req.id, 'Fulfilled')}
-                                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded text-[10px] font-medium border border-slate-200"
+                                onClick={() => setActiveTab('stock_movement')}
+                                className="px-2 py-1 bg-[#1e3a5f] hover:bg-[#162d4a] text-white rounded text-[10px] font-semibold cursor-pointer"
+                                title="رفتن به صفحه ثبت حواله خروج انبار"
                               >
-                                تحویل نهایی
+                                صدور حواله
                               </button>
-                            ) : (
-                              <span className="text-[10px] text-slate-400">فاقد دسترسی ویرایش</span>
-                            )
+                              <button
+                                onClick={() => setActiveTab('transfers')}
+                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded text-[10px] font-semibold cursor-pointer"
+                                title="رفتن به انتقال بین انبارها"
+                              >
+                                انتقال
+                              </button>
+                              {canEdit && (
+                                <button
+                                  onClick={() => updatePurchaseRequestStatus(req.id, 'Fulfilled')}
+                                  className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded text-[10px] font-semibold border border-emerald-200 cursor-pointer"
+                                >
+                                  تحویل نهایی
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
                       </td>
@@ -323,6 +415,12 @@ export const PurchaseRequestsView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="p-5 space-y-4">
+              {formError && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">شماره درخواست</label>
@@ -372,36 +470,75 @@ export const PurchaseRequestsView: React.FC = () => {
 
               {/* Items */}
               <div className="space-y-2">
-                <label className="block text-xs font-bold text-slate-700">قطعه مورد نیاز:</label>
-                {reqItems.map((it, idx) => (
-                  <div key={idx} className="flex gap-2 bg-slate-50 p-2 rounded-xl border border-slate-200">
-                    <select
-                      value={it.itemId}
-                      onChange={(e) => {
-                        const copy = [...reqItems];
-                        copy[idx].itemId = e.target.value;
-                        setReqItems(copy);
-                      }}
-                      className="flex-1 px-2 py-1 bg-white border border-slate-200 rounded text-xs text-slate-800"
-                    >
-                      {items.map(i => (
-                        <option key={i.id} value={i.id}>{i.name} ({i.code})</option>
-                      ))}
-                    </select>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-bold text-slate-700">اقلام مورد نیاز:</label>
+                  <button
+                    type="button"
+                    onClick={handleAddReqRow}
+                    className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-[#1e3a5f] border border-slate-200 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    افزودن ردیف کالا
+                  </button>
+                </div>
+                <div className="space-y-2 max-h-56 overflow-y-auto">
+                  {reqItems.map((it, idx) => (
+                    <div key={idx} className="flex flex-col sm:flex-row gap-2 bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                      <select
+                        value={it.itemId}
+                        onChange={(e) => {
+                          const copy = [...reqItems];
+                          copy[idx] = { ...copy[idx], itemId: e.target.value };
+                          setReqItems(copy);
+                        }}
+                        className="flex-1 px-2.5 py-1.5 bg-white border border-slate-200 rounded text-xs text-slate-800"
+                      >
+                        {items.map(i => (
+                          <option key={i.id} value={i.id}>{i.name} ({i.code})</option>
+                        ))}
+                      </select>
 
-                    <input
-                      type="number"
-                      min={1}
-                      value={it.quantity}
-                      onChange={(e) => {
-                        const copy = [...reqItems];
-                        copy[idx].quantity = Number(e.target.value);
-                        setReqItems(copy);
-                      }}
-                      className="w-20 px-2 py-1 bg-white border border-slate-200 rounded text-xs text-slate-800 font-mono text-center"
-                    />
-                  </div>
-                ))}
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          required
+                          value={it.quantity}
+                          onChange={(e) => {
+                            const copy = [...reqItems];
+                            copy[idx] = { ...copy[idx], quantity: Number(e.target.value) };
+                            setReqItems(copy);
+                          }}
+                          className="w-20 px-2 py-1.5 bg-white border border-slate-200 rounded text-xs text-slate-800 font-mono tabular-nums text-center"
+                          placeholder="تعداد"
+                        />
+
+                        <input
+                          type="text"
+                          value={it.reason || ''}
+                          onChange={(e) => {
+                            const copy = [...reqItems];
+                            copy[idx] = { ...copy[idx], reason: e.target.value };
+                            setReqItems(copy);
+                          }}
+                          className="flex-1 sm:w-36 px-2 py-1.5 bg-white border border-slate-200 rounded text-xs text-slate-700"
+                          placeholder="دلیل نیاز"
+                        />
+
+                        {reqItems.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveReqRow(idx)}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
+                            title="حذف ردیف"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               <div>
@@ -431,6 +568,41 @@ export const PurchaseRequestsView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Inline Delete Confirmation Modal */}
+      {confirmDeleteReq && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-sm shadow-xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-rose-50 text-rose-600 border border-rose-200">
+                <Trash2 className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">تایید حذف درخواست کالا</h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  آیا از حذف درخواست «<span className="font-mono font-bold">{confirmDeleteReq.requestNumber}</span>» اطمینان دارید؟
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteReq(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold cursor-pointer"
+              >
+                بله، حذف شود
+              </button>
+            </div>
           </div>
         </div>
       )}

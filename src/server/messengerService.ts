@@ -1,6 +1,7 @@
 import http from 'http';
 import https from 'https';
 import net from 'net';
+import dns from 'dns';
 import crypto from 'crypto';
 import { URL } from 'url';
 import { MessengerBackupConfig, TelegramConfig, BaleConfig } from '../types';
@@ -114,8 +115,35 @@ async function getProxyAgent(proxyUrl?: string): Promise<http.Agent | https.Agen
   }
 }
 
+const MAX_MESSENGER_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+async function assertResolvedHostIsPublic(hostname: string): Promise<void> {
+  const cleanHost = String(hostname || '').trim().replace(/^\[|\]$/g, '');
+  if (!cleanHost) throw new Error('BLOCKED_PRIVATE_OUTBOUND_HOST');
+  if (net.isIP(cleanHost)) {
+    if (isPrivateOrReservedIpOrHost(cleanHost, false)) {
+      throw new Error('BLOCKED_PRIVATE_OUTBOUND_HOST');
+    }
+    return;
+  }
+  try {
+    const records = await dns.promises.lookup(cleanHost, { all: true });
+    if (!Array.isArray(records) || records.length === 0) {
+      throw new Error('BLOCKED_PRIVATE_OUTBOUND_HOST');
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIpOrHost(rec.address, false)) {
+        throw new Error('BLOCKED_PRIVATE_OUTBOUND_HOST');
+      }
+    }
+  } catch (err: any) {
+    if (err?.message === 'BLOCKED_PRIVATE_OUTBOUND_HOST') throw err;
+    // Let subsequent HTTPS connect surface normal DNS/network timeout messages
+  }
+}
+
 /**
- * Low-level HTTP/HTTPS JSON & Form Request Helper with timeout & proxy support
+ * Low-level HTTP/HTTPS JSON & Form Request Helper with timeout, DNS validation & proxy support
  */
 async function executeHttpRequest(
   targetUrl: string,
@@ -130,6 +158,11 @@ async function executeHttpRequest(
   const parsedUrl = assertSafeOutboundUrl(targetUrl, 'api');
   const timeout = options.timeoutMs || 20000;
   const agent = await getProxyAgent(options.proxyUrl);
+
+  // Verify DNS records resolve strictly to public IPs when connecting directly (blocks DNS rebinding)
+  if (!agent) {
+    await assertResolvedHostIsPublic(parsedUrl.hostname);
+  }
 
   return new Promise((resolve, reject) => {
     const reqOptions: https.RequestOptions = {
@@ -148,7 +181,16 @@ async function executeHttpRequest(
 
     const req = https.request(reqOptions, (res) => {
       const chunks: Buffer[] = [];
-      res.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      let totalBytes = 0;
+      res.on('data', (chunk) => {
+        const buf = Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_MESSENGER_RESPONSE_BYTES) {
+          req.destroy(new Error('RESPONSE_TOO_LARGE'));
+          return;
+        }
+        chunks.push(buf);
+      });
       res.on('end', () => {
         const rawText = Buffer.concat(chunks).toString('utf8');
         let parsedData: any = {};

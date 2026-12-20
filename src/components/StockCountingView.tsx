@@ -61,6 +61,7 @@ export const StockCountingView: React.FC = () => {
   const [showMinutesModal, setShowMinutesModal] = useState<boolean>(false);
   const [showReconcileModal, setShowReconcileModal] = useState<boolean>(false);
   const [reconcileAccepted, setReconcileAccepted] = useState<boolean>(false);
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState<boolean>(false);
   const [showFiscalYearModal, setShowFiscalYearModal] = useState<boolean>(false);
   const [nextYearCode, setNextYearCode] = useState<string>('1405');
   const [nextYearTitle, setNextYearTitle] = useState<string>('سال مالی ۱۴۰۵');
@@ -142,7 +143,7 @@ export const StockCountingView: React.FC = () => {
         unit: it.unit,
         locationInRack: it.locationInRack || 'نامشخص',
         tagNumber: `TAG-${tagCounter++}`,
-        unitPrice: it.price || 0,
+        unitPrice: it.unitPrice || it.price || 0,
       };
     });
 
@@ -182,18 +183,23 @@ export const StockCountingView: React.FC = () => {
     setIsBlindCountInitial(false);
   };
 
-  // Handle Cancel / Delete Session
+  // Handle Cancel / Delete Session (opens inline confirmation modal)
   const handleCancelSession = () => {
     if (!selectedSession) return;
-    if (window.confirm(`آیا از لغو و حذف دوره انبارگردانی شماره ${selectedSession.sessionNumber} (${selectedSession.warehouseName}) اطمینان دارید؟ این عمل غیرقابل بازگشت است.`)) {
-      deleteStockCountingSession(selectedSession.id);
-      const remaining = stockCountings.filter(s => s.id !== selectedSession.id);
-      setActiveSessionId(remaining[0]?.id || null);
-      setScanMessage({
-        text: `دوره انبارگردانی ${selectedSession.sessionNumber} با موفقیت لغو و حذف گردید.`,
-        type: 'info'
-      });
-    }
+    setConfirmCancelOpen(true);
+  };
+
+  const handleConfirmCancelSession = () => {
+    if (!selectedSession) return;
+    const deletedNum = selectedSession.sessionNumber;
+    deleteStockCountingSession(selectedSession.id);
+    const remaining = stockCountings.filter(s => s.id !== selectedSession.id);
+    setActiveSessionId(remaining[0]?.id || null);
+    setConfirmCancelOpen(false);
+    setScanMessage({
+      text: `دوره انبارگردانی ${deletedNum} با موفقیت لغو و حذف گردید.`,
+      type: 'info'
+    });
   };
 
   // Handle Quick Barcode / Serial Scan Submit (with Persian/Arabic digit normalization)
@@ -361,7 +367,8 @@ export const StockCountingView: React.FC = () => {
     return deficitItems.reduce((sum, it) => {
       const final = it.finalCount ?? it.firstCount ?? 0;
       const diff = Math.abs(final - it.systemQuantity);
-      const price = it.unitPrice || items.find(i => i.id === it.itemId)?.price || 0;
+      const matchedIt = items.find(i => i.id === it.itemId);
+      const price = it.unitPrice || matchedIt?.unitPrice || matchedIt?.price || 0;
       return sum + (diff * price);
     }, 0);
   }, [deficitItems, items]);
@@ -370,7 +377,8 @@ export const StockCountingView: React.FC = () => {
     return surplusItems.reduce((sum, it) => {
       const final = it.finalCount ?? it.firstCount ?? 0;
       const diff = final - it.systemQuantity;
-      const price = it.unitPrice || items.find(i => i.id === it.itemId)?.price || 0;
+      const matchedIt = items.find(i => i.id === it.itemId);
+      const price = it.unitPrice || matchedIt?.unitPrice || matchedIt?.price || 0;
       return sum + (diff * price);
     }, 0);
   }, [surplusItems, items]);
@@ -451,7 +459,8 @@ export const StockCountingView: React.FC = () => {
         else statusText = `مازاد (+${diffNumber})`;
       }
 
-      const price = it.unitPrice || items.find(i => i.id === it.itemId)?.price || 0;
+      const matchedIt = items.find(i => i.id === it.itemId);
+      const price = it.unitPrice || matchedIt?.unitPrice || matchedIt?.price || 0;
       const valDiff = diffNumber !== null ? diffNumber * price : 0;
 
       return [
@@ -499,14 +508,49 @@ export const StockCountingView: React.FC = () => {
   return (
     <div id="stock-counting-view" className="space-y-4 sm:space-y-6 animate-fadeIn pb-12">
       
+      {/* Inline Cancel Session Confirmation Modal */}
+      {confirmCancelOpen && selectedSession && (
+        <div className="fixed inset-0 z-[70] bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#d5dbe3] rounded-xl w-full max-w-sm p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="font-bold text-sm text-slate-900">تایید لغو و حذف دوره انبارگردانی</h4>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  آیا از لغو و حذف دوره شماره <strong className="font-mono text-slate-900">{selectedSession.sessionNumber}</strong> ({selectedSession.warehouseName}) اطمینان دارید؟
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmCancelOpen(false)}
+                className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-medium cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCancelSession}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                بله، حذف شود
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ========================================================================= */}
       {/* 1. TOP HEADER & SESSION SELECTOR BAR */}
       {/* ========================================================================= */}
-      <div className="bg-white/90 backdrop-blur-xl border border-slate-200/80 rounded-2xl sm:rounded-3xl p-4 sm:p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="bg-white border border-[#d5dbe3] rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500 to-purple-600 text-white flex items-center justify-center shadow-md shadow-indigo-500/20 shrink-0">
-            <ClipboardCheck className="w-6 h-6" />
+          <div className="w-11 h-11 rounded-lg bg-[#1e3a5f] text-white flex items-center justify-center shrink-0">
+            <ClipboardCheck className="w-5 h-5" />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">

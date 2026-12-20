@@ -86,21 +86,19 @@ export const LoginView: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen w-full bg-slate-950 text-slate-100 flex flex-col justify-between p-4 sm:p-6 md:p-8 font-vazir relative overflow-hidden select-none" dir={isFa ? 'rtl' : 'ltr'}>
-      {/* Background Decorative Grid */}
-      <div className="absolute inset-0 bg-[linear-gradient(to_right,#1e293b15_1px,transparent_1px),linear-gradient(to_bottom,#1e293b15_1px,transparent_1px)] bg-[size:3rem_3rem] pointer-events-none" />
-      <div className="absolute -top-40 -left-40 w-96 h-96 bg-indigo-600/20 rounded-full blur-3xl pointer-events-none" />
-      <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-emerald-600/15 rounded-full blur-3xl pointer-events-none" />
+    <div className="min-h-screen w-full bg-[#0f172a] text-slate-100 flex flex-col justify-between p-4 sm:p-6 md:p-8 font-vazir relative overflow-hidden select-none" dir={isFa ? 'rtl' : 'ltr'}>
+      {/* Subtle Architectural Grid */}
+      <div className="absolute inset-0 bg-[linear-gradient(to_right,#1e293b33_1px,transparent_1px),linear-gradient(to_bottom,#1e293b33_1px,transparent_1px)] bg-[size:3.5rem_3.5rem] pointer-events-none" />
 
       {/* Top Header Bar with System Identity */}
       <header className="relative z-10 flex items-center justify-between max-w-5xl mx-auto w-full">
         <div className="flex items-center gap-3">
-          <div className="w-11 h-11 rounded-2xl bg-slate-900/90 border border-indigo-400/35 p-1.5 shadow-xl shadow-indigo-600/20 flex items-center justify-center shrink-0">
+          <div className="w-10 h-10 rounded-lg bg-slate-800 border border-slate-700 p-1.5 flex items-center justify-center shrink-0">
             <img src="/app-logo.png" alt="AnbarMeh" className="w-full h-full object-contain" />
           </div>
           <div>
-            <h1 className="font-bold text-lg text-white tracking-wider flex items-center gap-2">
-              سامانه انبار‌مه <span className="text-indigo-400 text-xs font-mono font-normal">AnbarMeh ERP v2.5</span>
+            <h1 className="font-bold text-base sm:text-lg text-white tracking-tight flex items-center gap-2">
+              سامانه انبار‌مه <span className="text-slate-400 text-xs font-mono font-normal">ERP v2.5</span>
             </h1>
             <p className="text-[11px] text-slate-400">
               {companyName ? `${companyName} | ` : ''}{isFa ? 'سامانه اختصاصی مدیریت انبارها، کالاها، تولید و سطوح دسترسی' : 'Industrial Warehouse & Production ERP System'}
@@ -141,39 +139,39 @@ export const LoginView: React.FC = () => {
 
       {/* Center Authentication Container */}
       <main className="relative z-10 max-w-md w-full mx-auto my-auto py-8">
-        <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl relative overflow-hidden backdrop-blur-xl">
-          {/* Subtle Top Accent Line */}
-          <div className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-indigo-500 via-purple-500 to-emerald-500" />
+        <div className="bg-slate-900 border border-slate-700/80 rounded-2xl p-6 sm:p-8 shadow-xl relative overflow-hidden">
+          {/* Clean Solid Top Accent Line */}
+          <div className="absolute top-0 inset-x-0 h-1 bg-[#2b5486]" />
 
           <div className="text-center mb-6">
-            <div className="w-14 h-14 bg-indigo-950/90 border border-indigo-500/30 rounded-2xl mx-auto mb-3 flex items-center justify-center text-indigo-400 shadow-inner">
-              <LockKeyhole className="w-7 h-7" />
+            <div className="w-12 h-12 bg-slate-800 border border-slate-700 rounded-xl mx-auto mb-3 flex items-center justify-center text-sky-300">
+              <LockKeyhole className="w-6 h-6" />
             </div>
-            <h2 className="text-xl font-bold text-white tracking-tight">
+            <h2 className="text-lg font-bold text-white tracking-tight">
               {isFa ? 'ورود امن به سامانه انبار‌مه' : 'Secure System Sign In'}
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              {isFa ? 'نام کاربری و رمز عبور رمزنگاری‌شده سازمانی خود را وارد کنید' : 'Enter your encrypted organizational credentials'}
+              {isFa ? 'نام کاربری و رمز عبور سازمانی خود را وارد کنید' : 'Enter your organizational credentials'}
             </p>
           </div>
 
           {/* Security & Database Status Badges */}
-          <div className="mb-4 p-2.5 bg-slate-950/80 border border-slate-800 rounded-2xl flex items-center justify-around text-[10px] text-slate-300 font-mono">
+          <div className="mb-4 p-2.5 bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-around text-[10px] text-slate-300 font-mono">
             <div className="flex items-center gap-1.5 text-emerald-400 font-semibold">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>{isFa ? 'رمزنگاری Scrypt + نشست امن' : 'Scrypt + Signed Session'}</span>
             </div>
             <div className="text-slate-700">|</div>
-            <div className="flex items-center gap-1.5 text-indigo-300 font-semibold">
-              <Server className="w-3.5 h-3.5 text-indigo-400" />
+            <div className="flex items-center gap-1.5 text-slate-300 font-semibold">
+              <Server className="w-3.5 h-3.5 text-slate-400" />
               <span>{serverUrl ? `کلاینت (${serverUrl})` : 'سرور مرکزی دیتابیس'}</span>
             </div>
           </div>
 
           {/* Lockout Banner */}
           {lockoutTimer > 0 && (
-            <div className="mb-5 p-3.5 bg-amber-950/80 border border-amber-500/50 rounded-2xl text-amber-200 text-xs flex items-center gap-3 animate-pulse">
+            <div className="mb-5 p-3.5 bg-amber-950/80 border border-amber-500/50 rounded-xl text-amber-200 text-xs flex items-center gap-3">
               <Lock className="w-5 h-5 text-amber-400 shrink-0" />
               <div>
                 <div className="font-bold">حساب کاربری موقتاً قفل شد</div>
@@ -241,10 +239,10 @@ export const LoginView: React.FC = () => {
             <button
               type="submit"
               disabled={loading || lockoutTimer > 0}
-              className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 text-white font-extrabold rounded-2xl text-xs flex items-center justify-center gap-2.5 transition-all shadow-lg shadow-indigo-600/30 active:scale-95 duration-200 cursor-pointer disabled:opacity-50 mt-2"
+              className="w-full py-2.5 bg-[#1e3a5f] hover:bg-[#254977] disabled:bg-slate-800 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 mt-2"
             >
               {loading ? (
-                <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
               ) : (
                 <>
                   <LogIn className="w-4 h-4" />
@@ -255,14 +253,14 @@ export const LoginView: React.FC = () => {
           </form>
 
           {/* Server / Client Network Role Configuration Button */}
-          <div className="mt-4 pt-4 border-t border-slate-800/80">
+          <div className="mt-4 pt-4 border-t border-slate-800">
             <button
               type="button"
               onClick={() => setShowNetworkModal(true)}
-              className="w-full py-2.5 px-3 bg-slate-950/90 hover:bg-slate-800 border border-indigo-500/30 text-indigo-300 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer"
+              className="w-full py-2 px-3 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded-xl text-xs font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
-              <Network className="w-4 h-4 text-indigo-400" />
-              <span>تنظیمات اتصال شبکه (انتخاب سرور مرکزی / کلاینت و قفل سخت‌افزاری)</span>
+              <Network className="w-4 h-4 text-slate-400" />
+              <span>تنظیمات اتصال شبکه (سرور مرکزی / کلاینت و قفل سخت‌افزاری)</span>
             </button>
           </div>
 

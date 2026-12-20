@@ -86,15 +86,23 @@ export const KardexView: React.FC = () => {
 
     const currentBasePrice = selectedItem.unitPrice || 10000;
 
+    // Safe timestamp parser (handles ISO strings, SQL timestamps, and invalid/legacy Persian dates)
+    const parseEventTime = (ts: string | undefined): number => {
+      if (!ts) return 0;
+      const parsed = new Date(ts.includes('T') ? ts : ts.replace(' ', 'T')).getTime();
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+
     // 1. Fetch & sort ALL events for this item chronologically ascending
     const sortedEvents = [...traceabilityEvents]
-      .filter(e => e.itemId === selectedItem.id)
-      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+      .filter(e => e.itemId === selectedItem.id || e.itemId === selectedItem.code)
+      .sort((a, b) => parseEventTime(a.timestamp) - parseEventTime(b.timestamp));
 
     // 2. Helper for date filter
     const isWithinDateRange = (timestamp: string) => {
       if (dateFilter === 'ALL') return true;
-      const evTime = new Date(timestamp).getTime();
+      const evTime = parseEventTime(timestamp);
+      if (evTime === 0) return true;
       const today = new Date();
       today.setHours(0, 0, 0, 0);
 
@@ -168,23 +176,44 @@ export const KardexView: React.FC = () => {
       let inQty = 0;
       let outQty = 0;
 
+      const resolveAdjustmentDelta = () => {
+        const absQty = Math.abs(Number(ev.quantity) || 0);
+        if (absQty === 0) return;
+        const details = ev.details || '';
+        const isNegative =
+          ev.quantity < 0 ||
+          details.includes('(-') ||
+          details.includes('کسری') ||
+          details.includes('حذف رسید') ||
+          (!details.includes('(+') && /\(-\d/.test(details));
+        const isPositive =
+          ev.quantity > 0 &&
+          !isNegative &&
+          (details.includes('(+') || details.includes('مازاد') || details.includes('برگشت موجودی'));
+
+        if (isNegative) outQty = absQty;
+        else if (isPositive) inQty = absQty;
+        else if (ev.quantity < 0) outQty = absQty;
+        else inQty = absQty;
+      };
+
       if (selectedWhId === 'ALL') {
         if (ev.eventType === 'StockIn' || ev.eventType === 'ProductionOutput') {
-          inQty = ev.quantity;
+          inQty = Math.abs(ev.quantity);
         } else if (ev.eventType === 'StockOut' || ev.eventType === 'Scrap' || ev.eventType === 'ProjectConsumption') {
-          outQty = ev.quantity;
+          outQty = Math.abs(ev.quantity);
         } else if (ev.eventType === 'Adjustment') {
-          if (ev.details.includes('+') || ev.quantity > 0) inQty = Math.abs(ev.quantity);
-          else outQty = Math.abs(ev.quantity);
+          resolveAdjustmentDelta();
         }
       } else {
-        if (ev.targetWarehouseId === selectedWhId) {
-          inQty = ev.quantity;
+        if (ev.eventType === 'Adjustment') {
+          if (ev.targetWarehouseId === selectedWhId || ev.sourceWarehouseId === selectedWhId) {
+            resolveAdjustmentDelta();
+          }
+        } else if (ev.targetWarehouseId === selectedWhId) {
+          inQty = Math.abs(ev.quantity);
         } else if (ev.sourceWarehouseId === selectedWhId) {
-          outQty = ev.quantity;
-        } else if (ev.eventType === 'Adjustment') {
-          if (ev.details.includes('+') || ev.quantity > 0) inQty = Math.abs(ev.quantity);
-          else outQty = Math.abs(ev.quantity);
+          outQty = Math.abs(ev.quantity);
         }
       }
 
@@ -358,20 +387,20 @@ export const KardexView: React.FC = () => {
   return (
     <div className="space-y-6 animate-fadeIn pb-12">
       {/* Top Banner */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-6 rounded-3xl shadow-md border border-indigo-900/30 print:hidden">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-[#1e293b] text-white p-5 rounded-xl border border-slate-700 print:hidden">
         <div className="flex items-center gap-3">
-          <div className="p-3 bg-indigo-500/20 border border-indigo-400/30 rounded-2xl">
-            <ClipboardList className="w-6 h-6 text-indigo-300" />
+          <div className="p-2.5 bg-white/10 border border-white/15 rounded-lg">
+            <ClipboardList className="w-5 h-5 text-slate-100" />
           </div>
           <div>
-            <h2 className="text-xl font-black tracking-tight flex items-center gap-2">
+            <h2 className="text-lg font-bold tracking-tight flex flex-wrap items-center gap-2">
               کاردکس مقداری و ریالی کالا (استاندارد حسابداری انبار)
-              <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/30 text-emerald-200 border border-emerald-400/30 font-mono">
-                GAAP Stock Ledger
+              <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 font-mono font-medium">
+                Stock Ledger
               </span>
             </h2>
-            <p className="text-xs text-slate-300 mt-1">
-              طبقه‌بندی سلسله‌مراتبی گروه‌ها و اسکوها با محاسبه لحظه‌ای گردش مقداری، ریالی، بهای تمام شده و مانده دوبل حسابداری
+            <p className="text-xs text-slate-300 mt-0.5">
+              گردش مقداری، ریالی، اسناد ورودی و خروجی، تعدیل انبارگردانی و مانده لحظه‌ای کالاها
             </p>
           </div>
         </div>

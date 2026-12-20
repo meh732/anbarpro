@@ -2135,21 +2135,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return userNotifications.filter(n => !n.isRead).length;
   }, [userNotifications]);
 
+  // Normalize item ID (supports lookup by id or code)
+  const resolveItemId = (rawId: string): string => {
+    const matched = items.find(it => it.id === rawId || it.code === rawId);
+    return matched ? matched.id : rawId;
+  };
+
+  // Collision-safe unique ID generator
+  const makeUid = (prefix: string): string =>
+    `${prefix}-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
   const getItemQuantityInWarehouse = (itemId: string, warehouseId: string): number => {
-    const inv = inventory.find(i => i.itemId === itemId && i.warehouseId === warehouseId);
-    return inv ? inv.quantity : 0;
+    const targetId = resolveItemId(itemId);
+    const matchedItem = items.find(it => it.id === targetId);
+    return inventory
+      .filter(i => i.warehouseId === warehouseId && (i.itemId === targetId || (matchedItem && i.itemId === matchedItem.code)))
+      .reduce((sum, curr) => sum + curr.quantity, 0);
   };
 
   const getTotalItemQuantity = (itemId: string): number => {
+    const targetId = resolveItemId(itemId);
+    const matchedItem = items.find(it => it.id === targetId);
     return inventory
-      .filter(i => i.itemId === itemId)
+      .filter(i => i.itemId === targetId || (matchedItem && i.itemId === matchedItem.code))
       .reduce((sum, curr) => sum + curr.quantity, 0);
   };
 
   // Helper to adjust stock balance
   const adjustStock = (itemId: string, warehouseId: string, deltaQuantity: number) => {
+    if (!itemId || !warehouseId || !deltaQuantity) return;
+    const canonicalId = resolveItemId(itemId);
+    const matchedItem = items.find(it => it.id === canonicalId);
     setInventory(prev => {
-      const idx = prev.findIndex(i => i.itemId === itemId && i.warehouseId === warehouseId);
+      const idx = prev.findIndex(
+        i => i.warehouseId === warehouseId && (i.itemId === canonicalId || (matchedItem && i.itemId === matchedItem.code))
+      );
       const today = new Date().toISOString().substring(0, 10);
       if (idx >= 0) {
         const copy = [...prev];
@@ -2158,7 +2178,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return copy;
       } else {
         if (deltaQuantity <= 0) return prev;
-        return [...prev, { itemId, warehouseId, quantity: deltaQuantity, reservedQuantity: 0, lastUpdated: today }];
+        return [...prev, { itemId: canonicalId, warehouseId, quantity: deltaQuantity, reservedQuantity: 0, lastUpdated: today }];
       }
     });
   };
@@ -3676,46 +3696,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const todayFa = new Date().toLocaleDateString('fa-IR');
     const todayIso = new Date().toISOString().substring(0, 10);
+    const nowIsoTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
     const surplusItems: { itemId: string; quantity: number; unitPrice: number; notes?: string }[] = [];
     const deficitItems: { itemId: string; quantity: number; unitPrice: number; notes?: string }[] = [];
+    const newTraceEvents: TraceabilityEvent[] = [];
 
-    // Apply inventory adjustments for each difference
+    // Apply inventory adjustments ONLY for items that were actually counted
     targetSession.items.forEach(it => {
-      const diff = (it.finalCount !== undefined ? it.finalCount : it.physicalQuantity) - it.systemQuantity;
+      const isCounted =
+        it.firstCount !== undefined ||
+        it.secondCount !== undefined ||
+        it.thirdCount !== undefined ||
+        it.finalCount !== undefined;
+      if (!isCounted) return;
+
+      const countedQty =
+        it.finalCount !== undefined
+          ? it.finalCount
+          : it.thirdCount !== undefined
+          ? it.thirdCount
+          : it.secondCount !== undefined
+          ? it.secondCount
+          : (it.firstCount as number);
+
+      const diff = countedQty - it.systemQuantity;
       if (diff !== 0) {
-        adjustStock(it.itemId, targetSession.warehouseId, diff);
-        const itemObj = items.find(i => i.id === it.itemId);
-        const uPrice = itemObj?.unitPrice || 0;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, targetSession.warehouseId, diff);
+        const itemObj = items.find(i => i.id === canonicalItemId);
+        const uPrice = itemObj?.unitPrice || itemObj?.price || 0;
         if (diff > 0) {
           surplusItems.push({
-            itemId: it.itemId,
+            itemId: canonicalItemId,
             quantity: diff,
             unitPrice: uPrice,
             notes: `مازاد شمارش انبارگردانی (${targetSession.sessionNumber}) - تگ: ${it.tagNumber || '-'}`
           });
         } else {
           deficitItems.push({
-            itemId: it.itemId,
+            itemId: canonicalItemId,
             quantity: Math.abs(diff),
             unitPrice: uPrice,
             notes: `کسری شمارش انبارگردانی (${targetSession.sessionNumber}) - تگ: ${it.tagNumber || '-'}`
           });
         }
-        // Log traceability event
-        const trace: TraceabilityEvent = {
-          id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-          itemId: it.itemId,
-          timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
+        newTraceEvents.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowIsoTs,
           eventType: 'Adjustment',
           targetWarehouseId: targetSession.warehouseId,
           docNumber: targetSession.sessionNumber,
-          quantity: Math.abs(diff),
+          quantity: diff > 0 ? diff : -Math.abs(diff),
           details: `تطبیق انبارگردانی (${diff > 0 ? '+' : ''}${diff} عدد)`,
           performedBy: currentUser.fullName,
-        };
-        setTraceabilityEvents(t => [trace, ...t]);
+        });
       }
     });
+
+    if (newTraceEvents.length > 0) {
+      setTraceabilityEvents(t => [...newTraceEvents, ...t]);
+    }
 
     let surplusDocNumber: string | undefined;
     let deficitDocNumber: string | undefined;
@@ -3723,7 +3764,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (surplusItems.length > 0) {
       surplusDocNumber = `ADJ-IN-${targetSession.sessionNumber}`;
       const surplusDoc: StockInDoc = {
-        id: `in-adj-${Date.now()}`,
+        id: makeUid('in-adj'),
         docNumber: surplusDocNumber,
         date: todayFa,
         supplier: `سند تعدیل مازاد انبارگردانی (${targetSession.sessionNumber})`,
@@ -3742,7 +3783,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (deficitItems.length > 0) {
       deficitDocNumber = `ADJ-OUT-${targetSession.sessionNumber}`;
       const deficitDoc: StockOutDoc = {
-        id: `out-adj-${Date.now()}`,
+        id: makeUid('out-adj'),
         docNumber: deficitDocNumber,
         date: todayFa,
         recipient: `سند تعدیل کسری انبارگردانی (${targetSession.sessionNumber})`,
@@ -3882,17 +3923,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         createdAt: todayIso
       });
 
+      const rolloverIsoTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
       docItems.forEach(di => {
         newTraceEvents.push({
-          id: `trc-fy-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          id: makeUid('trc-fy'),
           itemId: di.itemId,
-          timestamp: `${todayFa}`,
+          timestamp: rolloverIsoTs,
           eventType: 'Adjustment',
           sourceWarehouseId: wh.id,
           targetWarehouseId: wh.id,
           docNumber: `${clsDocNum} -> ${opnDocNum}`,
-          quantity: di.quantity,
-          details: `بستن سال مالی ${targetFy.yearCode} (اختتامیه ${clsDocNum}) و انتقال مانده به افتتاحیه ${data.nextYearCode} (${opnDocNum})`,
+          quantity: 0,
+          details: `بستن سال مالی ${targetFy.yearCode} (اختتامیه ${clsDocNum}) و انتقال مانده ${di.quantity} عدد به افتتاحیه ${data.nextYearCode} (${opnDocNum})`,
           performedBy: currentUser.fullName
         });
       });
@@ -3974,104 +4016,250 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const createStockInDoc = (docData: Omit<StockInDoc, 'id' | 'createdAt'>) => {
     const newDoc: StockInDoc = {
       ...docData,
-      id: `in-${Date.now()}`,
+      id: makeUid('in'),
       createdAt: new Date().toISOString().substring(0, 10),
     };
     setStockInDocs(prev => [newDoc, ...prev]);
 
-    // Update inventory stock
-    docData.items.forEach(it => {
-      adjustStock(it.itemId, docData.warehouseId, it.quantity);
-      // Traceability
-      const trace: TraceabilityEvent = {
-        id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-        itemId: it.itemId,
-        timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-        eventType: 'StockIn',
-        targetWarehouseId: docData.warehouseId,
-        docNumber: docData.docNumber,
-        quantity: it.quantity,
-        details: `رسید ورودی (${docData.entryType}) - تامین‌کننده: ${docData.supplier}`,
-        performedBy: docData.registeredBy,
-      };
-      setTraceabilityEvents(t => [trace, ...t]);
-    });
+    // Only apply stock & traceability when document is Confirmed (not Draft)
+    if (newDoc.status !== 'Draft') {
+      const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const traces: TraceabilityEvent[] = [];
+      newDoc.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, newDoc.warehouseId, qty);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: 'StockIn',
+          targetWarehouseId: newDoc.warehouseId,
+          docNumber: newDoc.docNumber,
+          quantity: qty,
+          details: `رسید ورودی (${newDoc.entryType}) - تامین‌کننده: ${newDoc.supplier}`,
+          performedBy: newDoc.registeredBy,
+        });
+      });
+      if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
+    }
 
-    addAudit('ثبت رسید ورود به انبار', 'StockInDoc', newDoc.docNumber, `ورودی به انبار ${docData.warehouseId}`);
+    addAudit('ثبت رسید ورود به انبار', 'StockInDoc', newDoc.docNumber, `ورودی به انبار ${newDoc.warehouseId} (وضعیت: ${newDoc.status})`);
   };
 
   const updateStockInDoc = (id: string, updated: Partial<StockInDoc>) => {
-    setStockInDocs(prev => prev.map(d => d.id === id ? { ...d, ...updated } : d));
-    addAudit('ویرایش رسید ورود', 'StockInDoc', id, 'به‌روزرسانی رسید ورود به انبار');
+    const existing = stockInDocs.find(d => d.id === id);
+    if (!existing) return;
+
+    const nextDoc: StockInDoc = { ...existing, ...updated };
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const traces: TraceabilityEvent[] = [];
+
+    // Reverse previous Confirmed stock impact before applying updated doc
+    if (existing.status !== 'Draft') {
+      existing.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, existing.warehouseId, -qty);
+      });
+    }
+
+    if (nextDoc.status !== 'Draft') {
+      nextDoc.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, nextDoc.warehouseId, qty);
+        const isConfirmingDraft = existing.status === 'Draft';
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: isConfirmingDraft ? 'StockIn' : 'Adjustment',
+          targetWarehouseId: nextDoc.warehouseId,
+          docNumber: nextDoc.docNumber,
+          quantity: qty,
+          details: isConfirmingDraft
+            ? `تایید نهایی رسید ورودی (${nextDoc.entryType}) - تامین‌کننده: ${nextDoc.supplier}`
+            : `اصلاح رسید ورودی (${nextDoc.docNumber}) - (+${qty})`,
+          performedBy: currentUser.fullName,
+        });
+      });
+    }
+
+    if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
+    setStockInDocs(prev => prev.map(d => d.id === id ? nextDoc : d));
+    addAudit('ویرایش رسید ورود', 'StockInDoc', nextDoc.docNumber, 'به‌روزرسانی رسید ورود به انبار و تطبیق موجودی');
   };
 
   const deleteStockInDoc = (id: string) => {
     const target = stockInDocs.find(d => d.id === id);
+    if (!target) return;
+
+    if (target.status !== 'Draft') {
+      const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const traces: TraceabilityEvent[] = [];
+      target.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, target.warehouseId, -qty);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: 'Adjustment',
+          sourceWarehouseId: target.warehouseId,
+          docNumber: target.docNumber,
+          quantity: -qty,
+          details: `برگشت موجودی بابت حذف رسید ورود (${target.docNumber}) - (-${qty})`,
+          performedBy: currentUser.fullName,
+        });
+      });
+      if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
+    }
+
     setStockInDocs(prev => prev.filter(d => d.id !== id));
-    addAudit('حذف رسید ورود', 'StockInDoc', id, `حذف رسید ${target?.docNumber || id}`);
+    addAudit('حذف رسید ورود', 'StockInDoc', target.docNumber, `حذف رسید ${target.docNumber} و اصلاح موجودی`);
   };
 
   // Stock Out Document
   const createStockOutDoc = (docData: Omit<StockOutDoc, 'id' | 'createdAt'>) => {
     const newDoc: StockOutDoc = {
       ...docData,
-      id: `out-${Date.now()}`,
+      id: makeUid('out'),
       createdAt: new Date().toISOString().substring(0, 10),
     };
     setStockOutDocs(prev => [newDoc, ...prev]);
 
-    // Update inventory stock
-    docData.items.forEach(it => {
-      adjustStock(it.itemId, docData.warehouseId, -it.quantity);
-      // Traceability
-      const trace: TraceabilityEvent = {
-        id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-        itemId: it.itemId,
-        timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
-        eventType: docData.exitType === 'Scrap' ? 'StockOut' : 'StockOut',
-        sourceWarehouseId: docData.warehouseId,
-        docNumber: docData.docNumber,
-        quantity: it.quantity,
-        details: `حواله خروج (${docData.exitType}) - تحویل به: ${docData.recipient}`,
-        performedBy: docData.registeredBy,
-      };
-      setTraceabilityEvents(t => [trace, ...t]);
-    });
+    // Only apply stock & traceability when document is Confirmed (not Draft)
+    if (newDoc.status !== 'Draft') {
+      const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const traces: TraceabilityEvent[] = [];
+      newDoc.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, newDoc.warehouseId, -qty);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: newDoc.exitType === 'Scrap' ? 'Scrap' : 'StockOut',
+          sourceWarehouseId: newDoc.warehouseId,
+          docNumber: newDoc.docNumber,
+          quantity: qty,
+          details: `حواله خروج (${newDoc.exitType}) - تحویل به: ${newDoc.recipient}`,
+          performedBy: newDoc.registeredBy,
+        });
+      });
+      if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
+    }
 
-    addAudit('ثبت حواله خروج از انبار', 'StockOutDoc', newDoc.docNumber, `خروج از انبار ${docData.warehouseId}`);
+    addAudit('ثبت حواله خروج از انبار', 'StockOutDoc', newDoc.docNumber, `خروج از انبار ${newDoc.warehouseId} (وضعیت: ${newDoc.status})`);
   };
 
   const updateStockOutDoc = (id: string, updated: Partial<StockOutDoc>) => {
-    setStockOutDocs(prev => prev.map(d => d.id === id ? { ...d, ...updated } : d));
-    addAudit('ویرایش حواله خروج', 'StockOutDoc', id, 'به‌روزرسانی حواله خروج از انبار');
+    const existing = stockOutDocs.find(d => d.id === id);
+    if (!existing) return;
+
+    const nextDoc: StockOutDoc = { ...existing, ...updated };
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const traces: TraceabilityEvent[] = [];
+
+    // Restore previous Confirmed stock deduction before applying updated doc
+    if (existing.status !== 'Draft') {
+      existing.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, existing.warehouseId, qty);
+      });
+    }
+
+    if (nextDoc.status !== 'Draft') {
+      nextDoc.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, nextDoc.warehouseId, -qty);
+        const isConfirmingDraft = existing.status === 'Draft';
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: isConfirmingDraft ? (nextDoc.exitType === 'Scrap' ? 'Scrap' : 'StockOut') : 'Adjustment',
+          sourceWarehouseId: nextDoc.warehouseId,
+          docNumber: nextDoc.docNumber,
+          quantity: isConfirmingDraft ? qty : -qty,
+          details: isConfirmingDraft
+            ? `تایید نهایی حواله خروج (${nextDoc.exitType}) - تحویل به: ${nextDoc.recipient}`
+            : `اصلاح حواله خروج (${nextDoc.docNumber}) - (-${qty})`,
+          performedBy: currentUser.fullName,
+        });
+      });
+    }
+
+    if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
+    setStockOutDocs(prev => prev.map(d => d.id === id ? nextDoc : d));
+    addAudit('ویرایش حواله خروج', 'StockOutDoc', nextDoc.docNumber, 'به‌روزرسانی حواله خروج از انبار و تطبیق موجودی');
   };
 
   const deleteStockOutDoc = (id: string) => {
     const target = stockOutDocs.find(d => d.id === id);
+    if (!target) return;
+
+    if (target.status !== 'Draft') {
+      const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const traces: TraceabilityEvent[] = [];
+      target.items.forEach(it => {
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, target.warehouseId, qty);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: 'Adjustment',
+          targetWarehouseId: target.warehouseId,
+          docNumber: target.docNumber,
+          quantity: qty,
+          details: `برگشت موجودی بابت حذف حواله خروج (${target.docNumber}) - (+${qty})`,
+          performedBy: currentUser.fullName,
+        });
+      });
+      if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
+    }
+
     setStockOutDocs(prev => prev.filter(d => d.id !== id));
-    addAudit('حذف حواله خروج', 'StockOutDoc', id, `حذف حواله ${target?.docNumber || id}`);
+    addAudit('حذف حواله خروج', 'StockOutDoc', target.docNumber, `حذف حواله ${target.docNumber} و بازگردانی موجودی`);
   };
 
   // Warehouse Transfer
   const createTransfer = (transferData: Omit<WarehouseTransfer, 'id' | 'createdAt'>) => {
     const newTransfer: WarehouseTransfer = {
       ...transferData,
-      id: `tr-${Date.now()}`,
+      id: makeUid('tr'),
       createdAt: new Date().toISOString().substring(0, 10),
     };
     setTransfers(prev => [newTransfer, ...prev]);
 
     if (transferData.status === 'Completed' || transferData.status === 'InTransit') {
+      const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const traces: TraceabilityEvent[] = [];
       transferData.items.forEach(it => {
-        adjustStock(it.itemId, transferData.sourceWarehouseId, -it.quantity);
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, transferData.sourceWarehouseId, -it.quantity);
         if (transferData.status === 'Completed') {
-          adjustStock(it.itemId, transferData.targetWarehouseId, it.quantity);
+          adjustStock(canonicalItemId, transferData.targetWarehouseId, it.quantity);
         }
-        // Traceability
-        const trace: TraceabilityEvent = {
-          id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-          itemId: it.itemId,
-          timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
           eventType: 'Transfer',
           sourceWarehouseId: transferData.sourceWarehouseId,
           targetWarehouseId: transferData.targetWarehouseId,
@@ -4079,9 +4267,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           quantity: it.quantity,
           details: `انتقال بین انبار - مسئول: ${transferData.handlerName}`,
           performedBy: transferData.requestedBy || transferData.dispatchedBy || currentUser.fullName,
-        };
-        setTraceabilityEvents(t => [trace, ...t]);
+        });
       });
+      if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
     }
 
     // Notification for Central Warehouse if it's a Pending requisition
@@ -4105,27 +4293,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     details: { dispatchedBy: string; handlerName: string; driverPhone?: string; vehicleNumber?: string; notes?: string }
   ) => {
     const target = transfers.find(t => t.id === id);
-    if (!target) return;
+    // Idempotency guard: only Pending transfers may be dispatched
+    if (!target || target.status !== 'Pending') return;
 
     const todayDate = new Date().toLocaleDateString('fa-IR');
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const traces: TraceabilityEvent[] = [];
 
-    // Deduct stock from source warehouse (Central Warehouse)
+    // Deduct stock from source warehouse
     target.items.forEach(it => {
-      adjustStock(it.itemId, target.sourceWarehouseId, -it.quantity);
-      const trace: TraceabilityEvent = {
-        id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-        itemId: it.itemId,
-        timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
+      const canonicalItemId = resolveItemId(it.itemId);
+      adjustStock(canonicalItemId, target.sourceWarehouseId, -it.quantity);
+      traces.push({
+        id: makeUid('trc'),
+        itemId: canonicalItemId,
+        timestamp: nowTs,
         eventType: 'Transfer',
         sourceWarehouseId: target.sourceWarehouseId,
         targetWarehouseId: target.targetWarehouseId,
         docNumber: target.docNumber,
         quantity: it.quantity,
-        details: `خروج از انبار مبدا (صدور حواله ارسال به انبار پروژه) - مسئول حمل: ${details.handlerName}`,
+        details: `خروج از انبار مبدا (صدور حواله ارسال به انبار مقصد) - مسئول حمل: ${details.handlerName}`,
         performedBy: details.dispatchedBy,
-      };
-      setTraceabilityEvents(t => [trace, ...t]);
+      });
     });
+    if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
 
     setTransfers(prev => prev.map(t => {
       if (t.id !== id) return t;
@@ -4151,7 +4343,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       senderName: details.dispatchedBy
     });
 
-    addAudit('تایید ارسال و صدور حواله انتقال', 'WarehouseTransfer', target.docNumber, `خروج از انبار مرکزی و ارسال به انبار ${target.targetWarehouseId}`);
+    addAudit('تایید ارسال و صدور حواله انتقال', 'WarehouseTransfer', target.docNumber, `خروج از انبار مبدا و ارسال به انبار ${target.targetWarehouseId}`);
   };
 
   const receiveTransfer = (
@@ -4159,17 +4351,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     details: { receivedBy: string; notes?: string }
   ) => {
     const target = transfers.find(t => t.id === id);
-    if (!target) return;
+    // Idempotency guard: only InTransit transfers may be received
+    if (!target || target.status !== 'InTransit') return;
 
     const todayDate = new Date().toLocaleDateString('fa-IR');
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const traces: TraceabilityEvent[] = [];
 
-    // Add stock to target warehouse (Project / Sub-warehouse)
+    // Add stock to target warehouse
     target.items.forEach(it => {
-      adjustStock(it.itemId, target.targetWarehouseId, it.quantity);
-      const trace: TraceabilityEvent = {
-        id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-        itemId: it.itemId,
-        timestamp: new Date().toISOString().replace('T', ' ').substring(0, 19),
+      const canonicalItemId = resolveItemId(it.itemId);
+      adjustStock(canonicalItemId, target.targetWarehouseId, it.quantity);
+      traces.push({
+        id: makeUid('trc'),
+        itemId: canonicalItemId,
+        timestamp: nowTs,
         eventType: 'StockIn',
         targetWarehouseId: target.targetWarehouseId,
         sourceWarehouseId: target.sourceWarehouseId,
@@ -4177,9 +4373,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         quantity: it.quantity,
         details: `رسید ورود و تحویل در انبار مقصد - تحویل‌گیرنده: ${details.receivedBy}`,
         performedBy: details.receivedBy,
-      };
-      setTraceabilityEvents(t => [trace, ...t]);
+      });
     });
+    if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
 
     setTransfers(prev => prev.map(t => {
       if (t.id !== id) return t;
@@ -4195,7 +4391,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // If this was a project handover transfer, transition stage status and create handover record
     if (target.projectId && target.stepId) {
       const newHandover: MaterialHandover = {
-        id: `hnd-${Date.now()}`,
+        id: makeUid('hnd'),
         docNumber: target.docNumber,
         shiftSupervisor: target.dispatchedBy || currentUser.fullName,
         salonName: 'سالن تولید',
@@ -4208,9 +4404,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         sourceWarehouseId: target.sourceWarehouseId,
         createdAt: todayDate,
         items: target.items.map(it => {
-          const itemObj = items.find(i => i.id === it.itemId);
+          const itemObj = items.find(i => i.id === it.itemId || i.code === it.itemId);
           return {
-            itemId: it.itemId,
+            itemId: itemObj?.id || it.itemId,
             itemCode: itemObj?.code || '',
             itemName: itemObj?.name || 'قطعه',
             unit: itemObj?.unit || 'عدد',
@@ -4265,13 +4461,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const rejectTransfer = (id: string, reason: string) => {
     const target = transfers.find(t => t.id === id);
-    if (!target) return;
+    if (!target || target.status === 'Completed' || target.status === 'Rejected') return;
 
-    // If it was already dispatched, return stock to source
+    // If it was already dispatched, return stock to source & record traceability
     if (target.status === 'InTransit') {
+      const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const traces: TraceabilityEvent[] = [];
       target.items.forEach(it => {
-        adjustStock(it.itemId, target.sourceWarehouseId, it.quantity);
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, target.sourceWarehouseId, it.quantity);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: 'Adjustment',
+          targetWarehouseId: target.sourceWarehouseId,
+          docNumber: target.docNumber,
+          quantity: it.quantity,
+          details: `برگشت موجودی بابت رد حواله انتقال (${target.docNumber}) - (+${it.quantity})`,
+          performedBy: currentUser.fullName,
+        });
       });
+      if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
     }
 
     setTransfers(prev => prev.map(t => t.id === id ? { ...t, status: 'Rejected', rejectReason: reason } : t));
@@ -4295,22 +4506,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateTransferStatus = (id: string, status: 'Pending' | 'InTransit' | 'Completed' | 'Rejected') => {
     const target = transfers.find(t => t.id === id);
-    if (!target) return;
+    if (!target || target.status === status) return;
 
-    if (target.status !== 'Completed' && status === 'Completed') {
+    const prevStatus = target.status;
+    if (prevStatus === 'Pending' && status === 'InTransit') {
+      target.items.forEach(it => adjustStock(it.itemId, target.sourceWarehouseId, -it.quantity));
+    } else if (prevStatus === 'Pending' && status === 'Completed') {
+      // Must deduct source AND add target when jumping straight to Completed
       target.items.forEach(it => {
+        adjustStock(it.itemId, target.sourceWarehouseId, -it.quantity);
         adjustStock(it.itemId, target.targetWarehouseId, it.quantity);
       });
+    } else if (prevStatus === 'InTransit' && status === 'Completed') {
+      target.items.forEach(it => adjustStock(it.itemId, target.targetWarehouseId, it.quantity));
+    } else if (prevStatus === 'InTransit' && (status === 'Pending' || status === 'Rejected')) {
+      target.items.forEach(it => adjustStock(it.itemId, target.sourceWarehouseId, it.quantity));
     }
 
     setTransfers(prev => prev.map(t => t.id === id ? { ...t, status } : t));
-    addAudit('تغییر وضعیت حواله انتقال', 'WarehouseTransfer', id, `وضعیت به ${status} تغییر یافت`);
+    addAudit('تغییر وضعیت حواله انتقال', 'WarehouseTransfer', target.docNumber, `وضعیت از ${prevStatus} به ${status} تغییر یافت`);
   };
 
   const deleteTransfer = (id: string) => {
     const target = transfers.find(t => t.id === id);
+    if (!target) return;
+
+    // Return stock to source warehouse if an InTransit transfer is deleted
+    if (target.status === 'InTransit') {
+      const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+      const traces: TraceabilityEvent[] = [];
+      target.items.forEach(it => {
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, target.sourceWarehouseId, it.quantity);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: 'Adjustment',
+          targetWarehouseId: target.sourceWarehouseId,
+          docNumber: target.docNumber,
+          quantity: it.quantity,
+          details: `برگشت موجودی بابت حذف حواله در حال حمل (${target.docNumber}) - (+${it.quantity})`,
+          performedBy: currentUser.fullName,
+        });
+      });
+      if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
+    }
+
     setTransfers(prev => prev.filter(t => t.id !== id));
-    addAudit('حذف حواله انتقال', 'WarehouseTransfer', id, `حذف حواله ${target?.docNumber || id}`);
+    addAudit('حذف حواله انتقال', 'WarehouseTransfer', target.docNumber, `حذف حواله ${target.docNumber}`);
   };
 
   // Purchase Requests

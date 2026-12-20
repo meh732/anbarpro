@@ -11,6 +11,7 @@ import { DEFAULT_BARCODE_SCANNERS, BarcodeScannerProfile } from '../data/barcode
 import { SvgBarcode } from './SvgBarcode';
 import { exportElementToPdf } from '../utils/pdfExport';
 import { printElement } from '../utils/printEngine';
+import { toEnglishDigits } from '../utils/security';
 
 export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) => {
   const { 
@@ -52,12 +53,21 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
 
   const isFa = language === 'fa';
   const hardwareInputRef = useRef<HTMLInputElement>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
 
-  // Play standard warehouse-grade barcode scanner beep sound
+  // Play standard warehouse-grade barcode scanner beep sound (reusing AudioContext)
   const playBeepSound = () => {
     if (!soundEnabled) return;
     try {
-      const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioContextClass) return;
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new AudioContextClass();
+      }
+      const audioCtx = audioCtxRef.current;
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
       const oscillator = audioCtx.createOscillator();
       const gainNode = audioCtx.createGain();
 
@@ -74,6 +84,14 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
       console.error("Audio feedback error:", e);
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+      }
+    };
+  }, []);
 
   // Keyboard Wedge capture for the modal
   useEffect(() => {
@@ -95,7 +113,7 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
       }
 
       if (e.key === 'Enter') {
-        const trimmed = buffer.trim();
+        const trimmed = toEnglishDigits(buffer).trim();
         if (trimmed.length >= 3) {
           e.preventDefault();
           playBeepSound();
@@ -171,70 +189,93 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
     }
   };
 
-  // Camera scanner initialization using html5-qrcode
+  // Camera scanner initialization using html5-qrcode (restarts cleanly on lens switch)
   useEffect(() => {
     let html5QrCode: Html5Qrcode | null = null;
+    let cancelled = false;
+
+    const startCameraStream = (camId: string) => {
+      if (cancelled) return;
+      html5QrCode = new Html5Qrcode("camera-scanner-viewport");
+      setScannerInstance(html5QrCode);
+
+      html5QrCode.start(
+        camId,
+        {
+          fps: 22,
+          qrbox: (w, h) => {
+            const sz = Math.min(w, h) * 0.75;
+            return { width: sz, height: sz };
+          }
+        },
+        (decodedText) => {
+          playBeepSound();
+          setScannedCode(toEnglishDigits(decodedText).trim());
+          setIsCameraActive(false);
+        },
+        () => {}
+      ).catch(() => {
+        if (!cancelled) {
+          setCameraError('دسترسی به دوربین داده نشد یا توسط برنامه دیگری اشغال شده است.');
+          setIsCameraActive(false);
+        }
+      });
+    };
 
     if (activeSubTab === 'camera' && isCameraActive) {
       setCameraError(null);
-      Html5Qrcode.getCameras()
-        .then((devices) => {
-          if (devices && devices.length > 0) {
-            setCameras(devices);
-            const backCam = devices.find(d => 
-              d.label.toLowerCase().includes('back') || 
-              d.label.toLowerCase().includes('environment') || 
-              d.label.toLowerCase().includes('rear')
-            );
-            const initialCamId = backCam ? backCam.id : devices[0].id;
-            setSelectedCameraId(initialCamId);
-
-            html5QrCode = new Html5Qrcode("camera-scanner-viewport");
-            setScannerInstance(html5QrCode);
-
-            html5QrCode.start(
-              initialCamId,
-              {
-                fps: 22,
-                qrbox: (w, h) => {
-                  const sz = Math.min(w, h) * 0.75;
-                  return { width: sz, height: sz };
-                }
-              },
-              (decodedText) => {
-                playBeepSound();
-                setScannedCode(decodedText);
-                setIsCameraActive(false);
-              },
-              () => {}
-            ).catch(() => {
-              setCameraError('دسترسی به دوربین داده نشد یا توسط برنامه دیگری اشغال شده است.');
+      if (selectedCameraId) {
+        startCameraStream(selectedCameraId);
+      } else {
+        Html5Qrcode.getCameras()
+          .then((devices) => {
+            if (cancelled) return;
+            if (devices && devices.length > 0) {
+              setCameras(devices);
+              const backCam = devices.find(d =>
+                d.label.toLowerCase().includes('back') ||
+                d.label.toLowerCase().includes('environment') ||
+                d.label.toLowerCase().includes('rear')
+              );
+              const initialCamId = backCam ? backCam.id : devices[0].id;
+              setSelectedCameraId(initialCamId);
+            } else {
+              setCameraError('هیچ دوربینی بر روی این دستگاه یافت نشد.');
               setIsCameraActive(false);
-            });
-          } else {
-            setCameraError('هیچ دوربینی بر روی این دستگاه یافت نشد.');
-            setIsCameraActive(false);
-          }
-        })
-        .catch(() => {
-          setCameraError('خطا در واکشی دوربین‌های دستگاه.');
-          setIsCameraActive(false);
-        });
+            }
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setCameraError('خطا در واکشی دوربین‌های دستگاه.');
+              setIsCameraActive(false);
+            }
+          });
+      }
     }
 
     return () => {
+      cancelled = true;
       if (html5QrCode && html5QrCode.isScanning) {
         html5QrCode.stop().catch(() => {});
       }
     };
-  }, [activeSubTab, isCameraActive]);
+  }, [activeSubTab, isCameraActive, selectedCameraId]);
 
   if (!isScannerOpen) return null;
 
-  // Search items database for matches
-  const foundItem = items.find(i => i.barcode === scannedCode || i.code.toLowerCase() === scannedCode.toLowerCase());
-  const foundItemInventory = foundItem 
-    ? inventory.filter(inv => inv.itemId === foundItem.id).reduce((s, c) => s + c.quantity, 0)
+  // Search items database for matches (normalized digits)
+  const normalizedScanned = toEnglishDigits(scannedCode).trim().toLowerCase();
+  const foundItem = normalizedScanned
+    ? items.find(i => {
+        const iBarcode = toEnglishDigits(i.barcode || '').trim().toLowerCase();
+        const iCode = toEnglishDigits(i.code || '').trim().toLowerCase();
+        return (iBarcode && iBarcode === normalizedScanned) || (iCode && iCode === normalizedScanned);
+      })
+    : undefined;
+  const foundItemInventory = foundItem
+    ? inventory
+        .filter(inv => inv.itemId === foundItem.id || inv.itemId === foundItem.code)
+        .reduce((s, c) => s + (Number(c.quantity) || 0), 0)
     : 0;
 
   const handleSimulateScan = (code: string) => {
@@ -274,16 +315,16 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
       <div className="bg-white border border-slate-200 rounded-3xl w-full max-w-5xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh] transition-all">
         
         {/* Modal Header */}
-        <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between">
+        <div className="px-5 py-3.5 bg-[#1e293b] text-white flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="p-2 bg-indigo-500/20 border border-indigo-400/30 rounded-2xl text-indigo-300">
-              <QrCode className="w-5 h-5 animate-pulse" />
+            <div className="p-2 bg-white/10 border border-white/15 rounded-lg text-slate-100">
+              <QrCode className="w-5 h-5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-sm sm:text-base font-black text-white">مرکز اسکن بارکد و مدیریت بارکدخوان‌ها</h3>
-                <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 px-2 py-0.5 rounded-full font-bold">
-                  اتصال خودکار Plug & Play
+                <h3 className="text-sm sm:text-base font-bold text-white">مرکز اسکن بارکد و مدیریت بارکدخوان‌ها</h3>
+                <span className="text-[10px] bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 px-2 py-0.5 rounded font-semibold">
+                  Plug & Play
                 </span>
               </div>
               <p className="text-[11px] text-slate-300 font-normal">
@@ -370,24 +411,23 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
             <div className="space-y-5 animate-fadeIn">
               
               {/* Universal Driver & Connection Banner */}
-              <div className="bg-gradient-to-r from-indigo-900 via-slate-900 to-indigo-950 rounded-2xl p-4 text-white shadow-md border border-indigo-800/40 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <div className="bg-[#1e293b] rounded-xl p-4 text-white border border-slate-700 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
-                    <span className="w-3 h-3 rounded-full bg-emerald-400 animate-ping"></span>
-                    <span className="w-3 h-3 rounded-full bg-emerald-500 -mr-5"></span>
-                    <h4 className="font-black text-sm text-emerald-300">شنود خودکار بارکدخوان فیزیکی در کل نرم‌افزار فعال است</h4>
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0"></span>
+                    <h4 className="font-bold text-sm text-white">شنود خودکار بارکدخوان فیزیکی در کل نرم‌افزار فعال است</h4>
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
                     پروتکل فراگیر شبیه‌ساز کیبورد (Universal HID Keyboard Wedge) آماده دریافت داده است. 
-                    هر بارکدخوان سیمی USB، دانگل وایرلس یا بلوتوث را به دستگاه متصل کرده و بارکد را شلیک کنید؛ 
-                    بدون نیاز به کلیک، در تمام صفحات اطلاعات کالا درجا بالا می‌آید.
+                    هر بارکدخوان سیمی USB، دانگل وایرلس یا بلوتوث را متصل کرده و بارکد را اسکن کنید؛ 
+                    بدون نیاز به کلیک، اطلاعات کالا در تمام صفحات نمایش داده می‌شود.
                   </p>
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     onClick={handleConnectWebHID}
-                    className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-xs transition-all cursor-pointer active:scale-95"
+                    className="px-3.5 py-2 bg-[#1e3a5f] hover:bg-[#274b7a] border border-white/15 text-white rounded-lg text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer"
                   >
                     <Usb className="w-4 h-4 text-white" />
                     <span>شناسایی پورت مستقیم USB (WebHID)</span>
@@ -443,9 +483,9 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
                       ref={hardwareInputRef}
                       type="text"
                       value={scannedCode}
-                      onChange={(e) => setScannedCode(e.target.value)}
-                      placeholder="اینجا کلیک کنید یا مستقیماً بارکدخوان را شلیک کنید..."
-                      className="w-full px-3.5 py-2.5 bg-slate-50 border-2 border-indigo-200 focus:border-indigo-600 rounded-xl text-xs text-slate-900 focus:outline-none text-center font-mono font-bold tracking-wider shadow-inner"
+                      onChange={(e) => setScannedCode(toEnglishDigits(e.target.value))}
+                      placeholder="اینجا کلیک کنید یا مستقیماً بارکدخوان را اسکن کنید..."
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 focus:border-[#1e3a5f] rounded-lg text-xs text-slate-900 focus:outline-none text-center font-mono font-bold tracking-wider"
                       autoFocus
                     />
                   </div>
@@ -527,13 +567,14 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
 
                           <button
                             onClick={() => {
+                              setSearchQuery(foundItem.code);
                               setActiveTab('stock_movement');
                               setIsScannerOpen(false);
                               if (onClose) onClose();
                             }}
-                            className="py-2 px-3 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                            className="py-2 px-3 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
                           >
-                            <ArrowDownUp className="w-3.5 h-3.5 text-indigo-600" />
+                            <ArrowDownUp className="w-3.5 h-3.5 text-[#1e3a5f]" />
                             <span>ثبت ورود/خروج</span>
                           </button>
 
@@ -721,7 +762,7 @@ export const BarcodeModal: React.FC<{ onClose?: () => void }> = ({ onClose }) =>
                       </div>
                       <div className="absolute top-3 left-3 right-3 bg-slate-900/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-700/50 flex items-center justify-between text-xs text-emerald-400">
                         <span className="flex items-center gap-1.5 font-bold">
-                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                          <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
                           دوربین در حال اسکن زنده
                         </span>
                         <button 

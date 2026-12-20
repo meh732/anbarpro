@@ -7,8 +7,36 @@ import os from 'os';
 import crypto from 'crypto';
 import net from 'net';
 import zlib from 'zlib';
-import { execSync, execFileSync } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { resolveCentralDataDir } from './src/server/dataDirResolver.ts';
+
+function execFileAsync(
+  file: string,
+  args: string[],
+  options: { timeout?: number; windowsHide?: boolean; maxBuffer?: number } = {}
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      {
+        encoding: 'utf8',
+        timeout: options.timeout ?? 10000,
+        windowsHide: options.windowsHide ?? true,
+        maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          (error as any).stdout = stdout;
+          (error as any).stderr = stderr;
+          reject(error);
+        } else {
+          resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+        }
+      }
+    );
+  });
+}
 import { serverStore, getDefaultServerState, MASKED_SECRET_SENTINEL } from './src/server/serverStore.ts';
 import { sqliteEngine } from './src/server/sqliteEngine.ts';
 import { postgresEngine, generateEnterpriseSqlDump, generateBestPostgresqlBackupAsync } from './src/server/postgresEngine.ts';
@@ -55,6 +83,9 @@ const RUNTIME_SESSION_SECRET =
     : '') || crypto.randomBytes(32).toString('hex');
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_ACTIVE_SESSIONS = 10000;
+const MAX_PASSWORD_LENGTH = 256;
+const DUMMY_SCRYPT_SALT = '00112233445566778899aabbccddeeff';
 const activeSessions = new Map<string, { sessionId: string; userId: string; role: string; expiresAt: number }>();
 
 function scryptAsync(password: string, salt: string, keylen: number): Promise<Buffer> {
@@ -106,9 +137,35 @@ async function hashUserPasswordsOnServerAsync(usersList: any[]): Promise<any[]> 
   );
 }
 
+async function ensureAllStoredUsersScryptHashedAsync(): Promise<void> {
+  try {
+    const st = serverStore.getState();
+    const users = st.users || [];
+    const needsUpgrade = users.some(
+      (u) => typeof u?.password === 'string' && u.password.length > 0 && !u.password.startsWith('scrypt$') && !isPasswordHashed(u.password)
+    );
+    if (!needsUpgrade) return;
+    const hashedUsers = await hashUserPasswordsOnServerAsync(users);
+    serverStore.updateState({ users: hashedUsers }, undefined, { skipSse: true });
+  } catch (e) {
+    console.warn('[Security] Failed to auto-hash legacy user credentials:', (e as any)?.message);
+  }
+}
+
 function createSignedSessionToken(user: { id: string; role: string }): string {
+  const now = Date.now();
+  if (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+    for (const [sid, rec] of activeSessions.entries()) {
+      if (rec.expiresAt <= now) activeSessions.delete(sid);
+    }
+    while (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+      const oldestSid = activeSessions.keys().next().value;
+      if (oldestSid === undefined) break;
+      activeSessions.delete(oldestSid);
+    }
+  }
   const sessionId = crypto.randomBytes(16).toString('hex');
-  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const expiresAt = now + SESSION_TTL_MS;
   const payload = `${sessionId}.${expiresAt}`;
   const signature = crypto.createHmac('sha256', RUNTIME_SESSION_SECRET).update(payload).digest('hex');
   activeSessions.set(sessionId, { sessionId, userId: user.id, role: user.role, expiresAt });
@@ -118,6 +175,14 @@ function createSignedSessionToken(user: { id: string; role: string }): string {
 function revokeUserSessions(userId: string, exceptSessionId?: string) {
   for (const [sid, rec] of activeSessions.entries()) {
     if (rec.userId === userId && sid !== exceptSessionId) {
+      activeSessions.delete(sid);
+    }
+  }
+}
+
+function revokeAllOtherSessions(exceptSessionId?: string) {
+  for (const sid of Array.from(activeSessions.keys())) {
+    if (sid !== exceptSessionId) {
       activeSessions.delete(sid);
     }
   }
@@ -178,23 +243,71 @@ function sanitizeMessengerConfigForClient(cfg: MessengerBackupConfig | undefined
   };
 }
 
-function sanitizeStateForClient(state: any): any {
+function filterMessagesForUser(messages: any[], authUser?: { id: string; role: string }): any[] {
+  if (!Array.isArray(messages)) return [];
+  if (!authUser || authUser.role === 'SystemAdmin') return messages;
+  return messages.filter(
+    (m) => !m?.recipientId || m.senderId === authUser.id || m.recipientId === authUser.id
+  );
+}
+
+function filterNotificationsForUser(notifications: any[], authUser?: { id: string; role: string }): any[] {
+  if (!Array.isArray(notifications)) return [];
+  if (!authUser || authUser.role === 'SystemAdmin') return notifications;
+  return notifications.filter(
+    (n) => !n?.targetUserId || n.targetUserId === authUser.id
+  );
+}
+
+function filterAuditLogsForUser(auditLogs: any[], authUser?: { id: string; role: string }): any[] {
+  if (!Array.isArray(auditLogs)) return [];
+  if (!authUser || authUser.role === 'SystemAdmin') return auditLogs;
+  return auditLogs
+    .filter((l) => l?.userId === authUser.id)
+    .map((l) => {
+      if (l && typeof l.details === 'object' && l.details !== null) {
+        const { ip: _ip, userAgent: _ua, ...safeDetails } = l.details;
+        return { ...l, details: safeDetails };
+      }
+      return l;
+    });
+}
+
+function sanitizeStateForClient(state: any, authUser?: { id: string; role: string }): any {
   if (!state || typeof state !== 'object') return state;
+  const isAdmin = !authUser || authUser.role === 'SystemAdmin';
   return {
     ...state,
     users: Array.isArray(state.users) ? state.users.map(sanitizeUserForClient) : [],
-    messengerConfig: state.messengerConfig ? sanitizeMessengerConfigForClient(state.messengerConfig) : undefined,
+    messengerConfig: isAdmin && state.messengerConfig ? sanitizeMessengerConfigForClient(state.messengerConfig) : undefined,
+    messages: filterMessagesForUser(state.messages || [], authUser),
+    notifications: filterNotificationsForUser(state.notifications || [], authUser),
+    auditLogs: filterAuditLogsForUser(state.auditLogs || [], authUser),
   };
 }
 
-function sanitizePartialForClient(partial: any): any {
+function sanitizePartialForClient(partial: any, authUser?: { id: string; role: string }): any {
   if (!partial || typeof partial !== 'object') return partial;
+  const isAdmin = !authUser || authUser.role === 'SystemAdmin';
   const next: any = { ...partial };
   if (Array.isArray(next.users)) {
     next.users = next.users.map(sanitizeUserForClient);
   }
-  if (next.messengerConfig) {
-    next.messengerConfig = sanitizeMessengerConfigForClient(next.messengerConfig);
+  if ('messengerConfig' in next) {
+    if (isAdmin && next.messengerConfig) {
+      next.messengerConfig = sanitizeMessengerConfigForClient(next.messengerConfig);
+    } else {
+      delete next.messengerConfig;
+    }
+  }
+  if (Array.isArray(next.messages)) {
+    next.messages = filterMessagesForUser(next.messages, authUser);
+  }
+  if (Array.isArray(next.notifications)) {
+    next.notifications = filterNotificationsForUser(next.notifications, authUser);
+  }
+  if (Array.isArray(next.auditLogs)) {
+    next.auditLogs = filterAuditLogsForUser(next.auditLogs, authUser);
   }
   return next;
 }
@@ -404,7 +517,11 @@ function getServerHardwareFingerprint() {
   let osHardwareUuid = '';
   try {
     if (platform === 'win32') {
-      const wmicOut = execSync('wmic csproduct get uuid', { encoding: 'utf-8', timeout: 2500 });
+      const wmicOut = execFileSync('wmic', ['csproduct', 'get', 'uuid'], {
+        encoding: 'utf-8',
+        timeout: 2500,
+        windowsHide: true,
+      });
       const lines = wmicOut.split(/\r?\n/).map(l => l.trim()).filter(l => l && l.toLowerCase() !== 'uuid');
       if (lines[0]) osHardwareUuid = lines[0];
     } else if (fs.existsSync('/etc/machine-id')) {
@@ -476,7 +593,7 @@ function getDetectedLanIps(): string[] {
   // Fallback on Windows: parse ipconfig if os.networkInterfaces returned nothing
   if (preferred192.length === 0 && preferred10.length === 0 && os.platform() === 'win32') {
     try {
-      const out = execSync('ipconfig', { encoding: 'utf-8', timeout: 1500, windowsHide: true });
+      const out = execFileSync('ipconfig', [], { encoding: 'utf-8', timeout: 1500, windowsHide: true });
       for (const line of out.split(/\r?\n/)) {
         if (line.toLowerCase().includes('ipv4') || line.toLowerCase().includes('ip address')) {
           const idx = line.indexOf(':');
@@ -519,14 +636,30 @@ process.on('unhandledRejection', (reason, promise) => {
   console.error('[CRITICAL] Unhandled rejection in server process:', reason);
 });
 
-// In-Memory Rate Limiting & DoS Defense Engine
+// In-Memory Rate Limiting & DoS Defense Engine (memory-bounded)
 interface IpRequestRecord {
   count: number;
   resetAt: number;
 }
+const MAX_RATE_TRACKER_ENTRIES = 50000;
 const ipGlobalTracker = new Map<string, IpRequestRecord>();
 const ipSensitiveTracker = new Map<string, IpRequestRecord>();
 let totalBlockedAttempts = 0;
+
+function boundedTrackerSet(tracker: Map<string, IpRequestRecord>, key: string, record: IpRequestRecord, now: number) {
+  if (tracker.size >= MAX_RATE_TRACKER_ENTRIES && !tracker.has(key)) {
+    for (const [k, rec] of tracker.entries()) {
+      if (rec.resetAt <= now) tracker.delete(k);
+      if (tracker.size < MAX_RATE_TRACKER_ENTRIES * 0.85) break;
+    }
+    while (tracker.size >= MAX_RATE_TRACKER_ENTRIES) {
+      const oldestKey = tracker.keys().next().value;
+      if (oldestKey === undefined) break;
+      tracker.delete(oldestKey);
+    }
+  }
+  tracker.set(key, record);
+}
 
 // Periodic memory cleanup for rate limiter and expired sessions
 setInterval(() => {
@@ -545,6 +678,8 @@ setInterval(() => {
 async function startServer() {
   // Initialize PostgreSQL Enterprise engine on startup if configured (falls back seamlessly to SQLite WAL)
   await serverStore.initPostgresOnBoot();
+  // Ensure no legacy plaintext user credentials remain on disk or in memory
+  await ensureAllStoredUsersScryptHashedAsync();
 
   // If Embedded PostgreSQL finishes initializing shortly after API startup, auto-attach transparently
   // (Skip endless 10s retry loops on permanent permission/auth errors such as SQLSTATE 42501)
@@ -568,7 +703,12 @@ async function startServer() {
   }
 
   const app = express();
-  const sseClients = new Set<express.Response>();
+  interface SseClientEntry {
+    res: express.Response;
+    userId: string;
+    role: string;
+  }
+  const sseClients = new Set<SseClientEntry>();
 
   // 1. Security: Disable X-Powered-By to prevent server stack fingerprinting
   app.disable('x-powered-by');
@@ -611,18 +751,31 @@ async function startServer() {
     (typeof __filename !== 'undefined' && __filename.endsWith('.cjs')) ||
     fs.existsSync(path.join(SERVER_ROOT_DIR, 'dist', 'index.html'));
 
-  // 2. Security: Comprehensive OWASP Enterprise HTTP Security Headers + CSP
+  // 2. Security: Comprehensive Enterprise HTTP Security Headers + Valid CSP
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(self)');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     const scriptPolicy = isProductionAssetMode ? "'self'" : "'self' 'unsafe-inline' 'unsafe-eval'";
     res.setHeader(
       'Content-Security-Policy',
-      `default-src 'self'; script-src ${scriptPolicy}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://192.168.*:* http://10.*:* http://172.*:* ws://127.0.0.1:* ws://localhost:*; object-src 'none'; frame-ancestors 'self'`
+      `default-src 'self'; script-src ${scriptPolicy}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' http: https: ws: wss:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'`
     );
+    if (
+      req.path.startsWith('/api/auth') ||
+      req.path.startsWith('/api/backups') ||
+      req.path.startsWith('/api/system') ||
+      req.path.startsWith('/api/messenger') ||
+      req.path.startsWith('/api/database') ||
+      req.path === '/api/export-data'
+    ) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    }
     res.removeHeader('X-Powered-By');
     res.removeHeader('Server');
     next();
@@ -642,7 +795,7 @@ async function startServer() {
     let record = ipGlobalTracker.get(clientIp);
     if (!record || record.resetAt <= now) {
       record = { count: 1, resetAt: now + WINDOW_MS };
-      ipGlobalTracker.set(clientIp, record);
+      boundedTrackerSet(ipGlobalTracker, clientIp, record, now);
     } else {
       record.count += 1;
       if (record.count > MAX_REQUESTS) {
@@ -696,7 +849,7 @@ async function startServer() {
     const WINDOW_MS = 60000; // 1 minute
     const isLoginRoute = req.path === '/api/auth/login';
     const loginUser = isLoginRoute && typeof req.body?.username === 'string'
-      ? normalizeUsername(req.body.username)
+      ? normalizeUsername(req.body.username).slice(0, 128)
       : '';
     const trackerKey = loginUser ? `${clientIp}::${loginUser}` : clientIp;
     const MAX_REQUESTS = isLoginRoute && !loginUser ? 750 : (isLoginRoute ? 15 : 60);
@@ -704,7 +857,7 @@ async function startServer() {
     let record = ipSensitiveTracker.get(trackerKey);
     if (!record || record.resetAt <= now) {
       record = { count: 1, resetAt: now + WINDOW_MS };
-      ipSensitiveTracker.set(trackerKey, record);
+      boundedTrackerSet(ipSensitiveTracker, trackerKey, record, now);
     } else {
       record.count += 1;
       if (record.count > MAX_REQUESTS) {
@@ -723,7 +876,7 @@ async function startServer() {
       let burstRecord = ipSensitiveTracker.get(ipCeilingKey);
       if (!burstRecord || burstRecord.resetAt <= now) {
         burstRecord = { count: 1, resetAt: now + WINDOW_MS };
-        ipSensitiveTracker.set(ipCeilingKey, burstRecord);
+        boundedTrackerSet(ipSensitiveTracker, ipCeilingKey, burstRecord, now);
       } else {
         burstRecord.count += 1;
         if (burstRecord.count > 750) {
@@ -787,34 +940,45 @@ async function startServer() {
     return requireAdmin(req, res, next);
   };
 
-  // API Route: Health & Configuration (Secure, no credential leaks)
+  // API Route: Health & Configuration (Minimal unauthenticated surface; internal details restricted to loopback/authenticated callers)
   app.get('/api/health', (req, res) => {
     const cfg = loadServerNodeConfig();
     const state = serverStore.getState();
     const effectivePort = activeCustomPort || cfg.configuredPort || activeListeningPort;
-    res.json({ 
-      status: 'ok', 
+    const isPrivilegedCaller =
+      isLoopbackRemoteAddress(req.socket?.remoteAddress) ||
+      Boolean(verifySignedSessionToken(extractBearerToken(req)));
+
+    res.json({
+      status: 'ok',
       service: 'AnbarMeh-Central-Server',
       app: 'AnbarMeh',
       serverMode: 'centralized_multiuser',
       isInstalled: Boolean(state.isInstalled),
-      port: effectivePort, 
-      env: process.env.NODE_ENV || 'development',
-      uptime: process.uptime(),
-      hostname: os.hostname(),
-      lanIps: getDetectedLanIps(),
+      port: effectivePort,
       isLicenseActivated: isServerHardwareLicenseValid(),
       serverVersion: state.version,
       appVersion: readCurrentPackageVersion(),
-      latestAvailableUpdate: cfg.latestAvailableUpdate || null,
-      securityShieldsActive: true
+      securityShieldsActive: true,
+      ...(isPrivilegedCaller
+        ? {
+            uptime: Math.round(process.uptime()),
+            hostname: os.hostname(),
+            lanIps: getDetectedLanIps(),
+            latestAvailableUpdate: cfg.latestAvailableUpdate || null,
+          }
+        : {}),
     });
   });
 
-  // Secure /api/config: Public system parameters ONLY, NEVER exposing passwords or database credentials
+  // Secure /api/config: Public bootstrap parameters ONLY; never expose internal topology or integrations to unauthenticated remote callers
   app.get('/api/config', (req, res) => {
     const state = serverStore.getState();
     const cfg = loadServerNodeConfig();
+    const isPrivilegedCaller =
+      isLoopbackRemoteAddress(req.socket?.remoteAddress) ||
+      Boolean(verifySignedSessionToken(extractBearerToken(req)));
+
     res.json({
       service: 'AnbarMeh-Central-Server',
       port: activeCustomPort || cfg.configuredPort || activeListeningPort,
@@ -823,14 +987,18 @@ async function startServer() {
       companyName: state.companyName || (state.isInstalled ? 'سامانه انبارمه' : ''),
       version: state.version,
       appVersion: readCurrentPackageVersion(),
-      latestAvailableUpdate: cfg.latestAvailableUpdate || null,
       isLicenseActivated: isServerHardwareLicenseValid(),
-      lanIps: getDetectedLanIps(),
       securityActive: true,
-      hasPostgreSql: postgresEngine.isActive(),
-      databaseEngine: postgresEngine.isActive() ? 'PostgreSQL' : 'SQLite-WAL',
-      hasTelegramBackup: Boolean(state.messengerConfig?.telegram?.enabled),
-      hasBaleBackup: Boolean(state.messengerConfig?.bale?.enabled)
+      ...(isPrivilegedCaller
+        ? {
+            latestAvailableUpdate: cfg.latestAvailableUpdate || null,
+            lanIps: getDetectedLanIps(),
+            hasPostgreSql: postgresEngine.isActive(),
+            databaseEngine: postgresEngine.isActive() ? 'PostgreSQL' : 'SQLite-WAL',
+            hasTelegramBackup: Boolean(state.messengerConfig?.telegram?.enabled),
+            hasBaleBackup: Boolean(state.messengerConfig?.bale?.enabled),
+          }
+        : {}),
     });
   });
 
@@ -861,12 +1029,15 @@ async function startServer() {
     });
   });
 
-  // API Route: Secure Server-Authoritative Login Endpoint (Async non-blocking scrypt for 50+ concurrent logins)
+  // API Route: Secure Server-Authoritative Login Endpoint (Constant-timing async scrypt, anti-enumeration, escalating lockout)
   app.post('/api/auth/login', sensitiveRateLimiter, async (req, res) => {
     try {
       const { username, password } = req.body || {};
-      if (!username || !password) {
+      if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
         return res.status(400).json({ success: false, error: 'نام کاربری و رمز عبور الزامی است.' });
+      }
+      if (username.length > 128 || password.length > MAX_PASSWORD_LENGTH) {
+        return res.status(400).json({ success: false, error: 'طول نام کاربری یا رمز عبور بیش از حد مجاز است.' });
       }
 
       const cleanUser = normalizeUsername(username);
@@ -877,7 +1048,7 @@ async function startServer() {
           success: false,
           locked: true,
           remainingSeconds: lockout.remainingSeconds,
-          error: `حساب کاربری به دلیل ۵ بار تلاش ناموفق قفل است. لطفاً ${lockout.remainingSeconds} ثانیه دیگر مجدداً تلاش کنید.`
+          error: `حساب کاربری به دلیل تلاش‌های ناموفق موقتاً قفل است. لطفاً ${lockout.remainingSeconds} ثانیه دیگر مجدداً تلاش کنید.`
         });
       }
 
@@ -886,7 +1057,35 @@ async function startServer() {
       const user = currentUsers.find(u => normalizeUsername(u.username) === cleanUser);
 
       if (!user) {
+        // Equalize timing with real scrypt verification to prevent username enumeration
+        await scryptAsync(password.trim(), DUMMY_SCRYPT_SALT, 64).catch(() => {});
         const lockRes = recordFailedLogin(cleanUser);
+        if (lockRes.isNowLocked) {
+          return res.status(423).json({
+            success: false,
+            locked: true,
+            remainingSeconds: lockRes.remainingSeconds,
+            error: `دسترسی به دلیل تلاش‌های ناموفق موقتاً به مدت ${lockRes.remainingSeconds} ثانیه قفل شد.`
+          });
+        }
+        return res.status(401).json({
+          success: false,
+          error: 'نام کاربری یا کلمه عبور اشتباه است.',
+          attemptsLeft: lockRes.attemptsLeft
+        });
+      }
+
+      const isValid = await verifyPasswordServerAsync(password, user.password, user.username);
+      if (!isValid) {
+        const lockRes = recordFailedLogin(cleanUser);
+        if (lockRes.isNowLocked) {
+          return res.status(423).json({
+            success: false,
+            locked: true,
+            remainingSeconds: lockRes.remainingSeconds,
+            error: `حساب کاربری به دلیل ۵ بار تلاش ناموفق موقتاً به مدت ${lockRes.remainingSeconds} ثانیه قفل شد.`
+          });
+        }
         return res.status(401).json({
           success: false,
           error: 'نام کاربری یا کلمه عبور اشتباه است.',
@@ -901,29 +1100,11 @@ async function startServer() {
         });
       }
 
-      const isValid = await verifyPasswordServerAsync(String(password), user.password, user.username);
-      if (!isValid) {
-        const lockRes = recordFailedLogin(cleanUser);
-        if (lockRes.isNowLocked) {
-          return res.status(423).json({
-            success: false,
-            locked: true,
-            remainingSeconds: lockRes.remainingSeconds,
-            error: 'حساب کاربری به دلیل ۵ بار تلاش ناموفق موقتاً به مدت ۳۰ ثانیه قفل شد.'
-          });
-        }
-        return res.status(401).json({
-          success: false,
-          error: `رمز عبور اشتباه است. (${lockRes.attemptsLeft} تلاش دیگر تا قفل موقت)`,
-          attemptsLeft: lockRes.attemptsLeft
-        });
-      }
-
       recordSuccessfulLogin(cleanUser);
 
       // Transparently upgrade legacy SHA-256 or plaintext credentials to salted scrypt
       if (!user.password || !user.password.startsWith('scrypt$')) {
-        const secureHash = await hashPasswordServerScryptAsync(String(password));
+        const secureHash = await hashPasswordServerScryptAsync(password);
         const updatedUsers = currentUsers.map(u => u.id === user.id ? { ...u, password: secureHash } : u);
         serverStore.updateState({ users: updatedUsers });
       }
@@ -984,10 +1165,10 @@ async function startServer() {
       const oldPassword = String(req.body?.oldPassword || '');
       const newPassword = String(req.body?.newPassword || '').trim();
 
-      if (!oldPassword || newPassword.length < 4) {
+      if (!oldPassword || newPassword.length < 4 || oldPassword.length > MAX_PASSWORD_LENGTH || newPassword.length > MAX_PASSWORD_LENGTH) {
         return res.status(400).json({
           success: false,
-          error: 'کلمه عبور فعلی و کلمه عبور جدید (حداقل ۴ کاراکتر) الزامی است.',
+          error: 'کلمه عبور فعلی و کلمه عبور جدید (۴ تا ۲۵۶ کاراکتر) الزامی است.',
         });
       }
 
@@ -1020,10 +1201,10 @@ async function startServer() {
     try {
       const targetUserId = String(req.body?.userId || '').trim();
       const newPassword = String(req.body?.newPassword || '').trim();
-      if (!targetUserId || newPassword.length < 4) {
+      if (!targetUserId || newPassword.length < 4 || newPassword.length > MAX_PASSWORD_LENGTH) {
         return res.status(400).json({
           success: false,
-          error: 'شناسه کاربر و کلمه عبور جدید (حداقل ۴ کاراکتر) الزامی است.',
+          error: 'شناسه کاربر و کلمه عبور جدید (۴ تا ۲۵۶ کاراکتر) الزامی است.',
         });
       }
 
@@ -1202,7 +1383,7 @@ async function startServer() {
     }, 5000);
   }
 
-  // 1. GET /api/system/node-info - Hardware ID, LAN IPs, License status, SQLite & Background Service info
+  // 1. GET /api/system/node-info - Hardware ID, LAN IPs, License status (full host paths & MAC details restricted to SystemAdmin)
   app.get('/api/system/node-info', requireHardwareGateAccess, (req, res) => {
     const hw = getServerHardwareFingerprint();
     const cfg = loadServerNodeConfig();
@@ -1210,17 +1391,20 @@ async function startServer() {
     const primaryLanIp = lanIps[0] || '192.168.1.100';
     const effectivePort = activeCustomPort || cfg.configuredPort || activeListeningPort;
     const isLicenseActivated = isServerHardwareLicenseValid();
+    const verifiedSession = verifySignedSessionToken(extractBearerToken(req));
+    const isVerifiedAdmin = verifiedSession?.user?.role === 'SystemAdmin';
     const sqlDiag = sqliteEngine.getDiagnostics(serverStore.getState());
     const bgStatus = windowsServiceManager.getStatus(effectivePort);
 
-    const maskedLicenseKey = cfg.activatedLicenseKey
-      ? `${cfg.activatedLicenseKey.slice(0, 8)}-****-****-${cfg.activatedLicenseKey.slice(-4)}`
-      : null;
+    const maskedLicenseKey =
+      isVerifiedAdmin && cfg.activatedLicenseKey
+        ? `${cfg.activatedLicenseKey.slice(0, 8)}-****-****-${cfg.activatedLicenseKey.slice(-4)}`
+        : null;
 
     res.json({
       success: true,
       hardwareCode: hw.hardwareCode,
-      hardwareDetails: hw.details,
+      ...(isVerifiedAdmin ? { hardwareDetails: hw.details } : {}),
       lanIps,
       primaryLanIp,
       activePort: effectivePort,
@@ -1233,7 +1417,7 @@ async function startServer() {
       sqliteEngine: {
         enabled: sqlDiag.active,
         engine: sqlDiag.engineName,
-        sqliteFile: sqlDiag.dbFilePath,
+        ...(isVerifiedAdmin ? { sqliteFile: sqlDiag.dbFilePath } : {}),
         sqliteSizeKb: sqlDiag.dbSizeKb,
       },
       backgroundService: {
@@ -1241,28 +1425,47 @@ async function startServer() {
         isServiceInstalled: bgStatus.isServiceRegistered,
         isRunningInBackground: true,
         configuredPort: effectivePort,
-        sqlitePath: sqlDiag.dbFilePath,
-        runnerScriptPath: bgStatus.runnerBatPath,
-        vbsLauncherPath: bgStatus.daemonVbsPath,
+        ...(isVerifiedAdmin
+          ? {
+              sqlitePath: sqlDiag.dbFilePath,
+              runnerScriptPath: bgStatus.runnerBatPath,
+              vbsLauncherPath: bgStatus.daemonVbsPath,
+            }
+          : {}),
       },
       firewallCommand: `netsh advfirewall firewall add rule name="AnbarMeh Central Server (TCP ${effectivePort})" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any`,
       elevatedFirewallCommand: `powershell -Command "Start-Process cmd -ArgumentList '/c netsh advfirewall firewall add rule name=\\\"AnbarMeh Central Server (TCP ${effectivePort})\\\" dir=in action=allow protocol=TCP localport=${effectivePort} profile=any' -Verb RunAs"`
     });
   });
 
-  // 2. POST /api/system/activate-license - Verify Seller Activation Code against Hardware ID & install SQL background service
-  app.post('/api/system/activate-license', requireHardwareGateAccess, sensitiveRateLimiter, async (req, res) => {
+  // 2. POST /api/system/activate-license - Verify Seller Activation Code against Hardware ID (Admin required once already activated)
+  app.post('/api/system/activate-license', sensitiveRateLimiter, async (req, res) => {
     try {
+      const alreadyActivated = isServerHardwareLicenseValid();
+      if (alreadyActivated) {
+        const verified = verifySignedSessionToken(extractBearerToken(req));
+        if (!verified || verified.user.role !== 'SystemAdmin') {
+          return res.status(403).json({
+            success: false,
+            error: 'لایسنس سرور قبلاً فعال شده است. هرگونه تغییر مجدد صرفاً با ورود مدیر ارشد سامانه مجاز است.'
+          });
+        }
+      }
+
       const { activationCode, clientHardwareCode } = req.body || {};
-      if (!activationCode || typeof activationCode !== 'string') {
+      if (!activationCode || typeof activationCode !== 'string' || activationCode.length > 128) {
         return res.status(400).json({ success: false, error: 'لطفاً کد فعال‌سازی دریافت‌شده از فروشنده را وارد نمایید.' });
       }
 
       const hw = getServerHardwareFingerprint();
       const targetHwCode = hw.hardwareCode;
+      const isLoopback = isLoopbackRemoteAddress(req.socket?.remoteAddress);
 
       const isValidForServer = verifyServerActivationCode(targetHwCode, activationCode);
-      const isValidForClient = clientHardwareCode ? verifyServerActivationCode(clientHardwareCode, activationCode) : false;
+      const isValidForClient =
+        !alreadyActivated && isLoopback && typeof clientHardwareCode === 'string' && clientHardwareCode.trim().length > 0
+          ? verifyServerActivationCode(clientHardwareCode, activationCode)
+          : false;
 
       if (!isValidForServer && !isValidForClient) {
         return res.status(403).json({
@@ -1350,13 +1553,11 @@ async function startServer() {
       windowsServiceManager.registerAndStartBackgroundService(rawNewPort);
 
       if (os.platform() === 'win32' && previousPort && previousPort !== rawNewPort) {
-        try {
-          execSync(`netsh advfirewall firewall delete rule name="AnbarMeh Enterprise Backend API (TCP ${previousPort})"`, {
-            stdio: 'ignore',
-            timeout: 3000,
-            windowsHide: true,
-          });
-        } catch {}
+        execFileAsync(
+          'netsh',
+          ['advfirewall', 'firewall', 'delete', 'rule', `name=AnbarMeh Enterprise Backend API (TCP ${previousPort})`],
+          { timeout: 3000, windowsHide: true }
+        ).catch(() => {});
       }
 
       const lanIps = getDetectedLanIps();
@@ -1418,8 +1619,8 @@ async function startServer() {
     }
   });
 
-  // 5. POST /api/system/open-firewall - Open Windows Firewall directly when elevated (SYSTEM/Admin) or via UAC
-  app.post('/api/system/open-firewall', requireAdmin, sensitiveRateLimiter, (req, res) => {
+  // 5. POST /api/system/open-firewall - Fully async non-blocking Windows Firewall opener (fast direct netsh + PS block cleanup + UAC fallback)
+  app.post('/api/system/open-firewall', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const cfg = loadServerNodeConfig();
       const effectivePort = req.body?.port !== undefined ? Math.trunc(Number(req.body.port)) : (activeCustomPort || cfg.configuredPort || activeListeningPort);
@@ -1462,41 +1663,47 @@ async function startServer() {
         });
       }
 
-      // Check if running elevated (Session-0 SYSTEM boot service or Run as Administrator)
-      let isElevated = false;
+      // Attempt fast direct netsh first (succeeds immediately when running as Administrator / SYSTEM service)
+      let directSucceeded = false;
       try {
-        execFileSync('net', ['session'], { stdio: 'ignore', timeout: 2500, windowsHide: true });
-        isElevated = true;
+        await execFileAsync(
+          'netsh',
+          ['advfirewall', 'firewall', 'delete', 'rule', `name=AnbarMeh Central Server (TCP ${effectivePort})`],
+          { timeout: 3500 }
+        ).catch(() => {});
+        await execFileAsync(
+          'netsh',
+          [
+            'advfirewall', 'firewall', 'add', 'rule',
+            `name=AnbarMeh Central Server (TCP ${effectivePort})`,
+            'dir=in', 'action=allow', 'protocol=TCP',
+            `localport=${effectivePort}`, 'profile=any', 'enable=yes'
+          ],
+          { timeout: 4500 }
+        );
+        directSucceeded = true;
       } catch {
-        isElevated = false;
+        directSucceeded = false;
       }
 
-      if (isElevated) {
-        try {
-          execFileSync(
-            'powershell.exe',
-            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64],
-            { timeout: 15000, windowsHide: true }
-          );
-          return res.json({
-            success: true,
-            port: effectivePort,
-            powershellCommand: launcherCmd,
-            manualCommand,
-            message: `پورت ${effectivePort} و مسیر برنامه سرور با دسترسی سرویس سیستم در فایروال ویندوز با موفقیت باز شدند.`,
-          });
-        } catch (fwErr: any) {
-          return res.status(500).json({
-            success: false,
-            port: effectivePort,
-            manualCommand,
-            error: `اجرای دستور فایروال ناموفق بود: ${fwErr?.message || 'دسترسی یا سرویس Windows Defender Firewall بررسی شود.'}`,
-          });
-        }
+      if (directSucceeded) {
+        // Also clear any conflicting inbound Block rules asynchronously without hanging the request
+        await execFileAsync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64],
+          { timeout: 12000 }
+        ).catch(() => {});
+        return res.json({
+          success: true,
+          port: effectivePort,
+          powershellCommand: launcherCmd,
+          manualCommand,
+          message: `پورت ${effectivePort} و مسیر برنامه سرور با دسترسی سیستمی در فایروال ویندوز با موفقیت باز شدند.`,
+        });
       }
 
       try {
-        execFileSync(
+        await execFileAsync(
           'powershell.exe',
           [
             '-NoProfile',
@@ -1505,7 +1712,7 @@ async function startServer() {
             '-Command',
             `Start-Process powershell.exe -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ${b64}' -Verb RunAs`,
           ],
-          { timeout: 25000, windowsHide: true }
+          { timeout: 25000 }
         );
         return res.json({
           success: true,
@@ -1514,7 +1721,7 @@ async function startServer() {
           manualCommand,
           message: `پورت ${effectivePort} پس از تایید UAC در فایروال ویندوز باز شد.`,
         });
-      } catch (e: any) {
+      } catch {
         return res.status(403).json({
           success: false,
           port: effectivePort,
@@ -1528,7 +1735,7 @@ async function startServer() {
     }
   });
 
-  // 5b. POST /api/system/test-port-reachability - Real OS socket + Windows Firewall rule inspector
+  // 5b. POST /api/system/test-port-reachability - Non-blocking async OS socket + Windows Server ActiveStore/netsh Firewall inspector
   app.post('/api/system/test-port-reachability', requireAdmin, async (req, res) => {
     try {
       const cfg = loadServerNodeConfig();
@@ -1543,23 +1750,26 @@ async function startServer() {
       const detectedIps = getDetectedLanIps();
       const isIpOnServer = validLanIp ? detectedIps.includes(validLanIp) : true;
 
-      const probeHttpHealth = (host: string, timeoutMs: number): Promise<boolean> =>
+      const probeHttpHealth = (host: string, timeoutMs: number): Promise<{ ok: boolean; error?: string }> =>
         new Promise((resolve) => {
           const probeReq = http.get({ host, port: rawPort, path: '/api/health', timeout: timeoutMs }, (probeRes) => {
             probeRes.resume();
-            resolve(probeRes.statusCode === 200);
+            resolve({ ok: probeRes.statusCode === 200, error: probeRes.statusCode === 200 ? undefined : `HTTP ${probeRes.statusCode}` });
           });
-          probeReq.on('error', () => resolve(false));
+          probeReq.on('error', (e: any) => resolve({ ok: false, error: e?.code || e?.message || 'CONNECTION_ERROR' }));
           probeReq.on('timeout', () => {
             probeReq.destroy();
-            resolve(false);
+            resolve({ ok: false, error: 'TIMEOUT' });
           });
         });
 
-      const [localOk, lanSocketOk] = await Promise.all([
-        probeHttpHealth('127.0.0.1', 1800),
-        validLanIp ? probeHttpHealth(validLanIp, 2500) : Promise.resolve(false),
+      const [localProbe, lanProbe] = await Promise.all([
+        probeHttpHealth('127.0.0.1', 2000),
+        validLanIp ? probeHttpHealth(validLanIp, 2500) : Promise.resolve({ ok: false as boolean, error: undefined as string | undefined }),
       ]);
+      const localOk = localProbe.ok;
+      const lanSocketOk = lanProbe.ok;
+      const lanSocketError = lanProbe.error || null;
 
       const firewall: {
         checked: boolean;
@@ -1582,25 +1792,29 @@ async function startServer() {
       if (os.platform() === 'win32') {
         try {
           const safeExe = process.execPath.replace(/'/g, "''");
+          // Windows Server Active Directory compatible: maps DomainAuthenticated -> Domain, queries ActiveStore (includes GPO/IT rules), supports port ranges
           const inspectPs = [
-            `$activeProfs = @(); try { $activeProfs = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.NetworkCategory }) } catch {}`,
-            `if ($activeProfs.Count -eq 0) { $activeProfs = @('Private','Public','Domain') }`,
-            `$fwProfiles = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)`,
-            `$fwEnabled = $false; foreach ($fp in $fwProfiles) { if ($fp.Enabled -eq $true -and ($activeProfs -contains [string]$fp.Name -or [string]$fp.Name -eq 'Public')) { $fwEnabled = $true } }`,
-            `$portRules = @(); try { $portRules = @(Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq '${rawPort}' -or $_.LocalPort -eq 'Any' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true -and $_.Direction -eq 'Inbound' }) } catch {}`,
-            `$appRules = @(); try { $appRules = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh*' -or $_.Program -eq '${safeExe}' } | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true -and $_.Direction -eq 'Inbound' }) } catch {}`,
+            `$targetPort = ${rawPort}`,
+            `$activeProfs = @(); try { $activeProfs = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { $c = [string]$_.NetworkCategory; if ($c -eq 'DomainAuthenticated') { 'Domain' } else { $c } } | Select-Object -Unique) } catch {}`,
+            `if ($activeProfs.Count -eq 0) { $activeProfs = @('Domain','Private','Public') }`,
+            `$fwProfiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue)`,
+            `if ($fwProfiles.Count -eq 0) { $fwProfiles = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue) }`,
+            `$fwEnabled = $false; foreach ($fp in $fwProfiles) { if ($fp.Enabled -eq $true -and ($activeProfs -contains [string]$fp.Name)) { $fwEnabled = $true } }`,
+            `function Test-PortMatch($lp, $tp) { foreach ($p in @($lp)) { $s = [string]$p; if ($s -eq [string]$tp -or $s -eq 'Any') { return $true }; if ($s -match '^(\\d+)-(\\d+)$') { if ($tp -ge [int]$matches[1] -and $tp -le [int]$matches[2]) { return $true } } }; return $false }`,
+            `$portRules = @(); try { $pFilters = @(Get-NetFirewallPortFilter -PolicyStore ActiveStore -Protocol TCP -ErrorAction SilentlyContinue | Where-Object { Test-PortMatch $_.LocalPort $targetPort }); if ($pFilters.Count -gt 0) { $portRules = @($pFilters | Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true -and $_.Direction -eq 'Inbound' }) } } catch {}`,
+            `$appRules = @(); try { $aFilters = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*AnbarMeh*' -or $_.Program -eq '${safeExe}' }); if ($aFilters.Count -gt 0) { $appRules = @($aFilters | Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true -and $_.Direction -eq 'Inbound' }) } } catch {}`,
             `$allRules = @($portRules + $appRules)`,
             `$blocks = @($allRules | Where-Object { $_.Action -eq 'Block' } | ForEach-Object { [string]$_.DisplayName } | Select-Object -Unique)`,
-            `$allows = @($allRules | Where-Object { $_.Action -eq 'Allow' -and ($_.DisplayName -like '*AnbarMeh*' -or $_.LocalPort -eq '${rawPort}' -or $portRules.Name -contains $_.Name) } | ForEach-Object { [string]$_.DisplayName } | Select-Object -Unique)`,
-            `if ($allows.Count -eq 0) { $allows = @($portRules | Where-Object { $_.Action -eq 'Allow' } | ForEach-Object { [string]$_.DisplayName } | Select-Object -Unique) }`,
+            `$allows = @($allRules | Where-Object { $_.Action -eq 'Allow' } | ForEach-Object { [string]$_.DisplayName } | Select-Object -Unique)`,
             `[PSCustomObject]@{ firewallEnabled = $fwEnabled; activeProfiles = $activeProfs; blockingRuleNames = $blocks; allowRuleNames = $allows } | ConvertTo-Json -Compress`,
           ].join('; ');
           const b64Inspect = Buffer.from(inspectPs, 'utf16le').toString('base64');
-          const out = execFileSync(
+          const { stdout } = await execFileAsync(
             'powershell.exe',
             ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64Inspect],
-            { encoding: 'utf-8', timeout: 7000, windowsHide: true }
-          ).trim();
+            { timeout: 9500 }
+          );
+          const out = stdout.trim();
           if (out) {
             const parsed = JSON.parse(out.replace(/^\uFEFF/, ''));
             const blocks = Array.isArray(parsed.blockingRuleNames)
@@ -1627,6 +1841,48 @@ async function startServer() {
             firewall.hasAllowRule = allows.length > 0;
           }
         } catch {}
+
+        // Lightweight netsh fallback if PowerShell was restricted by Group Policy or missed a rule
+        if (!firewall.checked || !firewall.hasAllowRule) {
+          try {
+            const { stdout: netshOut } = await execFileAsync(
+              'netsh',
+              ['advfirewall', 'firewall', 'show', 'rule', 'name=all', 'dir=in'],
+              { timeout: 6000, maxBuffer: 10 * 1024 * 1024 }
+            );
+            const blocks = netshOut.split(/\r?\n\r?\n/);
+            const matchedAllow: string[] = [...firewall.allowRuleNames];
+            const matchedBlock: string[] = [...firewall.blockingRuleNames];
+            for (const block of blocks) {
+              if (!/Enabled:\s*Yes/i.test(block)) continue;
+              if (!/Protocol:\s*(TCP|Any)/i.test(block)) continue;
+              const lpMatch = block.match(/LocalPort:\s*([^\r\n]+)/i);
+              if (!lpMatch) continue;
+              const lpTokens = lpMatch[1].split(',').map((s) => s.trim());
+              const portMatched = lpTokens.some((tok) => {
+                if (tok === String(rawPort) || tok.toLowerCase() === 'any') return true;
+                const range = tok.match(/^(\d+)-(\d+)$/);
+                if (range) return rawPort >= Number(range[1]) && rawPort <= Number(range[2]);
+                return false;
+              });
+              if (!portMatched) continue;
+              const nameMatch = block.match(/Rule Name:\s*([^\r\n]+)/i);
+              const rName = nameMatch ? nameMatch[1].trim() : `TCP ${rawPort}`;
+              if (/Action:\s*Block/i.test(block)) {
+                if (!matchedBlock.includes(rName)) matchedBlock.push(rName);
+              } else if (/Action:\s*Allow/i.test(block)) {
+                if (!matchedAllow.includes(rName)) matchedAllow.push(rName);
+              }
+            }
+            if (matchedAllow.length > 0 || matchedBlock.length > 0) {
+              firewall.checked = true;
+              firewall.allowRuleNames = matchedAllow;
+              firewall.blockingRuleNames = matchedBlock;
+              firewall.hasAllowRule = matchedAllow.length > 0;
+              firewall.hasBlockingRule = matchedBlock.length > 0;
+            }
+          } catch {}
+        }
       }
 
       res.json({
@@ -1637,6 +1893,7 @@ async function startServer() {
         isIpOnServer,
         localOk,
         lanSocketOk,
+        lanSocketError,
         firewall,
       });
     } catch (err: any) {
@@ -1747,7 +2004,7 @@ async function startServer() {
         });
         for (const client of sseClients) {
           try {
-            client.write(`data: ${noticePayload}\n\n`);
+            client.res.write(`data: ${noticePayload}\n\n`);
           } catch {}
         }
       }
@@ -1947,10 +2204,10 @@ async function startServer() {
           error: 'لطفاً نام کاربری معتبر برای مدیر سیستم وارد کنید.',
         });
       }
-      if (rawPassword.length < 4) {
+      if (rawPassword.length < 4 || rawPassword.length > MAX_PASSWORD_LENGTH) {
         return res.status(400).json({
           success: false,
-          error: 'کلمه عبور باید حداقل ۴ کاراکتر باشد.',
+          error: 'کلمه عبور باید بین ۴ تا ۲۵۶ کاراکتر باشد.',
         });
       }
 
@@ -2057,27 +2314,54 @@ async function startServer() {
     };
   };
 
-  // 1. GET /api/data - Full state retrieval (authenticated, secrets redacted, zero-recompute cached & gzipped)
+  // 1. GET /api/data - Full state retrieval (user-scoped DM/audit/config isolation + zero-recompute cache for SystemAdmin)
   app.get('/api/data', requireAuth, (req, res) => {
     try {
+      const authUser = (req as any).authUser;
       const state = serverStore.getState();
-      const snapshot = getSerializedDataSnapshot(state);
 
-      if (req.headers['if-none-match'] === snapshot.etag) {
-        return res.status(304).end();
+      if (authUser.role === 'SystemAdmin') {
+        const snapshot = getSerializedDataSnapshot(state);
+        if (req.headers['if-none-match'] === snapshot.etag) {
+          return res.status(304).end();
+        }
+        res.setHeader('ETag', snapshot.etag);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+        const acceptEncoding = String(req.headers['accept-encoding'] || '');
+        if (snapshot.gzipBuf && acceptEncoding.includes('gzip')) {
+          res.setHeader('Content-Encoding', 'gzip');
+          return res.send(snapshot.gzipBuf);
+        }
+        return res.send(snapshot.jsonBuf);
       }
 
-      res.setHeader('ETag', snapshot.etag);
-      res.setHeader('Cache-Control', 'no-cache');
+      const userEtag = `"v-${state.version}-u-${authUser.id}"`;
+      if (req.headers['if-none-match'] === userEtag) {
+        return res.status(304).end();
+      }
+      const userJsonBuf = Buffer.from(
+        JSON.stringify({
+          success: true,
+          version: state.version,
+          lastUpdated: state.lastUpdated,
+          data: sanitizeStateForClient(state, authUser),
+        }),
+        'utf-8'
+      );
+      res.setHeader('ETag', userEtag);
+      res.setHeader('Cache-Control', 'no-cache, private');
       res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
       const acceptEncoding = String(req.headers['accept-encoding'] || '');
-      if (snapshot.gzipBuf && acceptEncoding.includes('gzip')) {
+      if (acceptEncoding.includes('gzip')) {
         res.setHeader('Content-Encoding', 'gzip');
-        return res.send(snapshot.gzipBuf);
+        return res.send(zlib.gzipSync(userJsonBuf, { level: 4 }));
       }
-      return res.send(snapshot.jsonBuf);
+      return res.send(userJsonBuf);
     } catch (err: any) {
       console.error('Error in GET /api/data:', err);
       res.status(500).json({ success: false, error: err.message });
@@ -2099,8 +2383,9 @@ async function startServer() {
     }
   });
 
-  // 2.1 SSE: Authenticated Real-Time Server-Sent Events stream (hardened for 500+ concurrent streams)
+  // 2.1 SSE: Authenticated Real-Time Server-Sent Events stream (user-scoped DM/audit/secret isolation)
   app.get('/api/events', requireAuth, (req, res) => {
+    const authUser = (req as any).authUser;
     req.setTimeout(0);
     res.setTimeout(0);
     req.socket?.setTimeout?.(0);
@@ -2115,10 +2400,15 @@ async function startServer() {
     const currentState = serverStore.getState();
     res.write(`data: ${JSON.stringify({ type: 'init', version: currentState.version, lastUpdated: currentState.lastUpdated })}\n\n`);
 
-    sseClients.add(res);
+    const clientEntry: SseClientEntry = {
+      res,
+      userId: String(authUser.id || ''),
+      role: String(authUser.role || 'Viewer'),
+    };
+    sseClients.add(clientEntry);
 
     const cleanup = () => {
-      sseClients.delete(res);
+      sseClients.delete(clientEntry);
       try { res.end(); } catch {}
     };
     req.on('close', cleanup);
@@ -2129,23 +2419,31 @@ async function startServer() {
   const SSE_MAX_BACKPRESSURE_BYTES = 2 * 1024 * 1024;
   setInterval(() => {
     for (const client of sseClients) {
-      if (client.writableEnded || client.destroyed || client.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
+      if (client.res.writableEnded || client.res.destroyed || client.res.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
         sseClients.delete(client);
-        try { client.destroy(); } catch {}
+        try { client.res.destroy(); } catch {}
         continue;
       }
       try {
-        client.write(`: heartbeat\n\n`);
+        client.res.write(`: heartbeat\n\n`);
       } catch {
         sseClients.delete(client);
       }
     }
   }, 15000);
 
-  // Broadcast state changes in real time (< 30ms) with secret redaction and OOM backpressure guard
+  // Broadcast state changes in real time (< 30ms) with strict per-user DM/audit/config scoping and OOM backpressure guard
   serverStore.onStateChange((newState, partialUpdates, sourceClientId) => {
     if (sseClients.size === 0) return;
-    const serializedEvent = `data: ${JSON.stringify({
+
+    const hasUserSensitivePartial =
+      !partialUpdates ||
+      'messages' in partialUpdates ||
+      'notifications' in partialUpdates ||
+      'auditLogs' in partialUpdates ||
+      'messengerConfig' in partialUpdates;
+
+    const adminSerializedEvent = `data: ${JSON.stringify({
       type: 'sync',
       version: newState.version,
       lastUpdated: newState.lastUpdated,
@@ -2153,21 +2451,160 @@ async function startServer() {
       updates: partialUpdates ? sanitizePartialForClient(partialUpdates) : null,
       data: partialUpdates ? undefined : sanitizeStateForClient(newState)
     })}\n\n`;
+
     for (const client of sseClients) {
-      if (client.writableEnded || client.destroyed || client.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
+      if (client.res.writableEnded || client.res.destroyed || client.res.writableLength > SSE_MAX_BACKPRESSURE_BYTES) {
         sseClients.delete(client);
-        try { client.destroy(); } catch {}
+        try { client.res.destroy(); } catch {}
         continue;
       }
       try {
-        client.write(serializedEvent);
+        if (client.role === 'SystemAdmin' || !hasUserSensitivePartial) {
+          client.res.write(adminSerializedEvent);
+        } else {
+          const recipientCtx = { id: client.userId, role: client.role };
+          const scopedEvent = `data: ${JSON.stringify({
+            type: 'sync',
+            version: newState.version,
+            lastUpdated: newState.lastUpdated,
+            sourceClientId: sourceClientId || null,
+            updates: partialUpdates ? sanitizePartialForClient(partialUpdates, recipientCtx) : null,
+            data: partialUpdates ? undefined : sanitizeStateForClient(newState, recipientCtx),
+          })}\n\n`;
+          client.res.write(scopedEvent);
+        }
       } catch {
         sseClients.delete(client);
       }
     }
   });
 
-  // 3. POST /api/sync - Authenticated real-time synchronization & delta merge
+  // Strict RBAC state-mutation sanitizer for POST /api/sync and POST /api/data
+  const ALLOWED_SYNC_STATE_KEYS = new Set([
+    'companyName', 'isInstalled', 'users', 'items', 'itemGroups', 'warehouses',
+    'contractors', 'contractorContracts', 'contractorTransactions', 'inventory',
+    'boms', 'projects', 'operators', 'stockCountings', 'stockInDocs', 'stockOutDocs',
+    'transfers', 'purchaseRequests', 'productionLogs', 'materialHandovers',
+    'notifications', 'auditLogs', 'traceabilityEvents', 'fiscalYears',
+    'autoBackupIntervalHours', 'lastBackupTimestamp', 'backupHistory',
+    'messengerConfig', 'messages', 'channels'
+  ]);
+  const ADMIN_ONLY_STATE_KEYS = new Set([
+    'users', 'messengerConfig', 'isInstalled', 'companyName',
+    'autoBackupIntervalHours', 'lastBackupTimestamp', 'backupHistory',
+    'fiscalYears', 'warehouses'
+  ]);
+  const OPERATIONAL_WRITE_KEYS = new Set([
+    'items', 'itemGroups', 'contractors', 'contractorContracts', 'contractorTransactions',
+    'inventory', 'boms', 'projects', 'operators', 'stockCountings', 'stockInDocs',
+    'stockOutDocs', 'transfers', 'purchaseRequests', 'productionLogs',
+    'materialHandovers', 'traceabilityEvents', 'channels'
+  ]);
+
+  const filterAuthorizedStateMutation = async (
+    rawUpdates: Record<string, any>,
+    authUser: any,
+    currentState: ReturnType<typeof serverStore.getState>
+  ): Promise<{ filtered: Record<string, any>; forbiddenError?: string }> => {
+    const isAdmin = authUser.role === 'SystemAdmin';
+    const isReadOnlyUser =
+      !isAdmin &&
+      (authUser.role === 'Viewer' ||
+        (authUser.canAdd === false && authUser.canEdit === false && authUser.canDelete === false));
+
+    const filtered: Record<string, any> = {};
+    for (const [k, v] of Object.entries(rawUpdates || {})) {
+      if (!ALLOWED_SYNC_STATE_KEYS.has(k)) continue;
+      if (!isAdmin && ADMIN_ONLY_STATE_KEYS.has(k)) continue;
+      if (isReadOnlyUser && OPERATIONAL_WRITE_KEYS.has(k)) {
+        return {
+          filtered: {},
+          forbiddenError: 'حساب کاربری شما صرفاً دارای دسترسی مشاهده (فقط خواندنی) است و مجاز به تغییر داده‌های عملیاتی نیست.'
+        };
+      }
+      filtered[k] = v;
+    }
+
+    if (isAdmin) {
+      if (Array.isArray(filtered.users)) {
+        filtered.users = await hashUserPasswordsOnServerAsync(filtered.users);
+      }
+      return { filtered };
+    }
+
+    // Non-admin auditLogs: enforce strictly append-only (never delete or forge existing audit entries)
+    if (Array.isArray(filtered.auditLogs)) {
+      const existingLogs = currentState.auditLogs || [];
+      const existingIds = new Set(existingLogs.map((l: any) => l?.id));
+      const newEntries = filtered.auditLogs
+        .filter((entry: any) => entry && typeof entry === 'object' && entry.id && !existingIds.has(entry.id))
+        .slice(0, 20)
+        .map((entry: any) => ({
+          ...entry,
+          userId: authUser.id,
+          userName: authUser.fullName || authUser.username,
+          userRole: authUser.role,
+        }));
+      if (newEntries.length > 0) {
+        filtered.auditLogs = [...newEntries, ...existingLogs].slice(0, 500);
+      } else {
+        delete filtered.auditLogs;
+      }
+    }
+
+    // Non-admin messages: preserve all other users' messages & private DMs, prevent senderId forgery
+    if (Array.isArray(filtered.messages)) {
+      const existingMsgs = currentState.messages || [];
+      const existingById = new Map(existingMsgs.map((m: any) => [m?.id, m]));
+      const incomingById = new Map(
+        filtered.messages
+          .filter((m: any) => m && typeof m === 'object' && typeof m.id === 'string')
+          .map((m: any) => [m.id, m])
+      );
+      const mergedMsgs: any[] = [];
+      for (const existing of existingMsgs) {
+        const inc = incomingById.get(existing.id);
+        if (!inc) {
+          // Only the sender may delete their own message
+          if (existing.senderId !== authUser.id) {
+            mergedMsgs.push(existing);
+          }
+          continue;
+        }
+        // Only the sender may edit message text; other visible participants may update readBy/reactions only
+        const canSee = !existing.recipientId || existing.senderId === authUser.id || existing.recipientId === authUser.id;
+        if (!canSee) {
+          mergedMsgs.push(existing);
+        } else if (existing.senderId === authUser.id) {
+          mergedMsgs.push({ ...existing, ...inc, senderId: existing.senderId, senderName: existing.senderName });
+        } else {
+          mergedMsgs.push({
+            ...existing,
+            isRead: existing.recipientId === authUser.id ? Boolean(inc.isRead) : existing.isRead,
+            readBy: Array.isArray(inc.readBy)
+              ? Array.from(new Set([...(Array.isArray(existing.readBy) ? existing.readBy : []), authUser.id]))
+              : existing.readBy,
+            reactions: inc.reactions && typeof inc.reactions === 'object' ? inc.reactions : existing.reactions,
+          });
+        }
+      }
+      for (const [id, inc] of incomingById.entries()) {
+        if (!existingById.has(id)) {
+          mergedMsgs.push({
+            ...inc,
+            senderId: authUser.id,
+            senderName: authUser.fullName || authUser.username,
+            senderRole: authUser.role || 'Storekeeper',
+          });
+        }
+      }
+      filtered.messages = mergedMsgs;
+    }
+
+    return { filtered };
+  };
+
+  // 3. POST /api/sync - Authenticated real-time synchronization & delta merge (RBAC hardened)
   app.post('/api/sync', requireAuth, async (req, res) => {
     try {
       const authUser = (req as any).authUser;
@@ -2175,17 +2612,20 @@ async function startServer() {
       const currentState = serverStore.getState();
 
       if (updates && typeof updates === 'object' && Object.keys(updates).length > 0) {
-        const filteredUpdates: any = { ...updates };
-        if (authUser.role !== 'SystemAdmin') {
-          delete filteredUpdates.users;
-          delete filteredUpdates.messengerConfig;
-          delete filteredUpdates.isInstalled;
-          delete filteredUpdates.companyName;
-        } else if (Array.isArray(filteredUpdates.users)) {
-          filteredUpdates.users = await hashUserPasswordsOnServerAsync(filteredUpdates.users);
+        const { filtered, forbiddenError } = await filterAuthorizedStateMutation(updates, authUser, currentState);
+        if (forbiddenError) {
+          return res.status(403).json({ success: false, error: forbiddenError });
+        }
+        if (Object.keys(filtered).length === 0) {
+          return res.json({
+            success: true,
+            synced: false,
+            serverVersion: currentState.version,
+            lastUpdated: currentState.lastUpdated,
+          });
         }
 
-        const updatedState = serverStore.updateState(filteredUpdates, clientId);
+        const updatedState = serverStore.updateState(filtered, clientId);
         return res.json({
           success: true,
           synced: true,
@@ -2199,7 +2639,7 @@ async function startServer() {
         synced: false,
         serverVersion: currentState.version,
         lastUpdated: currentState.lastUpdated,
-        data: sanitizeStateForClient(currentState),
+        data: sanitizeStateForClient(currentState, authUser),
       });
     } catch (err: any) {
       console.error('Error in POST /api/sync:', err);
@@ -2207,7 +2647,7 @@ async function startServer() {
     }
   });
 
-  // 4. POST /api/data - Authenticated state update
+  // 4. POST /api/data - Authenticated state update (RBAC hardened)
   app.post('/api/data', requireAuth, async (req, res) => {
     try {
       const authUser = (req as any).authUser;
@@ -2216,22 +2656,26 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'Invalid payload' });
       }
 
-      const filteredPayload: any = { ...payload };
-      if (authUser.role !== 'SystemAdmin') {
-        delete filteredPayload.users;
-        delete filteredPayload.messengerConfig;
-        delete filteredPayload.isInstalled;
-        delete filteredPayload.companyName;
-      } else if (Array.isArray(filteredPayload.users)) {
-        filteredPayload.users = await hashUserPasswordsOnServerAsync(filteredPayload.users);
+      const currentState = serverStore.getState();
+      const { filtered, forbiddenError } = await filterAuthorizedStateMutation(payload, authUser, currentState);
+      if (forbiddenError) {
+        return res.status(403).json({ success: false, error: forbiddenError });
+      }
+      if (Object.keys(filtered).length === 0) {
+        return res.json({
+          success: true,
+          version: currentState.version,
+          lastUpdated: currentState.lastUpdated,
+          data: sanitizeStateForClient(currentState, authUser),
+        });
       }
 
-      const updated = serverStore.updateState(filteredPayload);
+      const updated = serverStore.updateState(filtered);
       res.json({
         success: true,
         version: updated.version,
         lastUpdated: updated.lastUpdated,
-        data: sanitizeStateForClient(updated),
+        data: sanitizeStateForClient(updated, authUser),
       });
     } catch (err: any) {
       console.error('Error in POST /api/data:', err);
@@ -2275,11 +2719,13 @@ async function startServer() {
       }
 
       const defaultState = serverStore.resetToDefault();
+      await ensureAllStoredUsersScryptHashedAsync();
+      revokeAllOtherSessions((req as any).authSessionId);
       res.json({
         success: true,
         message: 'پایگاه داده سرور با موفقیت به حالت اولیه بازنشانی شد.',
         version: defaultState.version,
-        data: sanitizeStateForClient(defaultState),
+        data: sanitizeStateForClient(serverStore.getState()),
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -2300,6 +2746,7 @@ async function startServer() {
       }
 
       const emptyState = serverStore.resetToEmpty(keepUsers, companyName);
+      revokeAllOtherSessions((req as any).authSessionId);
       res.json({
         success: true,
         message: 'پایگاه داده با موفقیت کاملاً تخلیه و به حالت خام (صفر) تبدیل شد.',
@@ -2312,14 +2759,16 @@ async function startServer() {
   });
 
   // 5.2 POST /api/reset-demo - Load rich demo dataset (SystemAdmin)
-  app.post('/api/reset-demo', requireAdmin, sensitiveRateLimiter, (req, res) => {
+  app.post('/api/reset-demo', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const defaultState = serverStore.resetToDefault();
+      await ensureAllStoredUsersScryptHashedAsync();
+      revokeAllOtherSessions((req as any).authSessionId);
       res.json({
         success: true,
         message: 'داده‌های نمونه و سناریوهای تستی با موفقیت در پایگاه داده بارگذاری شدند.',
         version: defaultState.version,
-        data: sanitizeStateForClient(defaultState),
+        data: sanitizeStateForClient(serverStore.getState()),
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -2327,7 +2776,7 @@ async function startServer() {
   });
 
   // 6. POST /api/import-data - Import JSON backup onto server (SystemAdmin)
-  app.post('/api/import-data', requireAdmin, sensitiveRateLimiter, (req, res) => {
+  app.post('/api/import-data', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const { jsonStr, data } = req.body;
       let parsed = data;
@@ -2339,7 +2788,11 @@ async function startServer() {
       }
 
       const actualState = parsed.data || parsed;
+      if (Array.isArray(actualState.users)) {
+        actualState.users = await hashUserPasswordsOnServerAsync(actualState.users);
+      }
       const replaced = serverStore.replaceState(actualState);
+      revokeAllOtherSessions((req as any).authSessionId);
       
       res.json({
         success: true,
@@ -2731,6 +3184,15 @@ async function startServer() {
       }
 
       const msg = currentMsgs[msgIndex];
+      if (
+        authUser.role !== 'SystemAdmin' &&
+        msg.recipientId &&
+        msg.senderId !== userId &&
+        msg.recipientId !== userId
+      ) {
+        return res.status(403).json({ success: false, error: 'شما مجاز به دسترسی یا واکنش به این پیام خصوصی نیستید.' });
+      }
+
       const reactions = { ...(msg.reactions || {}) };
       const userList = reactions[emoji] || [];
 
@@ -2790,6 +3252,10 @@ async function startServer() {
       let hasChanges = false;
 
       const updatedMsgs = currentMsgs.map(msg => {
+        const isVisibleToUser =
+          authUser.role === 'SystemAdmin' || !msg.recipientId || msg.senderId === userId || msg.recipientId === userId;
+        if (!isVisibleToUser) return msg;
+
         let shouldMark = false;
 
         if (messageIds && Array.isArray(messageIds)) {
@@ -2821,6 +3287,9 @@ async function startServer() {
 
       const updatedNotifs = currentNotifs.map(notif => {
         if (notif.type === 'ChatMessage' && !notif.isRead) {
+          if (notif.targetUserId && notif.targetUserId !== userId) {
+            return notif;
+          }
           if (notif.targetUserId === userId) {
             hasChanges = true;
             return { ...notif, isRead: true };
@@ -2833,7 +3302,7 @@ async function startServer() {
             hasChanges = true;
             return { ...notif, isRead: true };
           }
-          if (!channelId && !senderId && notif.type === 'ChatMessage') {
+          if (!channelId && !senderId && !notif.targetUserId && notif.type === 'ChatMessage') {
             hasChanges = true;
             return { ...notif, isRead: true };
           }
@@ -2849,7 +3318,7 @@ async function startServer() {
         return res.json({
           success: true,
           version: updatedState.version,
-          messages: updatedMsgs
+          messages: filterMessagesForUser(updatedMsgs, authUser)
         });
       }
 
@@ -2899,7 +3368,14 @@ async function startServer() {
 
   app.post('/api/items', requireAuth, async (req, res) => {
     try {
+      const authUser = (req as any).authUser;
+      if (authUser.role !== 'SystemAdmin' && authUser.canAdd !== true && authUser.canEdit !== true) {
+        return res.status(403).json({ success: false, error: 'شما مجوز ثبت یا ویرایش کالا را ندارید.' });
+      }
       const itemData = req.body;
+      if (!itemData || typeof itemData !== 'object' || !itemData.id) {
+        return res.status(400).json({ success: false, error: 'اطلاعات کالا نامعتبر است.' });
+      }
       const current = serverStore.getState().items || [];
       const updatedList = [...current.filter(i => i.id !== itemData.id), itemData];
       serverStore.updateState({ items: updatedList });
@@ -2919,8 +3395,8 @@ async function startServer() {
     }
   });
 
-  // Create & Persist Official Compressed SQL Backup File (.sql.gz) on Server Disk
-  app.post('/api/backups/create', requireAuth, async (req, res) => {
+  // Create & Persist Official Compressed SQL Backup File (.sql.gz) on Server Disk (SystemAdmin only)
+  app.post('/api/backups/create', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const {
         backupType = 'Manual',
@@ -2957,7 +3433,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/backups', requireAuth, async (req, res) => {
+  app.get('/api/backups', requireAdmin, async (req, res) => {
     try {
       res.json(serverStore.getState().backupHistory || []);
     } catch (err: any) {
@@ -2965,7 +3441,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/backups/list', requireAuth, (req, res) => {
+  app.get('/api/backups/list', requireAdmin, (req, res) => {
     try {
       res.json({
         success: true,
@@ -2978,24 +3454,28 @@ async function startServer() {
     }
   });
 
-  // Direct HTTP attachment download endpoint (.sql.gz by default — authenticated)
-  app.get('/api/backups/download-file', requireAuth, async (req, res) => {
+  // Direct HTTP attachment download endpoint (.sql.gz by default — SystemAdmin only)
+  app.get('/api/backups/download-file', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const backupsDir = path.resolve(serverStore.getBackupsDir());
       const requestedFile = req.query.fileName ? path.basename(String(req.query.fileName)) : '';
       if (requestedFile) {
+        const lower = requestedFile.toLowerCase();
+        const isAllowedBackupExt =
+          lower.endsWith('.sql.gz') || lower.endsWith('.sql') || lower.endsWith('.json') || lower.endsWith('.gz');
         const targetPath = path.resolve(path.join(backupsDir, requestedFile));
-        if (targetPath.startsWith(backupsDir + path.sep) && fs.existsSync(targetPath)) {
-          const lower = requestedFile.toLowerCase();
-          const mimeType = lower.endsWith('.sql.gz') || lower.endsWith('.gz')
-            ? 'application/gzip'
-            : lower.endsWith('.sql')
-            ? 'application/sql; charset=utf-8'
-            : 'application/json; charset=utf-8';
-          res.setHeader('Content-Disposition', `attachment; filename="${requestedFile}"`);
-          res.setHeader('Content-Type', mimeType);
-          return res.sendFile(targetPath);
+        if (!isAllowedBackupExt || !targetPath.startsWith(backupsDir + path.sep) || !fs.existsSync(targetPath)) {
+          return res.status(404).json({ success: false, error: 'فایل پشتیبان موردنظر یافت نشد یا پسوند مجاز ندارد.' });
         }
+        const safeDownloadName = requestedFile.replace(/["\r\n\\]/g, '_');
+        const mimeType = lower.endsWith('.sql.gz') || lower.endsWith('.gz')
+          ? 'application/gzip'
+          : lower.endsWith('.sql')
+          ? 'application/sql; charset=utf-8'
+          : 'application/json; charset=utf-8';
+        res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
+        res.setHeader('Content-Type', mimeType);
+        return res.sendFile(targetPath);
       }
 
       const type: 'Manual' | 'Auto' =
@@ -3011,7 +3491,8 @@ async function startServer() {
         dialect,
       });
 
-      res.setHeader('Content-Disposition', `attachment; filename="${record.fileName}"`);
+      const safeFileName = String(record.fileName || 'backup.sql.gz').replace(/["\r\n\\]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
       res.setHeader('Content-Type', 'application/gzip');
       res.setHeader('X-Uncompressed-Bytes', String(rawBytes));
       res.setHeader('X-Compressed-Bytes', String(gzBytes));
@@ -3030,7 +3511,7 @@ async function startServer() {
       type: ['application/octet-stream', 'application/gzip', 'application/x-gzip', 'application/sql', 'text/plain'],
       limit: '100mb',
     }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const fileName = path.basename(
           String(req.query.fileName || req.headers['x-backup-filename'] || 'backup.sql.gz')
@@ -3060,18 +3541,22 @@ async function startServer() {
           });
         }
 
+        await ensureAllStoredUsersScryptHashedAsync();
+        revokeAllOtherSessions((req as any).authSessionId);
+        const freshState = serverStore.getState();
+
         return res.json({
           success: true,
           format: restored.format,
           message: `پایگاه داده با موفقیت کامل از فایل SQL (${restored.format.toUpperCase()}) بازیابی و در تمامی کلاینت‌ها همگام‌سازی شد.`,
-          version: restored.state.version,
+          version: freshState.version,
           counts: {
-            items: restored.state.items?.length || 0,
-            warehouses: restored.state.warehouses?.length || 0,
-            projects: restored.state.projects?.length || 0,
-            users: restored.state.users?.length || 0,
+            items: freshState.items?.length || 0,
+            warehouses: freshState.warehouses?.length || 0,
+            projects: freshState.projects?.length || 0,
+            users: freshState.users?.length || 0,
           },
-          data: sanitizeStateForClient(restored.state),
+          data: sanitizeStateForClient(freshState),
         });
       } catch (err: any) {
         return res.status(500).json({
@@ -3083,7 +3568,7 @@ async function startServer() {
   );
 
   // Restore directly from a saved backup file in data/backups/ (SystemAdmin)
-  app.post('/api/backups/restore-disk', requireAdmin, sensitiveRateLimiter, (req, res) => {
+  app.post('/api/backups/restore-disk', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const { fileName } = req.body || {};
       if (!fileName) {
@@ -3096,11 +3581,14 @@ async function startServer() {
           error: 'فایل پشتیبان موردنظر در پوشه data/backups سرور یافت نشد یا ساختار معتبری ندارد.',
         });
       }
+      await ensureAllStoredUsersScryptHashedAsync();
+      revokeAllOtherSessions((req as any).authSessionId);
+      const freshState = serverStore.getState();
       return res.json({
         success: true,
         message: `پایگاه داده با موفقیت از فایل «${fileName}» بازیابی و همگام‌سازی شد.`,
-        version: restored.version,
-        data: sanitizeStateForClient(restored),
+        version: freshState.version,
+        data: sanitizeStateForClient(freshState),
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
@@ -3111,8 +3599,8 @@ async function startServer() {
   //  ENTERPRISE POSTGRESQL & STANDARD SQL DUMP (.sql / .sqlite) ENDPOINTS
   // =========================================================================
 
-  // 1. Official Ultra-Compact Standard SQL Dump Export (authenticated)
-  app.get('/api/backups/export-sql', requireAuth, async (req, res) => {
+  // 1. Official Ultra-Compact Standard SQL Dump Export (SystemAdmin only)
+  app.get('/api/backups/export-sql', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
       const rawDialect = String(req.query.dialect || 'postgresql').toLowerCase();
       const dialect: 'postgresql' | 'sqlite' = rawDialect === 'sqlite' ? 'sqlite' : 'postgresql';
@@ -3472,11 +3960,15 @@ async function startServer() {
     });
   }
 
-  // Global Express Error Handler
+  // Global Express Error Handler (never leak internal error details in production)
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
     console.error('[Server Error Handler]:', err);
     if (res.headersSent) return next(err);
-    res.status(500).json({ error: 'Internal Server Error', message: err?.message || 'Unknown error' });
+    res.status(500).json({
+      success: false,
+      error: 'Internal Server Error',
+      message: isProductionAssetMode ? 'خطای داخلی سرور رخ داد.' : (err?.message || 'Unknown error')
+    });
   });
 
   const serverInstance = app.listen(PORT, '0.0.0.0', () => {

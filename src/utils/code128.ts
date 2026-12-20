@@ -1,3 +1,5 @@
+import { toEnglishDigits } from './security';
+
 /**
  * High-Precision Code 128 (Subset B) Barcode Generator
  * Produces standards-compliant 1D barcode patterns readable by all optical laser/CCD scanners.
@@ -34,11 +36,11 @@ export interface EncodedBarcode {
 
 /**
  * Encodes ASCII text into Code 128 Subset B bar widths.
- * Automatically sanitizes input and calculates Modulo 103 checksum.
+ * Automatically normalizes Persian/Arabic digits, sanitizes input, and calculates Modulo 103 checksum.
  */
 export function encodeCode128B(rawText: string): EncodedBarcode {
-  // Strip non-printable ASCII (preserve 0x20 to 0x7E)
-  let text = (rawText || '').trim();
+  // Normalize Persian/Arabic digits first, then strip non-printable ASCII (preserve 0x20 to 0x7E)
+  const text = toEnglishDigits(String(rawText || '')).trim();
   let clean = text.replace(/[^\x20-\x7E]/g, '');
   if (!clean) {
     clean = '10001';

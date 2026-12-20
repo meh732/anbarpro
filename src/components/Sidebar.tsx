@@ -48,6 +48,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     items,
     inventory,
     purchaseRequests,
+    transfers,
     unreadMessagesCount,
   } = useApp();
 
@@ -94,6 +95,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return purchaseRequests.filter(r => r.status === 'Pending').length;
   }, [purchaseRequests]);
 
+  const pendingTransfersCount = useMemo(() => {
+    return transfers.filter(t => t.status === 'Pending' || t.status === 'InTransit').length;
+  }, [transfers]);
+
   const navSections: NavSection[] = useMemo(() => [
     {
       title: 'میز کار و ارتباطات',
@@ -104,7 +109,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           label: 'گفتگو و هماهنگی', 
           icon: MessageSquare,
           badge: unreadMessagesCount > 0 ? unreadMessagesCount : undefined,
-          badgeColor: 'bg-emerald-500 text-white font-bold animate-pulse'
+          badgeColor: 'bg-emerald-600 text-white font-bold'
         },
       ],
     },
@@ -116,12 +121,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
           label: 'کالاها و قطعات', 
           icon: Boxes, 
           badge: lowStockCount > 0 ? `${lowStockCount} کمبود` : undefined,
-          badgeColor: 'bg-rose-500/90 text-white'
+          badgeColor: 'bg-rose-50 text-rose-700 border border-rose-200'
         },
         { id: 'kardex', label: 'کاردکس کالاها', icon: ClipboardList },
         { id: 'warehouses', label: 'انبارها و فضاها', icon: Warehouse },
         { id: 'stock_movement', label: 'ورود و خروج کالا', icon: ArrowDownUp },
-        { id: 'transfers', label: 'انتقال بین انبارها', icon: ArrowLeftRight },
+        { 
+          id: 'transfers', 
+          label: 'انتقال بین انبارها', 
+          icon: ArrowLeftRight,
+          badge: pendingTransfersCount > 0 ? pendingTransfersCount : undefined,
+          badgeColor: 'bg-amber-50 text-amber-800 border border-amber-200'
+        },
         { id: 'stock_counting', label: 'انبارگردانی', icon: ClipboardCheck },
       ],
     },
@@ -135,7 +146,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           label: 'درخواست‌های خرید', 
           icon: FileCheck,
           badge: pendingRequestsCount > 0 ? pendingRequestsCount : undefined,
-          badgeColor: 'bg-amber-500 text-white'
+          badgeColor: 'bg-amber-50 text-amber-800 border border-amber-200'
         },
         { id: 'contractors', label: 'پیمانکاران', icon: Building2 },
       ],
@@ -156,7 +167,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'backup', label: 'تنظیمات و پشتیبان', icon: Settings },
       ],
     },
-  ], [lowStockCount, pendingRequestsCount]);
+  ], [lowStockCount, pendingRequestsCount, pendingTransfersCount, unreadMessagesCount]);
 
   const roleLabels: Record<string, string> = {
     superadmin: 'مدیر کل سیستم',
@@ -199,24 +210,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Main Sidebar Container */}
       <aside
-        className={`fixed top-0 bottom-0 right-0 z-50 flex flex-col bg-white/70 backdrop-blur-2xl border-l border-white/60 shadow-2xl transition-all duration-300 ease-in-out print:hidden
+        className={`fixed top-0 bottom-0 right-0 z-50 flex flex-col bg-white border-l border-[#d5dbe3] shadow-sm transition-all duration-200 ease-out print:hidden
           ${isOpenMobile ? 'translate-x-0 w-72' : 'translate-x-full lg:translate-x-0'}
           ${isCollapsed ? 'lg:w-20' : 'lg:w-72'}
         `}
       >
         {/* Header / Brand */}
-        <div className="h-20 flex items-center justify-between px-4 border-b border-slate-200/50 relative">
+        <div className="h-18 flex items-center justify-between px-4 border-b border-[#e5e9ef] relative">
           <div className="flex items-center gap-3 overflow-hidden">
-            <div className="w-11 h-11 rounded-2xl bg-white border border-indigo-200/80 p-1.5 shadow-md shadow-indigo-500/15 shrink-0 flex items-center justify-center">
+            <div className="w-10 h-10 rounded-lg bg-[#f4f6f9] border border-[#d5dbe3] p-1.5 shrink-0 flex items-center justify-center">
               <img src="/app-logo.png" alt="AnbarMeh" className="w-full h-full object-contain" />
             </div>
             {!isCollapsed && (
               <div className="flex flex-col truncate">
-                <span className="font-black text-slate-900 text-lg tracking-tight truncate">
+                <span className="font-bold text-slate-900 text-[15px] tracking-tight truncate">
                   {companyName || 'انبار هوشمند'}
                 </span>
-                <span className="text-[11px] font-bold text-indigo-600 flex items-center gap-1">
-                  <Cpu className="w-3 h-3 text-indigo-500" /> سیستم یکپارچه ERP
+                <span className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
+                  سامانه مدیریت انبار و تولید
                 </span>
               </div>
             )}
@@ -225,7 +236,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {/* Close button on mobile */}
           <button
             onClick={() => setIsOpenMobile(false)}
-            className="lg:hidden p-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+            className="lg:hidden p-2 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -233,16 +244,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {/* Desktop Collapse Toggle */}
           <button
             onClick={() => setIsCollapsed(!isCollapsed)}
-            className="hidden lg:flex items-center justify-center w-7 h-7 text-slate-400 hover:text-slate-700 bg-white/80 hover:bg-white border border-slate-200/60 rounded-lg shadow-xs transition-all cursor-pointer absolute -left-3.5 top-6.5 z-10"
+            className="hidden lg:flex items-center justify-center w-6 h-6 text-slate-500 hover:text-slate-800 bg-white border border-[#d5dbe3] rounded-md shadow-xs transition-colors cursor-pointer absolute -left-3 top-6 z-10"
             title={isCollapsed ? 'باز کردن سایدبار' : 'جمع کردن سایدبار'}
           >
-            {isCollapsed ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+            {isCollapsed ? <ChevronLeft className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           </button>
         </div>
 
         {/* Quick Action: Barcode Scanner & Search */}
         {!isCollapsed ? (
-          <div className="p-3 space-y-2 border-b border-slate-200/40">
+          <div className="p-3 space-y-2 border-b border-[#e5e9ef]">
             {/* Quick Search */}
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-2.5" />
@@ -251,12 +262,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="جستجوی منوها..."
-                className="w-full pl-3 pr-9 py-2 bg-slate-100/70 focus:bg-white text-xs font-bold rounded-xl border border-transparent focus:border-indigo-400/50 focus:ring-2 focus:ring-indigo-500/10 transition-all outline-hidden text-slate-800 placeholder:text-slate-400"
+                className="w-full pl-3 pr-9 py-2 bg-[#f4f6f9] focus:bg-white text-xs font-medium rounded-lg border border-[#d5dbe3] focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/10 transition-colors outline-hidden text-slate-800 placeholder:text-slate-400"
               />
               {searchQuery && (
                 <button
                   onClick={() => setSearchQuery('')}
-                  className="absolute left-2.5 top-2 text-slate-400 hover:text-slate-600"
+                  className="absolute left-2.5 top-2 text-slate-400 hover:text-slate-600 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -266,17 +277,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {/* Barcode Scanner Button */}
             <button
               onClick={() => setIsScannerOpen(true)}
-              className="w-full bg-gradient-to-r from-indigo-500 to-purple-600 hover:from-indigo-600 hover:to-purple-700 text-white py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-2 shadow-sm shadow-indigo-500/20 transition-all cursor-pointer active:scale-98"
+              className="w-full bg-[#1e3a5f] hover:bg-[#162d4b] text-white py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <QrCode className="w-4 h-4" />
               <span>اسکن سریع بارکد</span>
             </button>
           </div>
         ) : (
-          <div className="p-2 border-b border-slate-200/40 flex justify-center">
+          <div className="p-2 border-b border-[#e5e9ef] flex justify-center">
             <button
               onClick={() => setIsScannerOpen(true)}
-              className="w-10 h-10 bg-gradient-to-br from-indigo-500 to-purple-600 text-white rounded-xl flex items-center justify-center shadow-md shadow-indigo-500/20 hover:scale-105 transition-all cursor-pointer"
+              className="w-10 h-10 bg-[#1e3a5f] hover:bg-[#162d4b] text-white rounded-lg flex items-center justify-center transition-colors cursor-pointer"
               title="اسکن سریع بارکد"
             >
               <QrCode className="w-5 h-5" />
@@ -289,7 +300,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {filteredSections.map((section, idx) => (
             <div key={idx} className="space-y-1">
               {!isCollapsed && (
-                <div className="px-3 py-1 text-[11px] font-black text-slate-400 uppercase tracking-wider">
+                <div className="px-3 py-1 text-[11px] font-bold text-slate-400 tracking-wide">
                   {section.title}
                 </div>
               )}
@@ -302,31 +313,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     key={item.id}
                     onClick={() => handleSelectTab(item.id)}
                     title={isCollapsed ? item.label : undefined}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl font-bold text-sm transition-all duration-200 cursor-pointer relative group
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition-colors cursor-pointer relative group
                       ${isActive
-                        ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-md shadow-indigo-500/25 font-black scale-[1.01]'
-                        : 'text-slate-600 hover:text-slate-900 hover:bg-white/80 border border-transparent hover:border-white/60'
+                        ? 'bg-[#1e3a5f] text-white font-semibold'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-[#f1f4f8]'
                       }
                       ${isCollapsed ? 'justify-center px-0' : ''}
                     `}
                   >
-                    <Icon className={`w-5 h-5 shrink-0 transition-transform group-hover:scale-110 ${isActive ? 'text-white' : 'text-slate-500 group-hover:text-indigo-600'}`} />
+                    <Icon className={`w-4.5 h-4.5 shrink-0 ${isActive ? 'text-white' : 'text-slate-500 group-hover:text-[#1e3a5f]'}`} />
                     
                     {!isCollapsed && (
-                      <span className="truncate flex-1 text-right text-xs md:text-sm font-black">
+                      <span className="truncate flex-1 text-right text-[13px]">
                         {item.label}
                       </span>
                     )}
 
                     {!isCollapsed && item.badge && (
-                      <span className={`text-[10px] font-black px-2 py-0.5 rounded-full shrink-0 ${item.badgeColor || 'bg-slate-200 text-slate-700'}`}>
+                      <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 tabular-nums ${
+                        isActive ? 'bg-white/20 text-white' : (item.badgeColor || 'bg-slate-100 text-slate-700')
+                      }`}>
                         {item.badge}
                       </span>
                     )}
 
-                    {/* Collapsed Tooltip / Dot Badge */}
+                    {/* Collapsed Dot Badge */}
                     {isCollapsed && item.badge && (
-                      <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white"></span>
+                      <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-600 ring-2 ring-white"></span>
                     )}
                   </button>
                 );
@@ -336,22 +349,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         {/* User Card & Switcher (Bottom) */}
-        <div className="p-3 border-t border-slate-200/50 bg-white/40 backdrop-blur-md relative">
+        <div className="p-3 border-t border-[#e5e9ef] bg-[#fafbfc] relative">
           <div ref={userMenuRef} className="relative">
             <button
               onClick={() => setShowUserMenu(!showUserMenu)}
-              className={`w-full flex items-center gap-2.5 p-2 rounded-xl hover:bg-white/80 border border-transparent hover:border-slate-200/60 transition-all cursor-pointer ${isCollapsed ? 'justify-center p-1.5' : ''}`}
+              className={`w-full flex items-center gap-2.5 p-2 rounded-lg hover:bg-white border border-transparent hover:border-[#d5dbe3] transition-colors cursor-pointer ${isCollapsed ? 'justify-center p-1.5' : ''}`}
             >
-              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 text-white flex items-center justify-center font-black text-sm shadow-sm shrink-0">
+              <div className="w-8 h-8 rounded-lg bg-[#1e3a5f] text-white flex items-center justify-center font-bold text-xs shrink-0">
                 {currentUser.fullName ? currentUser.fullName.charAt(0) : 'U'}
               </div>
               
               {!isCollapsed && (
                 <div className="flex-1 text-right overflow-hidden">
-                  <div className="text-xs font-black text-slate-900 truncate">
+                  <div className="text-xs font-bold text-slate-900 truncate">
                     {currentUser.fullName}
                   </div>
-                  <div className="text-[10px] font-semibold text-slate-500 truncate">
+                  <div className="text-[10px] font-medium text-slate-500 truncate">
                     {roleLabels[currentUser.role] || currentUser.role}
                   </div>
                 </div>
@@ -364,18 +377,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             {/* User Dropdown / Switcher */}
             {showUserMenu && (
-              <div className={`absolute bottom-full right-0 mb-2 w-64 glass-dropdown rounded-2xl shadow-xl z-50 p-2 border border-white/60 animate-fadeIn ${isCollapsed ? 'right-0' : 'right-0 w-64'}`}>
-                <div className="p-3 bg-white/50 rounded-xl mb-2 flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-black text-xs">
+              <div className="absolute bottom-full right-0 mb-2 w-64 bg-white rounded-xl shadow-lg z-50 p-2 border border-[#d5dbe3]">
+                <div className="p-2.5 bg-[#f4f6f9] rounded-lg mb-2 flex items-center gap-2.5 border border-[#e5e9ef]">
+                  <div className="w-8 h-8 rounded-lg bg-[#1e3a5f] text-white flex items-center justify-center font-bold text-xs">
                     {currentUser.fullName.charAt(0)}
                   </div>
                   <div className="overflow-hidden">
-                    <div className="text-xs font-black text-slate-900 truncate">{currentUser.fullName}</div>
-                    <div className="text-[10px] text-slate-500">@{currentUser.username}</div>
+                    <div className="text-xs font-bold text-slate-900 truncate">{currentUser.fullName}</div>
+                    <div className="text-[10px] text-slate-500 font-mono">@{currentUser.username}</div>
                   </div>
                 </div>
 
-                <div className="px-2 py-1 text-[10px] font-bold text-slate-400 uppercase">
+                <div className="px-2 py-1 text-[10px] font-bold text-slate-400">
                   تغییر سریع کاربر
                 </div>
                 <div className="max-h-36 overflow-y-auto custom-scrollbar space-y-1 my-1">
@@ -386,27 +399,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         setCurrentUser(u);
                         setShowUserMenu(false);
                       }}
-                      className={`w-full text-right p-2 rounded-lg text-xs font-bold transition-all flex items-center justify-between cursor-pointer ${
+                      className={`w-full text-right p-2 rounded-lg text-xs font-medium transition-colors flex items-center justify-between cursor-pointer ${
                         currentUser.id === u.id
-                          ? 'bg-indigo-50 text-indigo-700 font-black'
-                          : 'hover:bg-slate-100/70 text-slate-700'
+                          ? 'bg-[#edf2f7] text-[#1e3a5f] font-bold'
+                          : 'hover:bg-slate-50 text-slate-700'
                       }`}
                     >
                       <span className="truncate">{u.fullName}</span>
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-600 font-medium">
+                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
                         {roleLabels[u.role] || u.role}
                       </span>
                     </button>
                   ))}
                 </div>
 
-                <div className="border-t border-slate-200/50 pt-2 mt-1">
+                <div className="border-t border-[#e5e9ef] pt-2 mt-1">
                   <button
                     onClick={() => {
                       setShowUserMenu(false);
                       logout();
                     }}
-                    className="w-full flex items-center justify-center gap-2 p-2 text-xs font-black text-rose-600 hover:bg-rose-50 rounded-xl transition-all cursor-pointer"
+                    className="w-full flex items-center justify-center gap-2 p-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                   >
                     <LogOut className="w-4 h-4" />
                     <span>خروج از سیستم</span>

@@ -811,7 +811,9 @@ export function parseEnterpriseSqlDump(rawInput: string | Buffer): Partial<Serve
     let sqlText: string;
     if (Buffer.isBuffer(rawInput)) {
       const isGzip = rawInput.length >= 2 && rawInput[0] === 0x1f && rawInput[1] === 0x8b;
-      sqlText = isGzip ? zlib.gunzipSync(rawInput).toString('utf-8') : rawInput.toString('utf-8');
+      sqlText = isGzip
+        ? zlib.gunzipSync(rawInput, { maxOutputLength: 150 * 1024 * 1024 }).toString('utf-8')
+        : rawInput.toString('utf-8');
     } else {
       sqlText = String(rawInput || '');
     }
@@ -1056,7 +1058,52 @@ class EnterprisePostgresManager {
     };
   }
 
+  private validatePgTargetConfig(cfg: { host?: string; database?: string; user?: string; connectionString?: string }): void {
+    const checkHost = (h: string) => {
+      const clean = String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+      if (!clean || /[\r\n\0\s]/.test(clean)) {
+        throw new Error('آدرس سرور PostgreSQL نامعتبر است.');
+      }
+      if (
+        clean === '169.254.169.254' ||
+        clean.startsWith('169.254.') ||
+        clean === 'metadata.google.internal' ||
+        clean === 'metadata' ||
+        clean.endsWith('.internal')
+      ) {
+        throw new Error('اتصال به آدرس‌های سیستمی و متادیتا مجاز نیست.');
+      }
+    };
+
+    if (cfg.connectionString) {
+      let parsed: URL;
+      try {
+        parsed = new URL(cfg.connectionString.trim());
+      } catch {
+        throw new Error('رشته اتصال PostgreSQL معتبر نیست.');
+      }
+      if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+        throw new Error('پروتکل اتصال باید postgres:// یا postgresql:// باشد.');
+      }
+      checkHost(parsed.hostname);
+      return;
+    }
+
+    if (cfg.host) checkHost(cfg.host);
+    if (cfg.database && /[\r\n\0]/.test(cfg.database)) {
+      throw new Error('نام پایگاه داده نامعتبر است.');
+    }
+    if (cfg.user && /[\r\n\0]/.test(cfg.user)) {
+      throw new Error('نام کاربری پایگاه داده نامعتبر است.');
+    }
+  }
+
   private buildPgPool(cfg: PostgresConnectionConfig): pg.Pool {
+    this.validatePgTargetConfig(cfg);
+    const sslConfig = cfg.ssl
+      ? { rejectUnauthorized: process.env.PG_SSL_ALLOW_SELF_SIGNED !== 'true' }
+      : undefined;
+
     const poolConfig: pg.PoolConfig = cfg.connectionString
       ? {
           connectionString: cfg.connectionString,
@@ -1064,7 +1111,7 @@ class EnterprisePostgresManager {
           idleTimeoutMillis: 30000,
           connectionTimeoutMillis: 5000,
           statement_timeout: 30000,
-          ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
+          ssl: sslConfig,
         }
       : {
           host: cfg.host,
@@ -1076,7 +1123,7 @@ class EnterprisePostgresManager {
           idleTimeoutMillis: 30000,
           connectionTimeoutMillis: 5000,
           statement_timeout: 30000,
-          ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined,
+          ssl: sslConfig,
         };
 
     const p = new Pool(poolConfig);
@@ -1104,16 +1151,24 @@ class EnterprisePostgresManager {
       : (existing?.password || '');
     const ssl = inputCfg.ssl !== undefined ? Boolean(inputCfg.ssl) : Boolean(existing?.ssl);
 
-    const testPool = this.buildPgPool({
-      enabled: true,
-      connectionString: inputCfg.connectionString,
-      host,
-      port,
-      database,
-      user,
-      password,
-      ssl,
-    });
+    let testPool: pg.Pool;
+    try {
+      testPool = this.buildPgPool({
+        enabled: true,
+        connectionString: inputCfg.connectionString,
+        host,
+        port,
+        database,
+        user,
+        password,
+        ssl,
+      });
+    } catch (validationErr: any) {
+      return {
+        success: false,
+        error: validationErr?.message || 'پارامترهای اتصال PostgreSQL معتبر نیستند.',
+      };
+    }
 
     const start = Date.now();
     try {

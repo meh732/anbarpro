@@ -176,6 +176,18 @@ export function isPasswordHashed(storedPass: string | undefined): boolean {
   return storedPass.startsWith('sha256$') && storedPass.length >= 64;
 }
 
+function constantTimeStringEqual(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
 /**
  * Verifies a plain password against the stored credential.
  * Intelligently handles:
@@ -197,51 +209,47 @@ export function verifyPassword(plainPassword: string, storedPasswordOrHash: stri
     return false;
   }
 
-  // Case 1: Stored as SHA-256 hash
+  // Case 1: Stored as SHA-256 hash (constant-time string comparison)
   if (isPasswordHashed(storedPasswordOrHash)) {
-    // Check with normalized username salt
     const h1 = hashPassword(rawPass, cleanUsername);
-    if (h1 === storedPasswordOrHash) return true;
+    if (constantTimeStringEqual(h1, storedPasswordOrHash)) return true;
 
-    // Check with English-digit normalized password
     if (normalizedDigitsPass !== rawPass) {
       const h2 = hashPassword(normalizedDigitsPass, cleanUsername);
-      if (h2 === storedPasswordOrHash) return true;
+      if (constantTimeStringEqual(h2, storedPasswordOrHash)) return true;
     }
 
-    // Check with Persian-digit normalized password
     if (persianDigitsPass !== rawPass) {
       const hPersian = hashPassword(persianDigitsPass, cleanUsername);
-      if (hPersian === storedPasswordOrHash) return true;
+      if (constantTimeStringEqual(hPersian, storedPasswordOrHash)) return true;
     }
 
-    // Fallback: check with raw un-normalized username in case salt was computed with raw username
     if (username && username !== cleanUsername) {
       const h3 = hashPassword(rawPass, username);
-      if (h3 === storedPasswordOrHash) return true;
+      if (constantTimeStringEqual(h3, storedPasswordOrHash)) return true;
 
       const h4 = hashPassword(normalizedDigitsPass, username);
-      if (h4 === storedPasswordOrHash) return true;
+      if (constantTimeStringEqual(h4, storedPasswordOrHash)) return true;
 
       const h5 = hashPassword(persianDigitsPass, username);
-      if (h5 === storedPasswordOrHash) return true;
+      if (constantTimeStringEqual(h5, storedPasswordOrHash)) return true;
     }
 
     return false;
   }
 
-  // Case 2: Legacy unhashed password (e.g. '123' or '123456')
+  // Case 2: Legacy unhashed password (constant-time comparison)
   const storedTrimmed = storedPasswordOrHash.trim();
   const storedNormalized = toEnglishDigits(storedTrimmed);
   const storedPersian = toPersianDigits(storedTrimmed);
 
-  if (rawPass === storedTrimmed) return true;
-  if (normalizedDigitsPass === storedTrimmed) return true;
-  if (persianDigitsPass === storedTrimmed) return true;
-  if (rawPass === storedNormalized) return true;
-  if (normalizedDigitsPass === storedNormalized) return true;
-  if (rawPass === storedPersian) return true;
-  if (persianDigitsPass === storedPersian) return true;
+  if (constantTimeStringEqual(rawPass, storedTrimmed)) return true;
+  if (constantTimeStringEqual(normalizedDigitsPass, storedTrimmed)) return true;
+  if (constantTimeStringEqual(persianDigitsPass, storedTrimmed)) return true;
+  if (constantTimeStringEqual(rawPass, storedNormalized)) return true;
+  if (constantTimeStringEqual(normalizedDigitsPass, storedNormalized)) return true;
+  if (constantTimeStringEqual(rawPass, storedPersian)) return true;
+  if (constantTimeStringEqual(persianDigitsPass, storedPersian)) return true;
 
   return false;
 }
@@ -266,18 +274,36 @@ export function ensureUsersPasswordsHashed(usersList: User[]): User[] {
  */
 interface FailedAttemptRecord {
   attempts: number;
+  lockoutCount: number;
   lockedUntil: number | null;
   lastAttemptAt: number;
 }
 
 const MAX_FAILED_ATTEMPTS = 5;
-const LOCKOUT_DURATION_MS = 30 * 1000; // 30 seconds lockout
-const ATTEMPT_RESET_TIME_MS = 5 * 60 * 1000; // 5 minutes reset
+const BASE_LOCKOUT_DURATION_MS = 60 * 1000; // 60s -> 5m -> 15m escalating lockout
+const MAX_LOCKOUT_DURATION_MS = 15 * 60 * 1000;
+const ATTEMPT_RESET_TIME_MS = 15 * 60 * 1000; // 15 minutes reset window
+const MAX_FAILED_ATTEMPT_ENTRIES = 20000;
 
 const failedAttemptsMap = new Map<string, FailedAttemptRecord>();
 
+function pruneFailedAttemptsMap(now: number): void {
+  if (failedAttemptsMap.size < MAX_FAILED_ATTEMPT_ENTRIES) return;
+  for (const [k, rec] of failedAttemptsMap.entries()) {
+    if ((!rec.lockedUntil || rec.lockedUntil <= now) && now - rec.lastAttemptAt >= ATTEMPT_RESET_TIME_MS) {
+      failedAttemptsMap.delete(k);
+    }
+    if (failedAttemptsMap.size < MAX_FAILED_ATTEMPT_ENTRIES * 0.8) break;
+  }
+  while (failedAttemptsMap.size >= MAX_FAILED_ATTEMPT_ENTRIES) {
+    const oldestKey = failedAttemptsMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    failedAttemptsMap.delete(oldestKey);
+  }
+}
+
 export function getAccountLockoutStatus(username: string): { isLocked: boolean; remainingSeconds: number } {
-  const key = username.trim().toLowerCase();
+  const key = username.trim().toLowerCase().slice(0, 128);
   const record = failedAttemptsMap.get(key);
   if (!record) return { isLocked: false, remainingSeconds: 0 };
 
@@ -288,37 +314,61 @@ export function getAccountLockoutStatus(username: string): { isLocked: boolean; 
   }
 
   if (record.lockedUntil && record.lockedUntil <= now) {
-    // Lockout expired, reset attempts
-    failedAttemptsMap.delete(key);
+    if (now - record.lastAttemptAt >= ATTEMPT_RESET_TIME_MS) {
+      failedAttemptsMap.delete(key);
+    } else {
+      // Lockout expired, allow next cycle while retaining escalation count
+      failedAttemptsMap.set(key, {
+        attempts: 0,
+        lockoutCount: record.lockoutCount,
+        lockedUntil: null,
+        lastAttemptAt: record.lastAttemptAt,
+      });
+    }
   }
 
   return { isLocked: false, remainingSeconds: 0 };
 }
 
 export function recordFailedLogin(username: string): { isNowLocked: boolean; attemptsLeft: number; remainingSeconds: number } {
-  const key = username.trim().toLowerCase();
+  const key = username.trim().toLowerCase().slice(0, 128);
   const now = Date.now();
+  pruneFailedAttemptsMap(now);
   const existing = failedAttemptsMap.get(key);
 
   let attempts = 1;
-  if (existing) {
-    if (now - existing.lastAttemptAt < ATTEMPT_RESET_TIME_MS) {
-      attempts = existing.attempts + 1;
-    }
+  let lockoutCount = 0;
+  if (existing && now - existing.lastAttemptAt < ATTEMPT_RESET_TIME_MS) {
+    attempts = existing.attempts + 1;
+    lockoutCount = existing.lockoutCount || 0;
   }
 
   if (attempts >= MAX_FAILED_ATTEMPTS) {
-    const lockedUntil = now + LOCKOUT_DURATION_MS;
-    failedAttemptsMap.set(key, { attempts, lockedUntil, lastAttemptAt: now });
-    return { isNowLocked: true, attemptsLeft: 0, remainingSeconds: Math.ceil(LOCKOUT_DURATION_MS / 1000) };
+    const nextLockoutCount = lockoutCount + 1;
+    const durationMs = Math.min(
+      MAX_LOCKOUT_DURATION_MS,
+      nextLockoutCount === 1
+        ? BASE_LOCKOUT_DURATION_MS
+        : nextLockoutCount === 2
+        ? 5 * 60 * 1000
+        : MAX_LOCKOUT_DURATION_MS
+    );
+    const lockedUntil = now + durationMs;
+    failedAttemptsMap.set(key, {
+      attempts,
+      lockoutCount: nextLockoutCount,
+      lockedUntil,
+      lastAttemptAt: now,
+    });
+    return { isNowLocked: true, attemptsLeft: 0, remainingSeconds: Math.ceil(durationMs / 1000) };
   }
 
-  failedAttemptsMap.set(key, { attempts, lockedUntil: null, lastAttemptAt: now });
+  failedAttemptsMap.set(key, { attempts, lockoutCount, lockedUntil: null, lastAttemptAt: now });
   return { isNowLocked: false, attemptsLeft: MAX_FAILED_ATTEMPTS - attempts, remainingSeconds: 0 };
 }
 
 export function recordSuccessfulLogin(username: string): void {
-  const key = username.trim().toLowerCase();
+  const key = username.trim().toLowerCase().slice(0, 128);
   failedAttemptsMap.delete(key);
 }
 
@@ -464,8 +514,8 @@ export const ACTIVE_SECURITY_SHIELDS: SecurityShieldStatus[] = [
   },
   {
     id: 'shield-pass-hash',
-    nameFa: 'رمزنگاری کلمات عبور با الگوریتم نمک‌دار Salted SHA-256',
-    descriptionFa: 'عدم ذخیره رمزهای متنی و مهاجرت خودکار تمامی حساب‌ها به هش رمزنگاری شده ۲۵۶ بیتی با نمک اختصاصی',
+    nameFa: 'رمزنگاری کلمات عبور با Scrypt نمک‌دار + نشست امضاشده HMAC-SHA256',
+    descriptionFa: 'عدم ذخیره رمزهای متنی، مهاجرت خودکار حساب‌ها به الگوریتم مقاوم Scrypt و کنترل دسترسی مبتنی بر نقش (RBAC) در سمت سرور',
     status: 'ENFORCED',
     category: 'CRYPTO'
   },

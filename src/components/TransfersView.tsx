@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { printElement } from '../utils/printEngine';
 import { matchesTransfer } from '../utils/searchEngine';
+import { toEnglishDigits } from '../utils/security';
 
 export const TransfersView: React.FC = () => {
   const { 
@@ -52,16 +53,39 @@ export const TransfersView: React.FC = () => {
   const [rejectModalTransfer, setRejectModalTransfer] = useState<WarehouseTransfer | null>(null);
   const [rejectReason, setRejectReason] = useState('');
 
+  // Inline Delete Confirmation & Toast Banner
+  const [confirmDeleteTransfer, setConfirmDeleteTransfer] = useState<WarehouseTransfer | null>(null);
+  const [toast, setToast] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
+  const [quickBarcodeInput, setQuickBarcodeInput] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const showToast = (type: 'success' | 'error' | 'warning', text: string) => {
+    setToast({ type, text });
+    window.setTimeout(() => setToast(prev => (prev?.text === text ? null : prev)), 4500);
+  };
+
+  const generateNextDocNumber = () => {
+    const existing = new Set(transfers.map(t => t.docNumber.trim()));
+    const year = toEnglishDigits(new Date().toLocaleDateString('fa-IR').split('/')[0] || '1404');
+    let seq = transfers.length + 1;
+    let candidate = `TRF-${year}-${String(seq).padStart(3, '0')}`;
+    while (existing.has(candidate)) {
+      seq++;
+      candidate = `TRF-${year}-${String(seq).padStart(3, '0')}`;
+    }
+    return candidate;
+  };
+
   // Print Checklist Modals
   const [printPickingChecklist, setPrintPickingChecklist] = useState<WarehouseTransfer | null>(null);
   const [printReceivingChecklist, setPrintReceivingChecklist] = useState<WarehouseTransfer | null>(null);
   const [printOfficialVoucher, setPrintOfficialVoucher] = useState<WarehouseTransfer | null>(null);
 
   // Requisition Form State
-  const [docNumber, setDocNumber] = useState(`REQ-1404-${Math.floor(100 + Math.random() * 900)}`);
+  const [docNumber, setDocNumber] = useState('');
   const [date, setDate] = useState(new Date().toLocaleDateString('fa-IR'));
-  const [sourceWarehouseId, setSourceWarehouseId] = useState(warehouses[0]?.id || 'wh-raw');
-  const [targetWarehouseId, setTargetWarehouseId] = useState(warehouses[1]?.id || 'wh-prod');
+  const [sourceWarehouseId, setSourceWarehouseId] = useState(warehouses[0]?.id || '');
+  const [targetWarehouseId, setTargetWarehouseId] = useState(warehouses[1]?.id || warehouses[0]?.id || '');
   const [selectedProjectId, setSelectedProjectId] = useState('');
   const [requestedBy, setRequestedBy] = useState(currentUser.fullName || 'مهندس رضایی (آنالیز پروژه)');
   const [handlerName, setHandlerName] = useState('حسن نوری (مسئول حمل داخلی)');
@@ -112,25 +136,28 @@ export const TransfersView: React.FC = () => {
 
   const handleOpenNew = () => {
     setEditingTransfer(null);
-    setDocNumber(`REQ-1404-${Math.floor(100 + Math.random() * 900)}`);
+    setFormError(null);
+    setQuickBarcodeInput('');
+    setDocNumber(generateNextDocNumber());
     setDate(new Date().toLocaleDateString('fa-IR'));
-    // Default Central Warehouse as source
     const centralWh = warehouses.find(w => w.warehouseType === 'Central') || warehouses[0];
-    const prodWh = warehouses.find(w => w.warehouseType === 'Production') || warehouses[1] || warehouses[0];
-    setSourceWarehouseId(centralWh?.id || 'wh-raw');
-    setTargetWarehouseId(prodWh?.id || 'wh-prod');
+    const prodWh = warehouses.find(w => w.warehouseType === 'Production' && w.id !== centralWh?.id) || warehouses.find(w => w.id !== centralWh?.id) || warehouses[0];
+    setSourceWarehouseId(centralWh?.id || '');
+    setTargetWarehouseId(prodWh?.id || '');
     setSelectedProjectId('');
     setRequestedBy(currentUser.fullName || 'مسئول آنالیز پروژه');
     setHandlerName('حسن نوری (مسئول حمل داخلی)');
     setDriverPhone('09123456789');
     setVehicleNumber('ایران ۱۱ - ۱۲۳ ب ۴۵');
     setNotes('');
-    setTransferItems([{ itemId: items[0]?.id || '', quantity: 50, notes: '' }]);
+    setTransferItems([{ itemId: items[0]?.id || '', quantity: 1, notes: '' }]);
     setIsNewModalOpen(true);
   };
 
   const handleOpenEdit = (trf: WarehouseTransfer) => {
     setEditingTransfer(trf);
+    setFormError(null);
+    setQuickBarcodeInput('');
     setDocNumber(trf.docNumber);
     setDate(trf.date);
     setSourceWarehouseId(trf.sourceWarehouseId);
@@ -146,9 +173,43 @@ export const TransfersView: React.FC = () => {
   };
 
   const handleDelete = (trf: WarehouseTransfer) => {
-    if (confirm(`آیا از حذف حواله/درخواست انتقال "${trf.docNumber}" اطمینان دارید؟`)) {
-      deleteTransfer(trf.id);
+    setConfirmDeleteTransfer(trf);
+  };
+
+  const handleConfirmDelete = () => {
+    if (!confirmDeleteTransfer) return;
+    deleteTransfer(confirmDeleteTransfer.id);
+    showToast('success', `سند انتقال «${confirmDeleteTransfer.docNumber}» حذف شد.`);
+    setConfirmDeleteTransfer(null);
+  };
+
+  const handleQuickBarcodeAdd = () => {
+    const raw = toEnglishDigits(quickBarcodeInput).trim().toLowerCase();
+    if (!raw) return;
+    const matched = items.find(it => {
+      const bc = toEnglishDigits(it.barcode || '').trim().toLowerCase();
+      const cd = toEnglishDigits(it.code || '').trim().toLowerCase();
+      return (bc && bc === raw) || (cd && cd === raw);
+    });
+    if (!matched) {
+      showToast('warning', `کالایی با کد یا بارکد «${quickBarcodeInput.trim()}» یافت نشد.`);
+      return;
     }
+    setTransferItems(prev => {
+      const existingIdx = prev.findIndex(row => row.itemId === matched.id);
+      if (existingIdx >= 0) {
+        const next = [...prev];
+        next[existingIdx] = { ...next[existingIdx], quantity: (Number(next[existingIdx].quantity) || 0) + 1 };
+        return next;
+      }
+      // Replace single untouched placeholder row or append
+      if (prev.length === 1 && !prev[0].itemId) {
+        return [{ itemId: matched.id, quantity: 1, unitPrice: matched.unitPrice || matched.price || 0, notes: '' }];
+      }
+      return [...prev, { itemId: matched.id, quantity: 1, unitPrice: matched.unitPrice || matched.price || 0, notes: '' }];
+    });
+    setQuickBarcodeInput('');
+    showToast('success', `کالای «${matched.name}» به لیست انتقال اضافه شد.`);
   };
 
   const handleLoadProjectBOM = (projectId: string) => {
@@ -162,22 +223,24 @@ export const TransfersView: React.FC = () => {
     if (activeBom && activeBom.items.length > 0) {
       const pop: WarehouseTransferItem[] = activeBom.items.map(bi => {
         const itm = items.find(i => i.id === bi.itemId);
+        const scrapFactor = 1 + ((Number(bi.scrapAllowancePercent) || 0) / 100);
+        const computedQty = Math.ceil((Number(bi.quantityNeeded) || 0) * (Number(proj.targetQuantity) || 1) * scrapFactor);
         return {
           itemId: bi.itemId,
-          quantity: bi.quantityNeeded * (proj.targetQuantity || 1),
-          unitPrice: itm?.unitPrice || 0,
-          notes: `محاسبه‌شده بر اساس BOM پروژه ${proj.code}`
+          quantity: Math.max(1, computedQty),
+          unitPrice: itm?.unitPrice || itm?.price || 0,
+          notes: `محاسبه‌شده بر اساس BOM پروژه ${proj.code}${bi.scrapAllowancePercent ? ` (با ${bi.scrapAllowancePercent}% ضایعات)` : ''}`
         };
       });
       setTransferItems(pop);
       setNotes(`درخواست متریال پروژه ${proj.code} (${proj.name}) - تامین مرحله مونتاژ از انبار مرکزی`);
       
       const centralWh = warehouses.find(w => w.warehouseType === 'Central') || warehouses[0];
-      const prodWh = warehouses.find(w => w.linkedProjectId === projectId || w.warehouseType === 'Production') || warehouses[1];
+      const prodWh = warehouses.find(w => w.linkedProjectId === projectId || (w.warehouseType === 'Production' && w.id !== centralWh?.id)) || warehouses.find(w => w.id !== centralWh?.id);
       if (centralWh) setSourceWarehouseId(centralWh.id);
       if (prodWh) setTargetWarehouseId(prodWh.id);
     } else {
-      alert('فرمول ساخت (BOM) فعال برای کالای نهایی این پروژه تعریف نشده است.');
+      showToast('warning', 'فرمول ساخت (BOM) فعال برای کالای نهایی این پروژه تعریف نشده است.');
     }
   };
 
@@ -200,13 +263,35 @@ export const TransfersView: React.FC = () => {
 
   const handleSubmitRequisition = (e: React.FormEvent) => {
     e.preventDefault();
-    if (sourceWarehouseId === targetWarehouseId) {
-      alert('انبار مبدا و انبار مقصد نمی‌تواند یکسان باشد!');
+    setFormError(null);
+
+    const trimmedDoc = docNumber.trim();
+    if (!trimmedDoc) {
+      setFormError('شماره درخواست / سند نمی‌تواند خالی باشد.');
       return;
     }
 
-    if (transferItems.length === 0) {
-      alert('حداقل یک قلم کالا برای انتقال وارد کنید.');
+    const duplicateDoc = transfers.some(
+      t => t.docNumber.trim().toLowerCase() === trimmedDoc.toLowerCase() && t.id !== editingTransfer?.id
+    );
+    if (duplicateDoc) {
+      setFormError(`شماره سند «${trimmedDoc}» قبلاً ثبت شده است.`);
+      return;
+    }
+
+    if (!sourceWarehouseId || !targetWarehouseId) {
+      setFormError('انبار مبدا و مقصد باید انتخاب شوند.');
+      return;
+    }
+
+    if (sourceWarehouseId === targetWarehouseId) {
+      setFormError('انبار مبدا و انبار مقصد نمی‌توانند یکسان باشند.');
+      return;
+    }
+
+    const validItems = transferItems.filter(it => it.itemId && Number(it.quantity) > 0);
+    if (validItems.length === 0 || validItems.length !== transferItems.length) {
+      setFormError('همه ردیف‌ها باید دارای کالا و مقدار بزرگ‌تر از صفر باشند.');
       return;
     }
 
@@ -214,7 +299,7 @@ export const TransfersView: React.FC = () => {
 
     if (editingTransfer) {
       updateTransfer(editingTransfer.id, {
-        docNumber,
+        docNumber: trimmedDoc,
         date,
         sourceWarehouseId,
         targetWarehouseId,
@@ -224,13 +309,13 @@ export const TransfersView: React.FC = () => {
         handlerName,
         driverPhone,
         vehicleNumber,
-        items: transferItems,
+        items: validItems,
         notes,
       });
-      alert('درخواست/حواله با موفقیت به‌روزرسانی شد.');
+      showToast('success', `درخواست انتقال «${trimmedDoc}» به‌روزرسانی شد.`);
     } else {
       createTransfer({
-        docNumber,
+        docNumber: trimmedDoc,
         date,
         sourceWarehouseId,
         targetWarehouseId,
@@ -242,20 +327,34 @@ export const TransfersView: React.FC = () => {
         driverPhone,
         vehicleNumber,
         status: 'Pending', // Goes directly to Central Warehouse Cartable!
-        items: transferItems,
+        items: validItems,
         notes,
       });
-      alert('درخواست تامین و انتقال کالا با موفقیت ثبت شد و در کارتابل انباردار مرکزی قرار گرفت.');
+      showToast('success', `درخواست انتقال «${trimmedDoc}» ثبت شد و در کارتابل انبار مبدا قرار گرفت.`);
       setActiveTab('CENTRAL_CARTABLE');
     }
 
     setIsNewModalOpen(false);
   };
 
-  // Dispatch Execution
+  // Dispatch Execution (with strict source stock verification)
   const handleConfirmDispatch = (e: React.FormEvent) => {
     e.preventDefault();
     if (!dispatchModalTransfer) return;
+
+    const shortages: string[] = [];
+    for (const line of dispatchModalTransfer.items) {
+      const available = getItemQuantityInWarehouse(line.itemId, dispatchModalTransfer.sourceWarehouseId);
+      if (available < line.quantity) {
+        const itemObj = items.find(i => i.id === line.itemId || i.code === line.itemId);
+        shortages.push(`${itemObj?.name || line.itemId} (نیاز: ${line.quantity}، موجودی: ${available})`);
+      }
+    }
+
+    if (shortages.length > 0) {
+      showToast('error', `موجودی انبار مبدا کافی نیست: ${shortages.join(' | ')}`);
+      return;
+    }
 
     dispatchTransfer(dispatchModalTransfer.id, {
       dispatchedBy: dispatchDetails.dispatchedBy,
@@ -265,7 +364,7 @@ export const TransfersView: React.FC = () => {
       notes: dispatchDetails.notes,
     });
 
-    alert(`حواله انتقال ${dispatchModalTransfer.docNumber} با موفقیت صادر شد، موجودی انبار مبدا کسر گردید و محموله در کارتابل انبار مقصد قرار گرفت.`);
+    showToast('success', `حواله انتقال «${dispatchModalTransfer.docNumber}» صادر شد و از موجودی انبار مبدا کسر گردید.`);
     setDispatchModalTransfer(null);
     setActiveTab('DEST_CARTABLE');
   };
@@ -280,46 +379,68 @@ export const TransfersView: React.FC = () => {
       notes: receiveDetails.notes,
     });
 
-    alert(`تحویل محموله ${receiveModalTransfer.docNumber} در انبار مقصد تایید شد و به موجودی انبار مقصد افزوده گردید.`);
+    showToast('success', `تحویل محموله «${receiveModalTransfer.docNumber}» تایید شد و به موجودی انبار مقصد افزوده گردید.`);
     setReceiveModalTransfer(null);
     setActiveTab('COMPLETED');
   };
 
   const handleConfirmReject = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!rejectModalTransfer || !rejectReason.trim()) return;
+    if (!rejectModalTransfer) return;
+    if (!rejectReason.trim()) {
+      showToast('error', 'لطفاً علت رد درخواست را وارد کنید.');
+      return;
+    }
 
-    rejectTransfer(rejectModalTransfer.id, rejectReason);
-    alert(`درخواست انتقال ${rejectModalTransfer.docNumber} رد شد.`);
+    rejectTransfer(rejectModalTransfer.id, rejectReason.trim());
+    showToast('success', `درخواست انتقال «${rejectModalTransfer.docNumber}» رد شد.`);
     setRejectModalTransfer(null);
     setRejectReason('');
   };
 
   const statusBadges: Record<TransferStatus, { label: string; style: string; icon: React.ComponentType<{ className?: string }> }> = {
-    Pending: { label: 'در انتظار انبار مرکزی', style: 'bg-amber-50 text-amber-700 border-amber-300 ring-1 ring-amber-400/20', icon: Clock },
-    InTransit: { label: 'در حال حمل به مقصد', style: 'bg-indigo-50 text-indigo-700 border-indigo-300 ring-1 ring-indigo-400/20 animate-pulse', icon: Truck },
-    Completed: { label: 'تایید و تحویل شده', style: 'bg-emerald-50 text-emerald-700 border-emerald-300 ring-1 ring-emerald-400/20', icon: CheckCircle2 },
-    Rejected: { label: 'رد شده', style: 'bg-rose-50 text-rose-700 border-rose-300 ring-1 ring-rose-400/20', icon: XCircle },
+    Pending: { label: 'در انتظار انبار مبدا', style: 'bg-amber-50 text-amber-800 border-amber-200', icon: Clock },
+    InTransit: { label: 'در حال حمل به مقصد', style: 'bg-sky-50 text-sky-800 border-sky-200', icon: Truck },
+    Completed: { label: 'تایید و تحویل شده', style: 'bg-emerald-50 text-emerald-800 border-emerald-200', icon: CheckCircle2 },
+    Rejected: { label: 'رد شده', style: 'bg-rose-50 text-rose-700 border-rose-200', icon: XCircle },
   };
 
   return (
-    <div className="space-y-6 animate-fadeIn pb-12">
+    <div className="space-y-5 animate-fadeIn pb-12">
+      {/* Non-blocking Toast Banner */}
+      {toast && (
+        <div
+          className={`fixed bottom-20 sm:bottom-6 left-4 right-4 sm:left-6 sm:right-auto sm:max-w-lg z-50 px-4 py-3 rounded-xl border shadow-lg text-xs font-bold flex items-center justify-between gap-3 ${
+            toast.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : toast.type === 'warning'
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button onClick={() => setToast(null)} className="text-current opacity-70 hover:opacity-100 cursor-pointer shrink-0">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Top Banner & Action Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-6 rounded-3xl shadow-md border border-indigo-900/30">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-[#1e293b] text-white p-5 rounded-xl border border-slate-700">
         <div>
           <div className="flex items-center gap-3">
-            <div className="p-2.5 bg-indigo-500/20 border border-indigo-400/30 rounded-2xl">
-              <ArrowLeftRight className="w-6 h-6 text-indigo-300" />
+            <div className="p-2.5 bg-white/10 border border-white/15 rounded-lg">
+              <ArrowLeftRight className="w-5 h-5 text-slate-100" />
             </div>
             <div>
-              <h2 className="text-xl font-black tracking-tight flex items-center gap-2">
+              <h2 className="text-lg font-bold tracking-tight flex items-center gap-2 flex-wrap">
                 گردش درخواست و انتقال کالا بین انبارها
-                <span className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-500/30 text-indigo-200 border border-indigo-400/30 font-mono">
-                  Dual-Cartable Engine
+                <span className="text-[11px] px-2 py-0.5 rounded bg-white/10 text-slate-200 border border-white/15 font-medium">
+                  کارتابل دومرحله‌ای
                 </span>
               </h2>
               <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                چرخه استاندارد: ثبت درخواست آنالیز پروژه ➔ کارتابل و چک‌لیست خروج انبار مرکزی ➔ کارتابل و چک‌لیست تحویل‌گیری انبار مقصد
+                ثبت درخواست پروژه ➔ کارتابل و چک‌لیست خروج انبار مبدا ➔ کارتابل و تایید تحویل انبار مقصد
               </p>
             </div>
           </div>
@@ -328,10 +449,10 @@ export const TransfersView: React.FC = () => {
         {canAdd && (
           <button
             onClick={handleOpenNew}
-            className="px-5 py-3 bg-indigo-500 hover:bg-indigo-400 text-white font-bold rounded-2xl text-xs flex items-center justify-center gap-2.5 transition-all shadow-lg shadow-indigo-950/50 active:scale-95 shrink-0"
+            className="px-4 py-2.5 bg-white hover:bg-slate-100 text-[#1e293b] font-bold rounded-lg text-xs flex items-center justify-center gap-2 transition-colors shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            ثبت درخواست جدید کالا (آنالیز پروژه)
+            ثبت درخواست جدید انتقال کالا
           </button>
         )}
       </div>
@@ -365,7 +486,7 @@ export const TransfersView: React.FC = () => {
             <Clock className="w-3.5 h-3.5" />
             کارتابل انبار مرکزی (تایید ارسال)
             {pendingCentralCount > 0 && (
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-900 text-amber-100 font-mono animate-pulse">
+              <span className="text-[10px] px-2 py-0.5 rounded bg-amber-900 text-amber-100 font-mono tabular-nums">
                 {pendingCentralCount} در انتظار
               </span>
             )}
@@ -373,16 +494,16 @@ export const TransfersView: React.FC = () => {
 
           <button
             onClick={() => setActiveTab('DEST_CARTABLE')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+            className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer ${
               activeTab === 'DEST_CARTABLE'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200'
+                ? 'bg-[#1e3a5f] text-white'
+                : 'text-[#1e3a5f] bg-slate-100 hover:bg-slate-200 border border-slate-200'
             }`}
           >
             <Truck className="w-3.5 h-3.5" />
             کارتابل انبار مقصد / پروژه (تایید دریافت)
             {inTransitDestCount > 0 && (
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-900 text-indigo-100 font-mono">
+              <span className="text-[10px] px-2 py-0.5 rounded bg-[#1e293b] text-white font-mono tabular-nums">
                 {inTransitDestCount} در راه
               </span>
             )}
@@ -558,16 +679,18 @@ export const TransfersView: React.FC = () => {
                                 </button>
                               )}
 
-                              <button
-                                onClick={() => {
-                                  setRejectModalTransfer(trf);
-                                  setRejectReason('');
-                                }}
-                                className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg text-[10px]"
-                                title="رد درخواست"
-                              >
-                                <XCircle className="w-4 h-4" />
-                              </button>
+                              {canEdit && (
+                                <button
+                                  onClick={() => {
+                                    setRejectModalTransfer(trf);
+                                    setRejectReason('');
+                                  }}
+                                  className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg text-[10px] cursor-pointer"
+                                  title="رد درخواست"
+                                >
+                                  <XCircle className="w-4 h-4" />
+                                </button>
+                              )}
                             </>
                           )}
 
@@ -659,26 +782,32 @@ export const TransfersView: React.FC = () => {
       {isNewModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white border border-slate-200 rounded-3xl w-full max-w-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh] animate-scaleUp">
-            <div className="p-5 bg-gradient-to-r from-slate-900 to-indigo-900 text-white flex items-center justify-between">
+            <div className="p-5 bg-[#1e293b] text-white flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <div className="p-2 bg-white/10 rounded-xl">
-                  <ArrowLeftRight className="w-5 h-5 text-indigo-300" />
+                <div className="p-2 bg-white/10 rounded-lg">
+                  <ArrowLeftRight className="w-5 h-5 text-slate-100" />
                 </div>
                 <div>
-                  <h3 className="font-black text-sm">
+                  <h3 className="font-bold text-sm">
                     {editingTransfer ? `ویرایش درخواست (${editingTransfer.docNumber})` : 'ثبت درخواست کالا برای پروژه (آنالیز متریال)'}
                   </h3>
                   <p className="text-[11px] text-slate-300 mt-0.5">
-                    پس از ثبت، درخواست مستقیماً در کارتابل انباردار مرکزی جهت تایید و صدور حواله قرار می‌گیرد.
+                    پس از ثبت، درخواست مستقیماً در کارتابل انباردار مبدا جهت تایید و صدور حواله قرار می‌گیرد.
                   </p>
                 </div>
               </div>
-              <button onClick={() => setIsNewModalOpen(false)} className="text-slate-300 hover:text-white p-1 rounded-lg">
+              <button onClick={() => setIsNewModalOpen(false)} className="text-slate-300 hover:text-white p-1 rounded-lg cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <form onSubmit={handleSubmitRequisition} className="p-6 space-y-5 overflow-y-auto">
+              {formError && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
               {/* BOM Fast Auto-Loader */}
               <div className="bg-indigo-50/80 p-4 rounded-2xl border border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
@@ -798,18 +927,43 @@ export const TransfersView: React.FC = () => {
 
               {/* Items List Section */}
               <div className="space-y-3 pt-2">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                    <Package className="w-4 h-4 text-indigo-600" />
-                    لیست اقلام درخواستی از انبار مرکزی:
+                    <Package className="w-4 h-4 text-[#1e3a5f]" />
+                    لیست اقلام درخواستی:
                   </label>
                   <button
                     type="button"
                     onClick={handleAddItemRow}
-                    className="px-3 py-1 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 rounded-xl text-xs font-bold flex items-center gap-1"
+                    className="px-3 py-1 bg-slate-100 text-[#1e3a5f] hover:bg-slate-200 border border-slate-200 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3 h-3" />
                     افزودن ردیف کالا
+                  </button>
+                </div>
+
+                {/* Inline Barcode / Code Quick-Add */}
+                <div className="flex items-center gap-2 bg-slate-50 p-2 rounded-lg border border-slate-200">
+                  <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={quickBarcodeInput}
+                    onChange={(e) => setQuickBarcodeInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleQuickBarcodeAdd();
+                      }
+                    }}
+                    placeholder="افزودن سریع با اسکن بارکد یا کد کالا (Enter)..."
+                    className="flex-1 bg-transparent text-xs text-slate-800 font-mono focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleQuickBarcodeAdd}
+                    className="px-3 py-1 bg-[#1e3a5f] hover:bg-[#162d4a] text-white rounded text-[11px] font-bold cursor-pointer shrink-0"
+                  >
+                    افزودن
                   </button>
                 </div>
 
@@ -1435,6 +1589,41 @@ export const TransfersView: React.FC = () => {
               >
                 <Printer className="w-4 h-4" />
                 پرینت حواله رسمی انتقال
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Inline Delete Confirmation Modal */}
+      {confirmDeleteTransfer && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-sm shadow-xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-rose-50 text-rose-600 border border-rose-200">
+                <Trash2 className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">تایید حذف سند انتقال</h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  آیا از حذف سند انتقال «<span className="font-mono font-bold">{confirmDeleteTransfer.docNumber}</span>» اطمینان دارید؟
+                  {confirmDeleteTransfer.status === 'InTransit' && ' (موجودی کسرشده به انبار مبدا بازگردانده می‌شود.)'}
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteTransfer(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold cursor-pointer"
+              >
+                بله، حذف شود
               </button>
             </div>
           </div>

@@ -34,23 +34,34 @@ interface ServerClientSetupModalProps {
 async function callLocalServerApi(
   path: string,
   init?: RequestInit,
-  extraPorts: (number | string | undefined)[] = []
+  extraPorts: (number | string | undefined)[] = [],
+  timeoutMs: number = 5000
 ): Promise<Response | null> {
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const isMutation = Boolean(init?.method && init.method.toUpperCase() !== 'GET' && init.method.toUpperCase() !== 'HEAD');
+  const currentWindowPort = (() => {
+    try {
+      if (typeof window !== 'undefined' && window.location?.port && /^\d+$/.test(window.location.port)) {
+        return window.location.port;
+      }
+    } catch {}
+    return '';
+  })();
   const savedPort = (() => {
     try {
-      return localStorage.getItem('electro_stock_db_v1_server_port') || '3000';
+      return localStorage.getItem('electro_stock_db_v1_server_port') || '';
     } catch {
-      return '3000';
+      return '';
     }
   })();
 
   const portsToTry = Array.from(
     new Set(
       [
-        '3000',
+        currentWindowPort,
         savedPort,
         ...extraPorts.map(p => (p ? String(p).trim() : '')),
+        '3000',
         '2525',
         '1515',
         '5050',
@@ -65,24 +76,33 @@ async function callLocalServerApi(
     candidateUrls.push(cleanPath);
   }
   for (const p of portsToTry) {
+    if (!isTauriRuntime() && currentWindowPort && p === currentWindowPort) continue;
     candidateUrls.push(`http://127.0.0.1:${p}${cleanPath}`);
   }
 
   for (const url of candidateUrls) {
+    let timedOut = false;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 1800);
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
       const res = await fetch(url, {
         ...init,
         headers: getAuthHeaders(init?.headers),
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
-      if (res.ok || res.status === 400 || res.status === 403 || res.status === 409) {
+      // Any valid HTTP response (even 401/403/500) proves we reached the live server — never retry other ports
+      if (res.status !== 404 && res.status !== 502 && res.status !== 503) {
         return res;
       }
     } catch {
-      // Try next candidate
+      // On slow mutations (e.g. UAC firewall prompt or port switch), do not cascade into 7 dead ports
+      if (isMutation && timedOut && url === cleanPath) {
+        return null;
+      }
     }
   }
   return null;
@@ -505,7 +525,8 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ port, lanIp: isValidRealLanIp(lanIp) ? lanIp : '' })
       },
-      [port, nodeInfo?.activePort, nodeInfo?.configuredPort]
+      [port, nodeInfo?.activePort, nodeInfo?.configuredPort],
+      14000
     )
       .then(async (r) => (r && r.ok ? await r.json().catch(() => null) : null))
       .catch(() => null);
@@ -574,6 +595,7 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
 
     const fw = serverDiag?.firewall;
     const hasExplicitBlock = Boolean(fw?.checked && fw?.hasBlockingRule);
+    const fwVerifiedOpen = Boolean(fw?.checked && (!fw?.firewallEnabled || fw?.hasAllowRule) && !fw?.hasBlockingRule);
     const missingFwAllow = Boolean(fw?.checked && fw?.firewallEnabled && !fw?.hasAllowRule);
     const wrongServerIp = serverDiag?.isIpOnServer === false && Array.isArray(serverDiag?.detectedIps) && serverDiag.detectedIps.length > 0;
 
@@ -600,26 +622,29 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         message: `⚠️ یک قانون مسدودکننده (Block) در فایروال ویندوز${blockList} وجود دارد که با وجود قانون Allow مانع اتصال شبکه می‌شود. روی دکمه «رفع فوری مسدودی» کلیک کنید تا قانون مسدودکننده حذف شود.`
       });
     } else if (missingFwAllow) {
-      const profs = Array.isArray(fw.activeProfiles) && fw.activeProfiles.length > 0 ? fw.activeProfiles.join('/') : 'Public/Private';
+      const profs = Array.isArray(fw.activeProfiles) && fw.activeProfiles.length > 0 ? fw.activeProfiles.join('/') : 'Domain/Private/Public';
       setPortTestResult({
         status: 'firewall_blocked',
         localOk: true,
         lanOk: false,
         message: `⚠️ پروسه سرور روی پورت ${port} فعال است اما در فایروال ویندوز (پروفایل ${profs}) قانون مجازسازی ثبت نشده است. روی «⚡ باز کردن فایروال (UAC)» کلیک کنید.`
       });
-    } else if (localOk && lanOk) {
+    } else if (localOk && (lanOk || fwVerifiedOpen)) {
+      const ruleNote = Array.isArray(fw?.allowRuleNames) && fw.allowRuleNames.length > 0
+        ? ` (قانون فایروال: ${fw.allowRuleNames[0]})`
+        : '';
       setPortTestResult({
         status: 'ok',
         localOk: true,
         lanOk: true,
-        message: `✓ تست موفق: پورت ${port} و آدرس ${lanIp}:${port} کاملاً فعال، در فایروال ویندوز مجاز و آماده اتصال موبایل‌ها و کامپیوترها در شبکه محلی است.`
+        message: `✓ تست موفق: پورت ${port} و آدرس ${lanIp}:${port} کاملاً فعال، در فایروال ویندوز مجاز${ruleNote} و آماده اتصال موبایل‌ها و کامپیوترها در شبکه محلی است.`
       });
     } else {
       setPortTestResult({
         status: 'firewall_blocked',
         localOk: true,
         lanOk: false,
-        message: `⚠️ پروسه سرور روی پورت ${port} فعال است اما فایروال ویندوز یا نوع شبکه، ارتباط از آدرس ${lanIp} را مسدود کرده است. روی دکمه «⚡ باز کردن فایروال (UAC)» کلیک کنید و در ویندوز Yes را بزنید.`
+        message: `⚠️ پروسه سرور روی پورت ${port} فعال است اما اتصال از آدرس ${lanIp} برقرار نشد${serverDiag?.lanSocketError ? ` (${serverDiag.lanSocketError})` : ''}. روی دکمه «⚡ باز کردن فایروال (UAC)» کلیک کنید یا دسترسی شبکه/آنتی‌ویروس سرور را بررسی نمایید.`
       });
     }
     setTestingPort(false);
@@ -672,7 +697,8 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ port: portNum, customLanIp: cleanIp })
         },
-        [prevPort, nodeInfo?.activePort, nodeInfo?.configuredPort]
+        [prevPort, nodeInfo?.activePort, nodeInfo?.configuredPort],
+        15000
       );
       const data = res ? await res.json().catch(() => null) : null;
 
@@ -698,7 +724,8 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ port: portNum })
         },
-        [portNum, prevPort]
+        [portNum, prevPort],
+        30000
       ).catch(() => {});
 
       if (res && res.status === 409 && data?.error) {
@@ -824,11 +851,16 @@ export const ServerClientSetupModal: React.FC<ServerClientSetupModalProps> = ({
         } catch {}
       }
 
-      const res = await callLocalServerApi('/api/system/open-firewall', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ port: portNum })
-      });
+      const res = await callLocalServerApi(
+        '/api/system/open-firewall',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ port: portNum })
+        },
+        [portNum, nodeInfo?.activePort, nodeInfo?.configuredPort],
+        30000
+      );
       const data = res ? await res.json().catch(() => null) : null;
 
       if (handledByTauri || (res && res.ok)) {

@@ -724,7 +724,7 @@ export async function downloadAndStageGitHubUpdate(params: {
 
       if (isGz) {
         const gzBuf = fs.readFileSync(rawDownloadPath);
-        const decompressed = zlib.gunzipSync(gzBuf);
+        const decompressed = zlib.gunzipSync(gzBuf, { maxOutputLength: 150 * 1024 * 1024 });
         fs.writeFileSync(stagingPath, decompressed);
         try { fs.unlinkSync(rawDownloadPath); } catch {}
       } else {

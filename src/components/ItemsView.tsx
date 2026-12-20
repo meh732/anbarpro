@@ -15,6 +15,7 @@ import { BatchBarcodePrintModal } from './BatchBarcodePrintModal';
 import { SvgBarcode } from './SvgBarcode';
 import { printElement } from '../utils/printEngine';
 import { matchesItem } from '../utils/searchEngine';
+import { toEnglishDigits } from '../utils/security';
 
 const BarcodeVisual: React.FC<{ code: string; name?: string; location?: string }> = ({ code, name, location }) => {
   return (
@@ -70,6 +71,7 @@ export const ItemsView: React.FC = () => {
   const [initialStockQty, setInitialStockQty] = useState<number>(0);
   const [initialStockWarehouseId, setInitialStockWarehouseId] = useState<string>('');
   const [initialStockNotes, setInitialStockNotes] = useState<string>('');
+  const [itemFormError, setItemFormError] = useState<string | null>(null);
 
   const handleCloseViewing = () => {
     setViewingItem(null);
@@ -79,12 +81,31 @@ export const ItemsView: React.FC = () => {
 
   const itemKardexLines = useMemo(() => {
     if (!viewingItem) return [];
-    
+
+    const parseTime = (ts?: string) => {
+      if (!ts) return 0;
+      const ms = new Date(ts).getTime();
+      return Number.isFinite(ms) ? ms : 0;
+    };
+
+    const resolveAdjustmentDelta = (ev: typeof traceabilityEvents[0]): number => {
+      const rawQty = Number(ev.quantity) || 0;
+      const details = ev.details || '';
+      if (rawQty < 0) return rawQty;
+      if (details.includes('(-') || details.includes('کسری') || details.includes('حذف رسید')) {
+        return -Math.abs(rawQty);
+      }
+      if (details.includes('(+') || details.includes('مازاد') || details.includes('برگشت موجودی')) {
+        return Math.abs(rawQty);
+      }
+      return rawQty;
+    };
+
     // Sort events by timestamp ascending for proper running balance calculation
     const sortedEvents = [...traceabilityEvents]
-      .filter(e => e.itemId === viewingItem.id)
-      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-      
+      .filter(e => e.itemId === viewingItem.id || e.itemId === viewingItem.code)
+      .sort((a, b) => parseTime(a.timestamp) - parseTime(b.timestamp));
+
     let runningBal = 0;
     const lines: Array<{
       event: typeof traceabilityEvents[0];
@@ -94,7 +115,7 @@ export const ItemsView: React.FC = () => {
       detailsText: string;
       warehouseText: string;
     }> = [];
-    
+
     sortedEvents.forEach(ev => {
       // Filter by warehouse if selected
       if (kardexWarehouseId !== 'ALL') {
@@ -102,21 +123,23 @@ export const ItemsView: React.FC = () => {
           return;
         }
       }
-      
+
       let inQty = 0;
       let outQty = 0;
+      const absQty = Math.abs(Number(ev.quantity) || 0);
       const detailsText = ev.details || '';
-      
+
       if (kardexWarehouseId === 'ALL') {
         if (ev.eventType === 'StockIn' || ev.eventType === 'ProductionOutput') {
-          inQty = ev.quantity;
+          inQty = absQty;
         } else if (ev.eventType === 'StockOut' || ev.eventType === 'Scrap' || ev.eventType === 'ProjectConsumption') {
-          outQty = ev.quantity;
+          outQty = absQty;
         } else if (ev.eventType === 'Adjustment') {
-          if (ev.details.includes('+') || ev.quantity > 0) {
-            inQty = ev.quantity;
+          const delta = resolveAdjustmentDelta(ev);
+          if (delta >= 0) {
+            inQty = delta;
           } else {
-            outQty = ev.quantity;
+            outQty = Math.abs(delta);
           }
         } else if (ev.eventType === 'Transfer') {
           // System-wide, transfer is net 0, but show transfer details
@@ -125,19 +148,20 @@ export const ItemsView: React.FC = () => {
         }
       } else {
         // Specific warehouse is filtered
-        if (ev.targetWarehouseId === kardexWarehouseId) {
-          inQty = ev.quantity;
-        } else if (ev.sourceWarehouseId === kardexWarehouseId) {
-          outQty = ev.quantity;
-        } else if (ev.eventType === 'Adjustment') {
-          if (ev.details.includes('+')) {
-            inQty = ev.quantity;
+        if (ev.eventType === 'Adjustment') {
+          const delta = resolveAdjustmentDelta(ev);
+          if (delta >= 0) {
+            inQty = delta;
           } else {
-            outQty = ev.quantity;
+            outQty = Math.abs(delta);
           }
+        } else if (ev.targetWarehouseId === kardexWarehouseId && ev.sourceWarehouseId !== kardexWarehouseId) {
+          inQty = absQty;
+        } else if (ev.sourceWarehouseId === kardexWarehouseId && ev.targetWarehouseId !== kardexWarehouseId) {
+          outQty = absQty;
         }
       }
-      
+
       runningBal = runningBal + inQty - outQty;
       
       let whText = '';
@@ -369,6 +393,7 @@ export const ItemsView: React.FC = () => {
     setInitialStockQty(0);
     setInitialStockWarehouseId(warehouses[0]?.id || '');
     setInitialStockNotes('');
+    setItemFormError(null);
     setFormData({
       code: `E-COMP-${Math.floor(100 + Math.random() * 900)}`,
       name: '',
@@ -388,6 +413,7 @@ export const ItemsView: React.FC = () => {
 
   const handleOpenEdit = (item: Item) => {
     setEditingItem(item);
+    setItemFormError(null);
     
     const opts = getHierarchicalCategoryOptions(itemGroups);
     const matchedOpt = opts.find(opt => {
@@ -418,13 +444,47 @@ export const ItemsView: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name || !formData.code) return;
+    setItemFormError(null);
+
+    const normalizedCode = toEnglishDigits(formData.code || '').trim();
+    const normalizedName = (formData.name || '').trim();
+    const normalizedBarcode = toEnglishDigits(formData.barcode || '').trim();
+
+    if (!normalizedName || !normalizedCode) {
+      setItemFormError('کد کالا و نام کامل کالا الزامی هستند.');
+      return;
+    }
+
+    const dupCode = items.find(
+      it => it.id !== editingItem?.id && toEnglishDigits(it.code || '').trim().toLowerCase() === normalizedCode.toLowerCase()
+    );
+    if (dupCode) {
+      setItemFormError(`کد کالا «${normalizedCode}» قبلاً برای «${dupCode.name}» ثبت شده است.`);
+      return;
+    }
+
+    if (normalizedBarcode) {
+      const dupBarcode = items.find(
+        it => it.id !== editingItem?.id && toEnglishDigits(it.barcode || '').trim().toLowerCase() === normalizedBarcode.toLowerCase()
+      );
+      if (dupBarcode) {
+        setItemFormError(`بارکد «${normalizedBarcode}» قبلاً برای «${dupBarcode.name}» (${dupBarcode.code}) ثبت شده است.`);
+        return;
+      }
+    }
+
+    const sanitizedPayload = {
+      ...formData,
+      code: normalizedCode,
+      name: normalizedName,
+      barcode: normalizedBarcode,
+    };
 
     if (editingItem) {
-      updateItem(editingItem.id, formData);
+      updateItem(editingItem.id, sanitizedPayload);
     } else {
       addItem(
-        formData, 
+        sanitizedPayload,
         initialStockQty > 0 && initialStockWarehouseId ? {
           quantity: initialStockQty,
           warehouseId: initialStockWarehouseId,
@@ -1238,6 +1298,12 @@ export const ItemsView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto flex-1 custom-scrollbar">
+              {itemFormError && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{itemFormError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">کد کالا (منحصربه‌فرد)*</label>

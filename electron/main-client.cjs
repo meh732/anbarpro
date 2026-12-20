@@ -90,7 +90,11 @@ function pingBackendApi(serverUrl) {
       (res) => {
         let body = '';
         res.on('data', (chunk) => {
-          body += String(chunk);
+          if (body.length < 32768) {
+            body += String(chunk);
+          } else {
+            req.destroy();
+          }
         });
         res.on('end', () => {
           const latencyMs = Date.now() - startedAt;
@@ -200,8 +204,33 @@ async function createClientWindow() {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
       preload: path.join(__dirname, 'preload-client.cjs'),
     },
+  });
+
+  const isAllowedClientUrl = (rawUrl) => {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'file:') {
+        const expectedConnect = path.resolve(__dirname, 'client-connect.html').toLowerCase();
+        const targetPath = path.resolve(decodeURIComponent(parsed.pathname.replace(/^\/([A-Za-z]:)/, '$1'))).toLowerCase();
+        return targetPath === expectedConnect;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      const saved = normalizeServerUrl(readClientConfig().serverUrl);
+      return Boolean(saved && parsed.origin === saved);
+    } catch {
+      return false;
+    }
+  };
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (!isAllowedClientUrl(navigationUrl)) {
+      event.preventDefault();
+    }
   });
 
   buildClientMenu();
@@ -234,7 +263,23 @@ async function createClientWindow() {
   openConnectionScreen('');
 }
 
-ipcMain.handle('client:get-config', () => {
+function assertTrustedClientIpcSender(event) {
+  const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
+  try {
+    const parsed = new URL(senderUrl);
+    if (parsed.protocol === 'file:') {
+      const expectedConnect = path.resolve(__dirname, 'client-connect.html').toLowerCase();
+      const targetPath = path.resolve(decodeURIComponent(parsed.pathname.replace(/^\/([A-Za-z]:)/, '$1'))).toLowerCase();
+      if (targetPath === expectedConnect) return;
+    }
+    const saved = normalizeServerUrl(readClientConfig().serverUrl);
+    if (saved && parsed.origin === saved) return;
+  } catch {}
+  throw new Error('Unauthorized client IPC origin');
+}
+
+ipcMain.handle('client:get-config', (event) => {
+  assertTrustedClientIpcSender(event);
   const cfg = readClientConfig();
   return {
     serverUrl: cfg.serverUrl || '',
@@ -242,11 +287,13 @@ ipcMain.handle('client:get-config', () => {
   };
 });
 
-ipcMain.handle('client:test-server', async (_event, rawUrl) => {
+ipcMain.handle('client:test-server', async (event, rawUrl) => {
+  assertTrustedClientIpcSender(event);
   return pingBackendApi(rawUrl);
 });
 
-ipcMain.handle('client:save-and-connect', async (_event, rawUrl) => {
+ipcMain.handle('client:save-and-connect', async (event, rawUrl) => {
+  assertTrustedClientIpcSender(event);
   const check = await pingBackendApi(rawUrl);
   if (!check.success) {
     return check;
@@ -262,7 +309,8 @@ ipcMain.handle('client:save-and-connect', async (_event, rawUrl) => {
   return { success: true, serverUrl: check.normalizedUrl };
 });
 
-ipcMain.handle('client:open-settings', () => {
+ipcMain.handle('client:open-settings', (event) => {
+  assertTrustedClientIpcSender(event);
   openConnectionScreen('');
   return { ok: true };
 });

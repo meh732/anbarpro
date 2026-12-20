@@ -688,10 +688,17 @@ function stopEmbeddedPostgresSync() {
   } catch {}
 }
 
-function probePortIdentity(port) {
+function probePortIdentity(port, timeoutMs = 2500) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      resolve(status);
+    };
+
     const req = http.get(
-      { host: '127.0.0.1', port, path: '/api/health', timeout: 850 },
+      { host: '127.0.0.1', port, path: '/api/health', timeout: timeoutMs },
       (res) => {
         let body = '';
         res.on('data', (chunk) => {
@@ -707,45 +714,47 @@ function probePortIdentity(port) {
                   json.serverMode === 'centralized_multiuser' ||
                   json.app === 'AnbarMeh')
               ) {
-                return resolve('anbarmeh');
+                return finish('anbarmeh');
               }
             } catch {}
           }
-          resolve('occupied');
+          finish('occupied_other');
         });
       }
     );
     req.on('error', async (err) => {
       if (err && err.code === 'ECONNREFUSED') {
         const free = await isLocalTcpPortFree(port);
-        return resolve(free ? 'free' : 'occupied');
+        return finish(free ? 'free' : 'busy');
       }
-      resolve('occupied');
+      finish('busy');
     });
     req.on('timeout', () => {
       req.destroy();
-      resolve('occupied');
+      finish('busy');
     });
   });
 }
 
+async function probePortWithRetries(port, attempts = 4, delayMs = 700) {
+  let lastStatus = 'busy';
+  for (let i = 0; i < attempts; i++) {
+    lastStatus = await probePortIdentity(port, 2500);
+    if (lastStatus === 'anbarmeh' || lastStatus === 'free') {
+      return lastStatus;
+    }
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  return lastStatus;
+}
+
 async function checkHealth(port) {
-  return (await probePortIdentity(port)) === 'anbarmeh';
+  return (await probePortIdentity(port, 2000)) === 'anbarmeh';
 }
 
-async function pickFreeApiPort(preferredPort) {
-  const candidates = [preferredPort, 3010, 3020, 3030, 3040, 3050, 3100, 3500, 4000];
-  for (let p = 3011; p <= 3099; p++) {
-    if (!candidates.includes(p)) candidates.push(p);
-  }
-  for (const p of candidates) {
-    const identity = await probePortIdentity(p);
-    if (identity === 'free') return p;
-  }
-  return preferredPort + 1;
-}
-
-async function waitForServerReady(port, maxAttempts = 50, dataDir = null) {
+async function waitForServerReady(port, maxAttempts = 60, dataDir = null) {
   for (let i = 0; i < maxAttempts; i++) {
     if (await checkHealth(port)) return true;
     if (dataDir) {
@@ -755,7 +764,7 @@ async function waitForServerReady(port, maxAttempts = 50, dataDir = null) {
         return true;
       }
     }
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 300));
   }
   return false;
 }
@@ -868,8 +877,8 @@ async function startCentralServer(dataDir, forceRestart = false) {
   }
 
   // Check if Session-0 Windows Service or another live AnbarMeh daemon is already running!
-  const identity = await probePortIdentity(activePort);
-  if (identity === 'anbarmeh') {
+  const initialIdentity = await probePortWithRetries(activePort, 3, 500);
+  if (initialIdentity === 'anbarmeh') {
     isManagedByExternalDaemon = Boolean(isExternalSupervisorRunning(dataDir)) || !serverProcess;
     try {
       const pgCfgPath = path.join(dataDir, 'postgres_config.json');
@@ -898,11 +907,23 @@ async function startCentralServer(dataDir, forceRestart = false) {
 
   await ensureEmbeddedPostgresReady(dataDir);
 
-  if (identity === 'occupied') {
-    const nextPort = await pickFreeApiPort(activePort);
-    console.warn(`[CentralServer] Port ${activePort} is occupied by another app. Switching AnbarMeh API to port ${nextPort}.`);
-    activePort = nextPort;
-    persistConfiguredPort(dataDir, activePort);
+  // Re-read configuredPort & re-probe AFTER PostgreSQL initialization (never use stale pre-boot probe!)
+  activePort = resolveConfiguredPort(dataDir);
+  const liveIdentity = await probePortWithRetries(activePort, 4, 700);
+  if (liveIdentity === 'anbarmeh') {
+    isManagedByExternalDaemon = Boolean(isExternalSupervisorRunning(dataDir)) || !serverProcess;
+    return true;
+  }
+  if (liveIdentity === 'busy') {
+    appendGuiLog('WARN', `Configured port ${activePort} is busy/booting; waiting for AnbarMeh on port ${activePort} without changing port.`);
+    return await waitForServerReady(activePort, 40, dataDir);
+  }
+  if (liveIdentity === 'occupied_other') {
+    appendGuiLog(
+      'ERR',
+      `Configured port ${activePort} is occupied by another application. Refusing to silently switch to 3010 or overwrite server_node_config.json.`
+    );
+    return false;
   }
 
   const resolved = resolveServerBundlePath(dataDir);
@@ -1162,9 +1183,35 @@ function createWindow(showImmediately = !startHiddenInTray) {
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
       backgroundThrottling: false,
       preload: path.join(__dirname, 'preload.cjs'),
     },
+  });
+
+  // Strict Electron Security Boundary: block external navigations and unauthorized popup windows
+  const isAllowedServerNavigation = (rawUrl) => {
+    try {
+      if (typeof rawUrl !== 'string') return false;
+      if (rawUrl.startsWith('data:text/html;charset=utf-8,')) return true;
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (host !== '127.0.0.1' && host !== 'localhost') return false;
+      const expectedPort = String(activePort || resolveConfiguredPort(activeDataDir || resolveAppDataDir()));
+      return String(parsed.port || '80') === expectedPort;
+    } catch {
+      return false;
+    }
+  };
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (!isAllowedServerNavigation(navigationUrl)) {
+      appendGuiLog('WARN', `Blocked unauthorized navigation attempt in Server GUI: ${navigationUrl}`);
+      event.preventDefault();
+    }
   });
 
   mainWindow.on('minimize', () => {
@@ -1320,7 +1367,31 @@ function createWindow(showImmediately = !startHiddenInTray) {
   });
 }
 
-ipcMain.handle('server:get-active-port', () => {
+function assertTrustedServerIpcSender(event) {
+  try {
+    const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || '';
+    const parsed = new URL(senderUrl);
+    if (parsed.protocol !== 'http:') {
+      throw new Error('Unauthorized IPC protocol');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost') {
+      throw new Error('Unauthorized IPC host');
+    }
+    const dataDir = activeDataDir || resolveAppDataDir();
+    const configured = String(resolveConfiguredPort(dataDir));
+    const current = String(activePort || configured);
+    const senderPort = String(parsed.port || '80');
+    if (senderPort !== current && senderPort !== configured) {
+      throw new Error('Unauthorized IPC port');
+    }
+  } catch {
+    throw new Error('دسترسی IPC فقط برای رابط کاربری محلی سرور مجاز است.');
+  }
+}
+
+ipcMain.handle('server:get-active-port', (event) => {
+  assertTrustedServerIpcSender(event);
   const dataDir = activeDataDir || resolveAppDataDir();
   const latest = resolveConfiguredPort(dataDir);
   if (latest && latest !== activePort) {
@@ -1330,7 +1401,8 @@ ipcMain.handle('server:get-active-port', () => {
   return activePort;
 });
 
-ipcMain.handle('server:get-daemon-status', () => {
+ipcMain.handle('server:get-daemon-status', (event) => {
+  assertTrustedServerIpcSender(event);
   const dataDir = activeDataDir || resolveAppDataDir();
   const latest = resolveConfiguredPort(dataDir);
   if (latest && latest !== activePort) {
@@ -1345,7 +1417,8 @@ ipcMain.handle('server:get-daemon-status', () => {
   };
 });
 
-ipcMain.handle('server:restart-daemon', async () => {
+ipcMain.handle('server:restart-daemon', async (event) => {
+  assertTrustedServerIpcSender(event);
   const dataDir = activeDataDir || resolveAppDataDir();
   const ok = await startCentralServer(dataDir, true);
   refreshSystemTrayMenu();
@@ -1355,14 +1428,16 @@ ipcMain.handle('server:restart-daemon', async () => {
   return { success: ok, activePort };
 });
 
-ipcMain.handle('server:full-stop-all', async () => {
+ipcMain.handle('server:full-stop-all', async (event) => {
+  assertTrustedServerIpcSender(event);
   explicitFullStop = true;
   isQuitting = true;
   setTimeout(() => app.quit(), 150);
   return { success: true };
 });
 
-ipcMain.handle('server:apply-new-port', async (_event, rawNewPort) => {
+ipcMain.handle('server:apply-new-port', async (event, rawNewPort) => {
+  assertTrustedServerIpcSender(event);
   const portNum = Number(rawNewPort);
   if (!portNum || isNaN(portNum) || portNum < 1024 || portNum > 65535 || portNum === 5432 || portNum === 5439) {
     return { success: false, message: 'شماره پورت نامعتبر یا رزرو شده برای PostgreSQL است.' };
@@ -1382,7 +1457,8 @@ ipcMain.handle('server:apply-new-port', async (_event, rawNewPort) => {
   return { success: true, activePort };
 });
 
-ipcMain.handle('server:apply-hot-bundle-restart', async () => {
+ipcMain.handle('server:apply-hot-bundle-restart', async (event) => {
+  assertTrustedServerIpcSender(event);
   try {
     const dataDir = activeDataDir || resolveAppDataDir();
     const ok = await startCentralServer(dataDir, true);
@@ -1396,7 +1472,8 @@ ipcMain.handle('server:apply-hot-bundle-restart', async () => {
   }
 });
 
-ipcMain.handle('server:launch-installer-upgrade', async (_event, rawInstallerPath) => {
+ipcMain.handle('server:launch-installer-upgrade', async (event, rawInstallerPath) => {
+  assertTrustedServerIpcSender(event);
   try {
     const dataDir = activeDataDir || resolveAppDataDir();
     const installersBaseDir = path.resolve(dataDir, 'updates', 'installers');

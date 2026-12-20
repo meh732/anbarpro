@@ -655,9 +655,16 @@ function stopEmbeddedPostgresSync() {
   } catch {}
 }
 
-function probePortIdentity(port) {
+function probePortIdentity(port, timeoutMs = 2500) {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/api/health', timeout: 850 }, (res) => {
+    let settled = false;
+    const finish = (status) => {
+      if (settled) return;
+      settled = true;
+      resolve(status);
+    };
+
+    const req = http.get({ host: '127.0.0.1', port, path: '/api/health', timeout: timeoutMs }, (res) => {
       let body = '';
       res.on('data', (chunk) => {
         if (body.length < 16384) body += String(chunk);
@@ -672,42 +679,45 @@ function probePortIdentity(port) {
                 json.serverMode === 'centralized_multiuser' ||
                 json.app === 'AnbarMeh')
             ) {
-              return resolve('anbarmeh');
+              return finish('anbarmeh');
             }
           } catch {}
         }
-        resolve('occupied');
+        finish('occupied_other');
       });
     });
     req.on('error', async (err) => {
       if (err && err.code === 'ECONNREFUSED') {
         const free = await isLocalTcpPortFree(port);
-        return resolve(free ? 'free' : 'occupied');
+        return finish(free ? 'free' : 'busy');
       }
-      resolve('occupied');
+      finish('busy');
     });
     req.on('timeout', () => {
       req.destroy();
-      resolve('occupied');
+      finish('busy');
     });
   });
 }
 
-async function pickFreeApiPort(preferredPort) {
-  const candidates = [preferredPort, 3010, 3020, 3030, 3040, 3050, 3100, 3500, 4000];
-  for (let p = 3011; p <= 3099; p++) {
-    if (!candidates.includes(p)) candidates.push(p);
+async function probePortWithRetries(port, attempts = 4, delayMs = 700) {
+  let lastStatus = 'busy';
+  for (let i = 0; i < attempts; i++) {
+    lastStatus = await probePortIdentity(port, 2500);
+    if (lastStatus === 'anbarmeh' || lastStatus === 'free') {
+      return lastStatus;
+    }
+    if (i < attempts - 1) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
   }
-  for (const p of candidates) {
-    if ((await probePortIdentity(p)) === 'free') return p;
-  }
-  return preferredPort + 1;
+  return lastStatus;
 }
 
-async function waitForServerReady(port, maxAttempts = 50) {
+async function waitForServerReady(port, maxAttempts = 60) {
   for (let i = 0; i < maxAttempts; i++) {
-    if ((await probePortIdentity(port)) === 'anbarmeh') return true;
-    await new Promise((r) => setTimeout(r, 250));
+    if ((await probePortIdentity(port, 2000)) === 'anbarmeh') return true;
+    await new Promise((r) => setTimeout(r, 300));
   }
   return false;
 }
@@ -734,17 +744,29 @@ async function stopCentralServerProcess() {
 }
 
 async function startCentralServer(dataDir) {
+  // Always honor the exact configuredPort saved in server_node_config.json.
+  // NEVER auto-switch to 3010 or overwrite server_node_config.json!
   activePort = resolveConfiguredPort(dataDir);
-  const identity = await probePortIdentity(activePort);
+  const identity = await probePortWithRetries(activePort, 4, 700);
   if (identity === 'anbarmeh') {
-    writeSupervisorState();
+    writeSupervisorState({ portStatus: 'active' });
     return true;
   }
-  if (identity === 'occupied') {
-    const nextPort = await pickFreeApiPort(activePort);
-    appendSupervisorLog('WARN', `Port ${activePort} occupied; switching API port to ${nextPort}.`);
-    activePort = nextPort;
-    persistConfiguredPort(dataDir, activePort);
+  if (identity === 'busy') {
+    appendSupervisorLog(
+      'WARN',
+      `Configured port ${activePort} is temporarily busy/starting; keeping configured port ${activePort} and waiting for next health check without switching ports.`
+    );
+    writeSupervisorState({ portStatus: 'busy_waiting' });
+    return false;
+  }
+  if (identity === 'occupied_other') {
+    appendSupervisorLog(
+      'ERR',
+      `Configured port ${activePort} is currently occupied by another non-AnbarMeh service. Refusing to silently switch ports or overwrite server_node_config.json; please free port ${activePort} or change the port explicitly in Settings.`
+    );
+    writeSupervisorState({ portStatus: 'occupied_conflict' });
+    return false;
   }
 
   const resolved = resolveServerBundlePath(dataDir);
@@ -776,7 +798,7 @@ async function startCentralServer(dataDir) {
   });
 
   serverProcess = spawnedProc;
-  writeSupervisorState();
+  writeSupervisorState({ portStatus: 'starting' });
 
   spawnedProc.stdout?.on('data', (chunk) => {
     appendSupervisorLog('API', String(chunk).trim());
@@ -800,12 +822,15 @@ async function startCentralServer(dataDir) {
     }
   });
 
-  const ready = await waitForServerReady(activePort, 50);
+  const ready = await waitForServerReady(activePort, 60);
   if ((!ready || earlyExitCode !== null) && resolved.isOverride) {
     appendSupervisorLog('ERR', 'Updated server.cjs failed healthcheck. Rolling back...');
     await stopCentralServerProcess();
     rollbackFailedOverrideBundle(dataDir);
     return await startCentralServer(dataDir);
+  }
+  if (ready) {
+    writeSupervisorState({ portStatus: 'active' });
   }
   return ready;
 }

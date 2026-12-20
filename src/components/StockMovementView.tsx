@@ -1,21 +1,23 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { StockInType, StockOutType, StockInDoc, StockOutDoc } from '../types';
 import { 
   ArrowDownUp, ArrowDownLeft, ArrowUpRight, Plus, 
   Search, Printer, CheckCircle2, FileText, Trash2, Pencil, X, Eye, Hash,
-  FileSpreadsheet, Download, CheckSquare, Square
+  FileSpreadsheet, Download, CheckSquare, Square, QrCode, AlertTriangle, Clock, Check
 } from 'lucide-react';
 import { OfficialDocumentViewerModal, OfficialDocData } from './OfficialDocumentViewerModal';
 import { StockMovementExcelImportModal } from './StockMovementExcelImportModal';
 import { generateStockMovementItemsTemplate } from '../utils/excelUtils';
 import { matchesStockDocument } from '../utils/searchEngine';
+import { toEnglishDigits } from '../utils/security';
 
 export const StockMovementView: React.FC = () => {
   const { 
-    stockInDocs, stockOutDocs, warehouses, items, currentUser, companyName,
+    stockInDocs, stockOutDocs, warehouses, items, inventory, currentUser, companyName,
     createStockInDoc, updateStockInDoc, deleteStockInDoc,
-    createStockOutDoc, updateStockOutDoc, deleteStockOutDoc 
+    createStockOutDoc, updateStockOutDoc, deleteStockOutDoc,
+    getItemQuantityInWarehouse
   } = useApp();
 
   const [activeSubTab, setActiveSubTab] = useState<'IN' | 'OUT'>('IN');
@@ -23,6 +25,18 @@ export const StockMovementView: React.FC = () => {
   const [searchFilter, setSearchFilter] = useState('');
   const [editingInDoc, setEditingInDoc] = useState<StockInDoc | null>(null);
   const [editingOutDoc, setEditingOutDoc] = useState<StockOutDoc | null>(null);
+  const [toastMsg, setToastMsg] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<{ type: 'IN' | 'OUT'; id: string; docNumber: string } | null>(null);
+  const [quickScanInput, setQuickScanInput] = useState('');
+  const quickScanRef = useRef<HTMLInputElement>(null);
+
+  const showToast = (type: 'success' | 'error' | 'info', text: string) => {
+    setToastMsg({ type, text });
+    window.setTimeout(() => {
+      setToastMsg(prev => (prev && prev.text === text ? null : prev));
+    }, 4500);
+  };
 
   // Official Printable Document Modal State
   const [activeOfficialDoc, setActiveOfficialDoc] = useState<OfficialDocData | null>(null);
@@ -41,9 +55,18 @@ export const StockMovementView: React.FC = () => {
   const [movementType, setMovementType] = useState<string>('Purchase');
   const [docNotes, setDocNotes] = useState('');
 
+  const [docStatus, setDocStatus] = useState<'Confirmed' | 'Draft'>('Confirmed');
+
+  // Keep selectedWarehouseId synced once warehouses load
+  useEffect(() => {
+    if (warehouses.length > 0 && !warehouses.some(w => w.id === selectedWarehouseId)) {
+      setSelectedWarehouseId(warehouses[0].id);
+    }
+  }, [warehouses, selectedWarehouseId]);
+
   // Document Item lines - default quantity is strictly 1 (NOT 100)
   const [docItems, setDocItems] = useState<{ itemId: string; quantity: number; unitPrice: number; notes: string }[]>([
-    { itemId: items[0]?.id || 'item-pcb-101', quantity: 1, unitPrice: items[0]?.unitPrice || 0, notes: '' }
+    { itemId: items[0]?.id || '', quantity: 1, unitPrice: items[0]?.unitPrice || 0, notes: '' }
   ]);
 
   // Selected item row indices for batch deletion inside document modal
@@ -88,7 +111,7 @@ export const StockMovementView: React.FC = () => {
       type: 'STOCK_IN',
       docNumber: doc.docNumber,
       date: doc.date,
-      status: 'تاییدشده و قطعی',
+      status: doc.status === 'Draft' ? 'پیش‌نویس (تایید نشده)' : 'تاییدشده و قطعی',
       partyName: doc.supplier || 'تامین‌کننده معتبر',
       targetWarehouseName: wh?.name || 'انبار مقصد',
       issuerName: doc.registeredBy || 'کارشناس انبار',
@@ -116,7 +139,7 @@ export const StockMovementView: React.FC = () => {
       type: 'STOCK_OUT',
       docNumber: doc.docNumber,
       date: doc.date,
-      status: 'تاییدشده و تحویل‌شده',
+      status: doc.status === 'Draft' ? 'پیش‌نویس (تایید نشده)' : 'تاییدشده و تحویل‌شده',
       partyName: doc.recipient || 'واحد متقاضی / پروژه',
       sourceWarehouseName: wh?.name || 'انبار مبدا',
       issuerName: doc.registeredBy || 'انباردار رسمی',
@@ -138,19 +161,35 @@ export const StockMovementView: React.FC = () => {
   };
 
 
+  const generateUniqueDocNumber = (type: 'IN' | 'OUT') => {
+    const year = new Date().getFullYear();
+    const prefix = type === 'IN' ? `REC-${year}-` : `ISS-${year}-`;
+    const list = type === 'IN' ? stockInDocs : stockOutDocs;
+    let maxSeq = 0;
+    list.forEach(d => {
+      if (d.docNumber && d.docNumber.startsWith(prefix)) {
+        const suffix = parseInt(d.docNumber.slice(prefix.length), 10);
+        if (Number.isFinite(suffix) && suffix > maxSeq) maxSeq = suffix;
+      }
+    });
+    return `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
+  };
+
   const handleOpenNewDoc = (type: 'IN' | 'OUT') => {
     setDocType(type);
     setEditingInDoc(null);
     setEditingOutDoc(null);
-    const prefix = type === 'IN' ? 'REC-2026-' : 'ISS-2026-';
-    setDocNumber(`${prefix}${Math.floor(100 + Math.random() * 900)}`);
+    setDocNumber(generateUniqueDocNumber(type));
     setDocDate(new Date().toLocaleDateString('fa-IR'));
     setPartyName(type === 'IN' ? 'شرکت تامین‌کننده قطعات الکترونیک' : 'سالن تولید و مونتاژ شماره ۱');
     setMovementType(type === 'IN' ? 'Purchase' : 'ProjectConsumption');
-    setSelectedWarehouseId(warehouses[0]?.id || 'wh-raw');
+    setSelectedWarehouseId(warehouses[0]?.id || '');
+    setDocStatus('Confirmed');
     setDocNotes('');
     setDocItems([{ itemId: items[0]?.id || '', quantity: 1, unitPrice: items[0]?.unitPrice || 0, notes: '' }]);
     setSelectedDocItemIndices([]);
+    setModalError(null);
+    setQuickScanInput('');
     setIsDocModalOpen(true);
   };
 
@@ -163,6 +202,7 @@ export const StockMovementView: React.FC = () => {
     setPartyName(doc.supplier);
     setMovementType(doc.entryType);
     setSelectedWarehouseId(doc.warehouseId);
+    setDocStatus(doc.status === 'Draft' ? 'Draft' : 'Confirmed');
     setDocNotes(doc.notes || '');
     setDocItems(doc.items.map(it => ({ 
       itemId: it.itemId,
@@ -171,6 +211,8 @@ export const StockMovementView: React.FC = () => {
       notes: it.notes || ''
     })));
     setSelectedDocItemIndices([]);
+    setModalError(null);
+    setQuickScanInput('');
     setIsDocModalOpen(true);
   };
 
@@ -183,6 +225,7 @@ export const StockMovementView: React.FC = () => {
     setPartyName(doc.recipient);
     setMovementType(doc.exitType);
     setSelectedWarehouseId(doc.warehouseId);
+    setDocStatus(doc.status === 'Draft' ? 'Draft' : 'Confirmed');
     setDocNotes(doc.notes || '');
     setDocItems(doc.items.map(it => ({ 
       itemId: it.itemId,
@@ -191,19 +234,79 @@ export const StockMovementView: React.FC = () => {
       notes: it.notes || ''
     })));
     setSelectedDocItemIndices([]);
+    setModalError(null);
+    setQuickScanInput('');
     setIsDocModalOpen(true);
   };
 
   const handleDeleteInDoc = (doc: StockInDoc) => {
-    if (confirm(`آیا از حذف رسید ورود "${doc.docNumber}" اطمینان دارید؟`)) {
-      deleteStockInDoc(doc.id);
-    }
+    setConfirmDeleteDoc({ type: 'IN', id: doc.id, docNumber: doc.docNumber });
   };
 
   const handleDeleteOutDoc = (doc: StockOutDoc) => {
-    if (confirm(`آیا از حذف حواله خروج "${doc.docNumber}" اطمینان دارید؟`)) {
-      deleteStockOutDoc(doc.id);
+    setConfirmDeleteDoc({ type: 'OUT', id: doc.id, docNumber: doc.docNumber });
+  };
+
+  const handleConfirmDelete = () => {
+    if (!confirmDeleteDoc) return;
+    if (confirmDeleteDoc.type === 'IN') {
+      deleteStockInDoc(confirmDeleteDoc.id);
+      showToast('info', `رسید ورود «${confirmDeleteDoc.docNumber}» حذف و موجودی انبار اصلاح شد.`);
+    } else {
+      deleteStockOutDoc(confirmDeleteDoc.id);
+      showToast('info', `حواله خروج «${confirmDeleteDoc.docNumber}» حذف و موجودی انبار بازگردانده شد.`);
     }
+    setConfirmDeleteDoc(null);
+  };
+
+  const handleConfirmDraftInDoc = (doc: StockInDoc) => {
+    updateStockInDoc(doc.id, { status: 'Confirmed' });
+    showToast('success', `رسید ورود «${doc.docNumber}» تایید نهایی شد و به موجودی اضافه گردید.`);
+  };
+
+  const handleConfirmDraftOutDoc = (doc: StockOutDoc) => {
+    // Check stock availability before confirming a Draft Stock-Out
+    for (const line of doc.items) {
+      const avail = getItemQuantityInWarehouse(line.itemId, doc.warehouseId);
+      if (avail < line.quantity) {
+        const itm = items.find(i => i.id === line.itemId || i.code === line.itemId);
+        showToast('error', `موجودی کالای «${itm?.name || line.itemId}» کافی نیست (موجود: ${avail} | درخواستی: ${line.quantity}).`);
+        return;
+      }
+    }
+    updateStockOutDoc(doc.id, { status: 'Confirmed' });
+    showToast('success', `حواله خروج «${doc.docNumber}» تایید نهایی شد و از موجودی کسر گردید.`);
+  };
+
+  // Inline barcode/code quick-add inside New/Edit document modal
+  const handleQuickScanAddItem = () => {
+    const raw = toEnglishDigits(quickScanInput).trim().toLowerCase();
+    if (!raw) return;
+    const found = items.find(
+      it =>
+        (it.barcode && toEnglishDigits(it.barcode).trim().toLowerCase() === raw) ||
+        toEnglishDigits(it.code).trim().toLowerCase() === raw
+    );
+    if (!found) {
+      setModalError(`کالایی با بارکد یا کد «${quickScanInput.trim()}» یافت نشد.`);
+      return;
+    }
+    setModalError(null);
+    setDocItems(prev => {
+      const existingIdx = prev.findIndex(r => r.itemId === found.id);
+      if (existingIdx >= 0) {
+        const copy = [...prev];
+        copy[existingIdx] = { ...copy[existingIdx], quantity: (Number(copy[existingIdx].quantity) || 0) + 1 };
+        return copy;
+      }
+      // Replace untouched single default row
+      const isUntouchedSingle =
+        prev.length === 1 && !prev[0].notes && prev[0].quantity === 1 && prev[0].itemId === (items[0]?.id || '');
+      const newLine = { itemId: found.id, quantity: 1, unitPrice: found.unitPrice || found.price || 0, notes: '' };
+      return isUntouchedSingle ? [newLine] : [...prev, newLine];
+    });
+    setQuickScanInput('');
+    quickScanRef.current?.focus();
   };
 
   const handleAddItemLine = () => {
@@ -256,71 +359,156 @@ export const StockMovementView: React.FC = () => {
   const handleApplyExcelItemsToForm = (importedLines: { itemId: string; quantity: number; unitPrice: number; notes: string }[]) => {
     if (importedLines.length === 0) return;
     setDocItems(prev => {
-      // If previous has just 1 default untouched line, replace it with the imported items
-      const isSingleDefaultRow = prev.length === 1 && (!prev[0].notes || prev[0].notes === '');
+      // Only replace if previous is a genuinely untouched single default row
+      const isSingleDefaultRow =
+        prev.length === 1 &&
+        (!prev[0].notes || prev[0].notes === '') &&
+        prev[0].quantity === 1 &&
+        prev[0].itemId === (items[0]?.id || '');
       if (isSingleDefaultRow) {
         return importedLines;
       }
       return [...prev, ...importedLines];
     });
-    alert(`${importedLines.length} قلم کالا با مقادیر دقیق استخراج شده از اکسل با موفقیت به سند اضافه شد.`);
+    showToast('success', `${importedLines.length} قلم کالا از اکسل با موفقیت به سند اضافه شد.`);
   };
 
-  const handleSubmitDoc = (e: React.FormEvent) => {
+  const handleSubmitDoc = (e: React.FormEvent, overrideStatus?: 'Confirmed' | 'Draft') => {
     e.preventDefault();
-    if (!docNumber || docItems.length === 0) return;
+    setModalError(null);
+    const trimmedDocNum = docNumber.trim();
+    const targetStatus = overrideStatus || docStatus;
+
+    if (!trimmedDocNum) {
+      setModalError('شماره سند نمی‌تواند خالی باشد.');
+      return;
+    }
+    if (!selectedWarehouseId) {
+      setModalError('لطفاً انبار را انتخاب کنید.');
+      return;
+    }
+    if (docItems.length === 0) {
+      setModalError('حداقل یک قلم کالا باید در سند ثبت شود.');
+      return;
+    }
+
+    // Duplicate doc number validation
+    const dupExists =
+      docType === 'IN'
+        ? stockInDocs.some(d => d.docNumber.trim().toLowerCase() === trimmedDocNum.toLowerCase() && d.id !== editingInDoc?.id)
+        : stockOutDocs.some(d => d.docNumber.trim().toLowerCase() === trimmedDocNum.toLowerCase() && d.id !== editingOutDoc?.id);
+    if (dupExists) {
+      setModalError(`شماره سند «${trimmedDocNum}» قبلاً ثبت شده است. لطفاً شماره دیگری وارد کنید.`);
+      return;
+    }
+
+    // Row validation
+    for (let i = 0; i < docItems.length; i++) {
+      const row = docItems[i];
+      if (!row.itemId) {
+        setModalError(`در ردیف ${i + 1}، کالا انتخاب نشده است.`);
+        return;
+      }
+      if (!Number.isFinite(Number(row.quantity)) || Number(row.quantity) <= 0) {
+        setModalError(`در ردیف ${i + 1}، تعداد باید عددی بزرگ‌تر از صفر باشد.`);
+        return;
+      }
+    }
+
+    const sanitizedItems = docItems.map(r => ({
+      ...r,
+      quantity: Number(r.quantity),
+      unitPrice: Number(r.unitPrice) || 0,
+    }));
+
+    // Stock availability check for Confirmed Stock-Out documents
+    if (docType === 'OUT' && targetStatus !== 'Draft') {
+      const requiredByItem = new Map<string, number>();
+      sanitizedItems.forEach(r => {
+        requiredByItem.set(r.itemId, (requiredByItem.get(r.itemId) || 0) + r.quantity);
+      });
+      for (const [itemId, reqQty] of requiredByItem.entries()) {
+        let available = getItemQuantityInWarehouse(itemId, selectedWarehouseId);
+        // If editing a previously Confirmed doc in the same warehouse, add back its old quantity
+        if (editingOutDoc && editingOutDoc.status !== 'Draft' && editingOutDoc.warehouseId === selectedWarehouseId) {
+          const prevQty = editingOutDoc.items
+            .filter(old => old.itemId === itemId)
+            .reduce((s, o) => s + (Number(o.quantity) || 0), 0);
+          available += prevQty;
+        }
+        if (available < reqQty) {
+          const itm = items.find(i => i.id === itemId || i.code === itemId);
+          setModalError(
+            `موجودی کالای «${itm?.name || itemId}» در انبار انتخاب‌شده کافی نیست (موجودی قابل برداشت: ${available} | درخواستی: ${reqQty}).`
+          );
+          return;
+        }
+      }
+    }
 
     if (docType === 'IN') {
       if (editingInDoc) {
         updateStockInDoc(editingInDoc.id, {
-          docNumber,
+          docNumber: trimmedDocNum,
           date: docDate,
           supplier: partyName,
           warehouseId: selectedWarehouseId,
           entryType: movementType as StockInType,
-          items: docItems,
+          items: sanitizedItems,
           notes: docNotes,
+          status: targetStatus,
         });
-        alert('رسید ورود با موفقیت به‌روزرسانی شد.');
+        showToast('success', `رسید ورود «${trimmedDocNum}» به‌روزرسانی و موجودی تطبیق داده شد.`);
       } else {
         createStockInDoc({
-          docNumber,
+          docNumber: trimmedDocNum,
           date: docDate,
           supplier: partyName,
           registeredBy: currentUser.fullName,
           warehouseId: selectedWarehouseId,
           entryType: movementType as StockInType,
-          items: docItems,
+          items: sanitizedItems,
           notes: docNotes,
-          status: 'Confirmed',
+          status: targetStatus,
         });
-        alert('رسید ورود به انبار با موفقیت ثبت شد و موجودی انبار به‌روزرسانی گردید.');
+        showToast(
+          'success',
+          targetStatus === 'Draft'
+            ? `پیش‌نویس رسید ورود «${trimmedDocNum}» ثبت شد (تا زمان تایید نهایی روی موجودی اعمال نمی‌شود).`
+            : `رسید ورود «${trimmedDocNum}» ثبت شد و موجودی انبار به‌روزرسانی گردید.`
+        );
       }
     } else {
       if (editingOutDoc) {
         updateStockOutDoc(editingOutDoc.id, {
-          docNumber,
+          docNumber: trimmedDocNum,
           date: docDate,
           recipient: partyName,
           warehouseId: selectedWarehouseId,
           exitType: movementType as StockOutType,
-          items: docItems,
+          items: sanitizedItems,
           notes: docNotes,
+          status: targetStatus,
         });
-        alert('حواله خروج با موفقیت به‌روزرسانی شد.');
+        showToast('success', `حواله خروج «${trimmedDocNum}» به‌روزرسانی و موجودی تطبیق داده شد.`);
       } else {
         createStockOutDoc({
-          docNumber,
+          docNumber: trimmedDocNum,
           date: docDate,
           recipient: partyName,
           registeredBy: currentUser.fullName,
           warehouseId: selectedWarehouseId,
           exitType: movementType as StockOutType,
-          items: docItems,
+          items: sanitizedItems,
           notes: docNotes,
-          status: 'Confirmed',
+          status: targetStatus,
         });
-        alert('حواله خروج از انبار با موفقیت ثبت شد و از موجودی کسر گردید.');
+        showToast(
+          'success',
+          targetStatus === 'Draft'
+            ? `پیش‌نویس حواله خروج «${trimmedDocNum}» ثبت شد (تا زمان تایید نهایی از موجودی کسر نمی‌شود).`
+            : `حواله خروج «${trimmedDocNum}» ثبت شد و از موجودی انبار کسر گردید.`
+        );
       }
     }
 
@@ -328,9 +516,31 @@ export const StockMovementView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 animate-fadeIn">
+    <div className="space-y-5">
+      {/* Non-blocking Toast Banner */}
+      {toastMsg && (
+        <div
+          className={`fixed bottom-20 lg:bottom-6 left-4 right-4 sm:right-auto sm:left-6 sm:max-w-md z-[60] px-4 py-3 rounded-xl border shadow-lg flex items-center justify-between gap-3 text-xs font-semibold ${
+            toastMsg.type === 'success'
+              ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+              : toastMsg.type === 'error'
+              ? 'bg-rose-50 text-rose-900 border-rose-300'
+              : 'bg-slate-900 text-white border-slate-700'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {toastMsg.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />}
+            {toastMsg.type === 'error' && <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />}
+            <span>{toastMsg.text}</span>
+          </div>
+          <button type="button" onClick={() => setToastMsg(null)} className="opacity-70 hover:opacity-100 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Header Banner */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-5 rounded-xl border border-[#d5dbe3]">
         <div>
           <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
             <ArrowDownUp className="w-5 h-5 text-indigo-600" />
@@ -503,10 +713,17 @@ export const StockMovementView: React.FC = () => {
                         <td className="whitespace-nowrap p-3.5 font-mono font-bold text-center">{doc.items.length} قلم</td>
                         <td className="whitespace-nowrap p-3.5 text-slate-500">{doc.registeredBy}</td>
                         <td className="whitespace-nowrap p-3.5">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium flex items-center gap-1 w-fit">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                            تاییدشده
-                          </span>
+                          {doc.status === 'Draft' ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-50 text-amber-800 border border-amber-200 font-semibold flex items-center gap-1 w-fit">
+                              <Clock className="w-3 h-3 text-amber-600" />
+                              پیش‌نویس
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold flex items-center gap-1 w-fit">
+                              <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                              تاییدشده
+                            </span>
+                          )}
                         </td>
                         <td className="whitespace-nowrap p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
                           <button
@@ -520,10 +737,21 @@ export const StockMovementView: React.FC = () => {
                         </td>
                         <td className="whitespace-nowrap p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
                           <div className="flex items-center justify-center gap-1">
+                            {doc.status === 'Draft' && (
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmDraftInDoc(doc)}
+                                className="px-2 py-1 text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                                title="تایید نهایی و اعمال به موجودی"
+                              >
+                                <Check className="w-3 h-3" />
+                                تایید
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleOpenEditInDoc(doc)}
-                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                              className="p-1.5 text-slate-400 hover:text-[#1e3a5f] hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
                               title="ویرایش رسید ورود"
                             >
                               <Pencil className="w-3.5 h-3.5" />
@@ -531,7 +759,7 @@ export const StockMovementView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => handleDeleteInDoc(doc)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                               title="حذف رسید ورود"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -593,10 +821,17 @@ export const StockMovementView: React.FC = () => {
                         <td className="whitespace-nowrap p-3.5 font-mono font-bold text-center">{doc.items.length} قلم</td>
                         <td className="whitespace-nowrap p-3.5 text-slate-500">{doc.registeredBy}</td>
                         <td className="whitespace-nowrap p-3.5">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-50 text-rose-700 border border-rose-200 font-medium flex items-center gap-1 w-fit">
-                            <CheckCircle2 className="w-3 h-3 text-rose-600" />
-                            تاییدشده
-                          </span>
+                          {doc.status === 'Draft' ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-50 text-amber-800 border border-amber-200 font-semibold flex items-center gap-1 w-fit">
+                              <Clock className="w-3 h-3 text-amber-600" />
+                              پیش‌نویس
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-50 text-rose-700 border border-rose-200 font-semibold flex items-center gap-1 w-fit">
+                              <CheckCircle2 className="w-3 h-3 text-rose-600" />
+                              تاییدشده
+                            </span>
+                          )}
                         </td>
                         <td className="whitespace-nowrap p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
                           <button
@@ -610,10 +845,21 @@ export const StockMovementView: React.FC = () => {
                         </td>
                         <td className="whitespace-nowrap p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
                           <div className="flex items-center justify-center gap-1">
+                            {doc.status === 'Draft' && (
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmDraftOutDoc(doc)}
+                                className="px-2 py-1 text-[10px] font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                                title="تایید نهایی و کسر از موجودی"
+                              >
+                                <Check className="w-3 h-3" />
+                                تایید
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleOpenEditOutDoc(doc)}
-                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                              className="p-1.5 text-slate-400 hover:text-[#1e3a5f] hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
                               title="ویرایش حواله خروج"
                             >
                               <Pencil className="w-3.5 h-3.5" />
@@ -621,7 +867,7 @@ export const StockMovementView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => handleDeleteOutDoc(doc)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                               title="حذف حواله خروج"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -658,7 +904,40 @@ export const StockMovementView: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={handleSubmitDoc} className="p-5 space-y-4 overflow-y-auto">
+            <form onSubmit={(e) => handleSubmitDoc(e)} className="p-5 space-y-4 overflow-y-auto">
+              {modalError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-lg text-xs font-semibold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{modalError}</span>
+                </div>
+              )}
+
+              {/* Quick Barcode / SKU Scanner Input */}
+              <div className="flex items-center gap-2 bg-[#f4f6f9] p-2.5 rounded-lg border border-[#d5dbe3]">
+                <QrCode className="w-4 h-4 text-[#1e3a5f] shrink-0" />
+                <input
+                  ref={quickScanRef}
+                  type="text"
+                  value={quickScanInput}
+                  onChange={(e) => setQuickScanInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleQuickScanAddItem();
+                    }
+                  }}
+                  placeholder="اسکن بارکد یا تایپ کد کالا + Enter برای افزودن سریع / افزایش تعداد..."
+                  className="flex-1 bg-white px-2.5 py-1.5 border border-[#d5dbe3] rounded-md text-xs text-slate-800 font-mono focus:outline-none focus:border-[#1e3a5f]"
+                />
+                <button
+                  type="button"
+                  onClick={handleQuickScanAddItem}
+                  className="px-3 py-1.5 bg-[#1e3a5f] hover:bg-[#162d4b] text-white rounded-md text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  افزودن
+                </button>
+              </div>
+
               {/* Document Header Details */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
                 <div>
@@ -907,24 +1186,68 @@ export const StockMovementView: React.FC = () => {
                 ></textarea>
               </div>
 
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+              <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-200">
                 <button
                   type="button"
                   onClick={() => setIsDocModalOpen(false)}
-                  className="px-4 py-2 bg-slate-100 text-slate-700 rounded-xl text-xs hover:bg-slate-200 font-medium"
+                  className="px-4 py-2 bg-slate-100 text-slate-700 rounded-lg text-xs hover:bg-slate-200 font-medium cursor-pointer"
                 >
                   انصراف
                 </button>
                 <button
+                  type="button"
+                  onClick={(e) => handleSubmitDoc(e as any, 'Draft')}
+                  className="px-4 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  ذخیره به عنوان پیش‌نویس
+                </button>
+                <button
                   type="submit"
-                  className={`px-5 py-2 font-semibold text-white rounded-xl text-xs shadow-2xs ${
+                  className={`px-5 py-2 font-semibold text-white rounded-lg text-xs cursor-pointer ${
                     docType === 'IN' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'
                   }`}
                 >
-                  {editingInDoc || editingOutDoc ? 'ذخیره تغییرات سند' : 'تایید و ثبت نهایی سند'}
+                  {editingInDoc || editingOutDoc ? 'تایید و ذخیره تغییرات' : 'تایید و ثبت نهایی سند'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Non-blocking Delete Confirmation Modal */}
+      {confirmDeleteDoc && (
+        <div className="fixed inset-0 z-[70] bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#d5dbe3] rounded-xl w-full max-w-sm p-5 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h4 className="font-bold text-sm text-slate-900">تایید حذف سند انبار</h4>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  آیا از حذف {confirmDeleteDoc.type === 'IN' ? 'رسید ورود' : 'حواله خروج'} شماره{' '}
+                  <strong className="font-mono text-slate-900">{confirmDeleteDoc.docNumber}</strong> اطمینان دارید؟
+                  موجودی انبار به صورت خودکار اصلاح خواهد شد.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteDoc(null)}
+                className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-medium cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDelete}
+                className="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                حذف و اصلاح موجودی
+              </button>
+            </div>
           </div>
         </div>
       )}
