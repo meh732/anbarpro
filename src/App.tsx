@@ -27,8 +27,10 @@ import { KardexView } from './components/KardexView';
 import { ChatView } from './components/ChatView';
 import { IncomingMessageBanner } from './components/IncomingMessageBanner';
 import { ServerClientSetupModal } from './components/ServerClientSetupModal';
-import { ShieldAlert, Lock, RefreshCw, X, Sparkles } from 'lucide-react';
+import { ContextualOnboardingHint } from './components/ContextualOnboardingHint';
+import { ShieldAlert, Lock, RefreshCw, X, Sparkles, Download } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { isElectronRuntime, isTauriRuntime } from './utils/hardwareLicense';
 
 const MainContent: React.FC = () => {
   const { 
@@ -41,9 +43,14 @@ const MainContent: React.FC = () => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const initialClientAppVersionRef = React.useRef<string | null>(null);
   const [clientUpdateNotice, setClientUpdateNotice] = useState<{
-    kind: 'server_reloaded' | 'update_available';
+    kind: 'server_reloaded' | 'update_available' | 'client_installer_available';
     versionLabel: string;
+    downloadUrl?: string;
+    sizeLabel?: string;
+    fileName?: string;
   } | null>(null);
+  const [clientInstallerBusy, setClientInstallerBusy] = useState(false);
+  const [clientInstallerError, setClientInstallerError] = useState<string | null>(null);
   const [dismissedNoticeVersion, setDismissedNoticeVersion] = useState<string | null>(null);
 
   React.useEffect(() => {
@@ -95,15 +102,84 @@ const MainContent: React.FC = () => {
       } catch {}
     };
 
+    const checkDesktopClientInstallerUpdate = async () => {
+      try {
+        const winAny = window as any;
+        const isElectronClient = isElectronRuntime() && winAny.__ANBARMEH_ELECTRON__?.edition === 'client';
+        const isTauriApp = isTauriRuntime();
+        if (!isElectronClient && !isTauriApp) return;
+
+        let installedVersion = '';
+        if (isElectronClient && typeof winAny.__ANBARMEH_ELECTRON__?.getAppVersion === 'function') {
+          installedVersion = String(await winAny.__ANBARMEH_ELECTRON__.getAppVersion().catch(() => ''));
+        } else if (isTauriApp && typeof winAny.__TAURI__?.invoke === 'function') {
+          installedVersion = String(await winAny.__TAURI__.invoke('get_app_version').catch(() => ''));
+        }
+        if (!installedVersion) return;
+
+        const runtimeParam = isTauriApp ? 'tauri' : 'electron';
+        const res = await fetch(
+          getApiUrl(`/api/client-releases/latest?runtime=${encodeURIComponent(runtimeParam)}&currentVersion=${encodeURIComponent(installedVersion)}`)
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => null);
+        if (!data?.success || !data.updateAvailable || !data.latest || cancelled) return;
+
+        const nextVer = String(data.latest.version || '').trim();
+        if (!nextVer || dismissedNoticeVersion === `client:${nextVer}`) return;
+        setClientUpdateNotice({
+          kind: 'client_installer_available',
+          versionLabel: nextVer,
+          downloadUrl: String(data.latest.downloadUrl || ''),
+          sizeLabel: String(data.latest.sizeLabel || ''),
+          fileName: String(data.latest.fileName || ''),
+        });
+      } catch {}
+    };
+
     void checkServerVersionForClient();
+    void checkDesktopClientInstallerUpdate();
     const timer = setInterval(() => {
       void checkServerVersionForClient();
+      void checkDesktopClientInstallerUpdate();
     }, 90000);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
   }, [getApiUrl, dismissedNoticeVersion]);
+
+  const handleInstallClientUpdate = async () => {
+    if (!clientUpdateNotice || clientUpdateNotice.kind !== 'client_installer_available' || !clientUpdateNotice.downloadUrl) {
+      return;
+    }
+    setClientInstallerError(null);
+    setClientInstallerBusy(true);
+    try {
+      const winAny = window as any;
+      if (isElectronRuntime() && typeof winAny.__ANBARMEH_ELECTRON__?.installClientUpdate === 'function') {
+        const res = await winAny.__ANBARMEH_ELECTRON__.installClientUpdate(clientUpdateNotice.downloadUrl);
+        if (!res?.success) {
+          setClientInstallerError(res?.message || 'خطا در دانلود یا اجرای فایل آپدیت.');
+          setClientInstallerBusy(false);
+        }
+        return;
+      }
+
+      // Tauri / fallback: download installer from the trusted server origin
+      const fullUrl = getApiUrl(clientUpdateNotice.downloadUrl);
+      const a = document.createElement('a');
+      a.href = fullUrl;
+      a.download = clientUpdateNotice.fileName || 'AnbarMeh-Client-Update.exe';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setClientInstallerBusy(false);
+    } catch {
+      setClientInstallerError('عدم موفقیت در شروع دانلود نسخه جدید.');
+      setClientInstallerBusy(false);
+    }
+  };
 
   React.useEffect(() => {
     if (liteMode) {
@@ -182,7 +258,7 @@ const MainContent: React.FC = () => {
           </div>
           <button
             onClick={() => setActiveTab('dashboard')}
-            className="bg-[#1e3a5f] text-white px-6 py-2.5 rounded-lg font-bold w-full hover:bg-[#162d4a] transition-colors cursor-pointer mt-4"
+            className="bg-[var(--erp-accent)] text-white px-6 py-2.5 rounded-[var(--erp-btn-radius)] font-bold w-full hover:bg-[var(--erp-accent-hover)] transition-colors cursor-pointer mt-4"
           >
             بازگشت به داشبورد
           </button>
@@ -221,7 +297,7 @@ const MainContent: React.FC = () => {
   const isRtl = language === 'fa';
 
   return (
-    <div className={`flex h-screen bg-transparent text-slate-900 overflow-hidden font-vazir ${isRtl ? 'text-right' : 'text-left'} relative`} dir={isRtl ? 'rtl' : 'ltr'}>
+    <div className={`flex h-screen bg-transparent text-[var(--erp-text)] overflow-hidden font-vazir ${isRtl ? 'text-right' : 'text-left'} relative`} dir={isRtl ? 'rtl' : 'ltr'}>
       
       {/* Sidebar Navigation */}
       <Sidebar 
@@ -254,10 +330,12 @@ const MainContent: React.FC = () => {
                   : 'bg-slate-50 border-slate-300 text-slate-900'
               }`}>
                 <div className="flex items-center gap-2 font-bold">
-                  <Sparkles className={`w-4 h-4 shrink-0 ${clientUpdateNotice.kind === 'server_reloaded' ? 'text-emerald-700' : 'text-[#1e3a5f]'}`} />
+                  <Sparkles className={`w-4 h-4 shrink-0 ${clientUpdateNotice.kind === 'server_reloaded' ? 'text-emerald-700' : 'text-[var(--erp-accent-text)]'}`} />
                   <span>
                     {clientUpdateNotice.kind === 'server_reloaded'
                       ? `سرور مرکزی به نسخه جدید (v${clientUpdateNotice.versionLabel}) بروزرسانی شد! برای هماهنگی کلاینت، صفحه را بارگذاری مجدد کنید.`
+                      : clientUpdateNotice.kind === 'client_installer_available'
+                      ? `نسخه جدید برنامه کلاینت (v${clientUpdateNotice.versionLabel}${clientUpdateNotice.sizeLabel ? ` — ${clientUpdateNotice.sizeLabel}` : ''}) روی سرور آماده دانلود و نصب است.`
                       : `پیام بروزرسانی: نسخه جدید ${clientUpdateNotice.versionLabel} برای سرور مرکزی در گیت‌هاب موجود است.`}
                   </span>
                 </div>
@@ -272,12 +350,26 @@ const MainContent: React.FC = () => {
                       <span>بارگذاری مجدد</span>
                     </button>
                   )}
+                  {clientUpdateNotice.kind === 'client_installer_available' && (
+                    <button
+                      type="button"
+                      disabled={clientInstallerBusy}
+                      onClick={handleInstallClientUpdate}
+                      className="px-3 py-1.5 bg-[var(--erp-accent)] hover:opacity-90 disabled:opacity-60 text-white rounded-lg font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{clientInstallerBusy ? 'در حال دانلود و آماده‌سازی...' : 'دانلود و به‌روزرسانی'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
                       if (clientUpdateNotice.kind === 'update_available') {
                         setDismissedNoticeVersion(clientUpdateNotice.versionLabel);
+                      } else if (clientUpdateNotice.kind === 'client_installer_available') {
+                        setDismissedNoticeVersion(`client:${clientUpdateNotice.versionLabel}`);
                       }
+                      setClientInstallerError(null);
                       setClientUpdateNotice(null);
                     }}
                     className="p-1 text-slate-500 hover:text-slate-800 rounded-lg cursor-pointer"
@@ -286,6 +378,11 @@ const MainContent: React.FC = () => {
                     <X className="w-4 h-4" />
                   </button>
                 </div>
+                {clientInstallerError && (
+                  <div className="w-full text-[11px] font-semibold text-rose-700 pt-1">
+                    {clientInstallerError}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -303,6 +400,9 @@ const MainContent: React.FC = () => {
 
       {/* Prominent Real-time Incoming Message Alert Banner */}
       <IncomingMessageBanner />
+
+      {/* Per-user Contextual Onboarding Guide (auto-hides after 2 views per section) */}
+      <ContextualOnboardingHint />
 
       {/* Barcode Scanner Modal */}
       {isScannerOpen && (

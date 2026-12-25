@@ -38,155 +38,65 @@ export interface SubStageTheme {
 }
 
 export const SUB_STAGE_THEMES: SubStageTheme[] = [
-  // 1. Sky / Blue
+  // Depth 1: Subtle warm-cool slate surface with clean teal accent
   {
-    name: 'آبی آسمانی',
-    badgeBg: 'bg-sky-100 text-sky-900 border-sky-300',
-    badgeText: 'text-sky-900',
-    badgeBorder: 'border-sky-300',
-    borderRight: 'border-r-sky-500',
-    cardBg: 'bg-sky-50/50 hover:bg-sky-50/80',
-    cardBorder: 'border-sky-200/90',
-    cardHoverBorder: 'hover:border-sky-300',
-    indicatorBg: 'bg-sky-100 text-sky-900 border-sky-300',
-    indicatorText: 'text-sky-900',
-    indicatorBorder: 'border-sky-300',
-    accentDot: 'bg-sky-500',
-    connectorLine: 'bg-sky-500',
-    treeCardBg: 'bg-sky-50/80',
-    treeCardBorder: 'border-sky-300 ring-1 ring-sky-200'
+    name: 'سطح ۱',
+    badgeBg: 'bg-teal-50 text-teal-800 border-teal-200',
+    badgeText: 'text-teal-800',
+    badgeBorder: 'border-teal-200',
+    borderRight: 'border-r-teal-500/70',
+    cardBg: 'bg-slate-50/85 hover:bg-slate-50',
+    cardBorder: 'border-slate-200',
+    cardHoverBorder: 'hover:border-slate-300',
+    indicatorBg: 'bg-white text-slate-700 border-slate-200',
+    indicatorText: 'text-slate-700',
+    indicatorBorder: 'border-slate-200',
+    accentDot: 'bg-teal-600',
+    connectorLine: 'bg-slate-300',
+    treeCardBg: 'bg-slate-50',
+    treeCardBorder: 'border-slate-300'
   },
-  // 2. Purple / Violet
+  // Depth 2: Slightly deeper neutral slate surface with sky-slate accent
   {
-    name: 'بنفش ارغوانی',
-    badgeBg: 'bg-purple-100 text-purple-900 border-purple-300',
-    badgeText: 'text-purple-900',
-    badgeBorder: 'border-purple-300',
-    borderRight: 'border-r-purple-500',
-    cardBg: 'bg-purple-50/50 hover:bg-purple-50/80',
-    cardBorder: 'border-purple-200/90',
-    cardHoverBorder: 'hover:border-purple-300',
-    indicatorBg: 'bg-purple-100 text-purple-900 border-purple-300',
-    indicatorText: 'text-purple-900',
-    indicatorBorder: 'border-purple-300',
-    accentDot: 'bg-purple-500',
-    connectorLine: 'bg-purple-500',
-    treeCardBg: 'bg-purple-50/80',
-    treeCardBorder: 'border-purple-300 ring-1 ring-purple-200'
+    name: 'سطح ۲',
+    badgeBg: 'bg-sky-50 text-sky-800 border-sky-200',
+    badgeText: 'text-sky-800',
+    badgeBorder: 'border-sky-200',
+    borderRight: 'border-r-sky-500/60',
+    cardBg: 'bg-slate-100/65 hover:bg-slate-100/90',
+    cardBorder: 'border-slate-200',
+    cardHoverBorder: 'hover:border-slate-300',
+    indicatorBg: 'bg-white text-slate-600 border-slate-200',
+    indicatorText: 'text-slate-600',
+    indicatorBorder: 'border-slate-200',
+    accentDot: 'bg-sky-600',
+    connectorLine: 'bg-slate-300',
+    treeCardBg: 'bg-slate-100/80',
+    treeCardBorder: 'border-slate-300'
   },
-  // 3. Amber / Warm Gold
+  // Depth 3+: Clean minimal stone surface
   {
-    name: 'کهربایی زرین',
-    badgeBg: 'bg-amber-100 text-amber-900 border-amber-300',
-    badgeText: 'text-amber-900',
-    badgeBorder: 'border-amber-300',
-    borderRight: 'border-r-amber-500',
-    cardBg: 'bg-amber-50/50 hover:bg-amber-50/80',
-    cardBorder: 'border-amber-200/90',
-    cardHoverBorder: 'hover:border-amber-300',
-    indicatorBg: 'bg-amber-100 text-amber-900 border-amber-300',
-    indicatorText: 'text-amber-900',
-    indicatorBorder: 'border-amber-300',
-    accentDot: 'bg-amber-500',
-    connectorLine: 'bg-amber-500',
-    treeCardBg: 'bg-amber-50/80',
-    treeCardBorder: 'border-amber-300 ring-1 ring-amber-200'
-  },
-  // 4. Emerald / Mint
-  {
-    name: 'سبز زمردی',
-    badgeBg: 'bg-emerald-100 text-emerald-900 border-emerald-300',
-    badgeText: 'text-emerald-900',
-    badgeBorder: 'border-emerald-300',
-    borderRight: 'border-r-emerald-500',
-    cardBg: 'bg-emerald-50/50 hover:bg-emerald-50/80',
-    cardBorder: 'border-emerald-200/90',
-    cardHoverBorder: 'hover:border-emerald-300',
-    indicatorBg: 'bg-emerald-100 text-emerald-900 border-emerald-300',
-    indicatorText: 'text-emerald-900',
-    indicatorBorder: 'border-emerald-300',
-    accentDot: 'bg-emerald-500',
-    connectorLine: 'bg-emerald-500',
-    treeCardBg: 'bg-emerald-50/80',
-    treeCardBorder: 'border-emerald-300 ring-1 ring-emerald-200'
-  },
-  // 5. Rose / Coral
-  {
-    name: 'گلبهی مرجانی',
-    badgeBg: 'bg-rose-100 text-rose-900 border-rose-300',
-    badgeText: 'text-rose-900',
-    badgeBorder: 'border-rose-300',
-    borderRight: 'border-r-rose-500',
-    cardBg: 'bg-rose-50/50 hover:bg-rose-50/80',
-    cardBorder: 'border-rose-200/90',
-    cardHoverBorder: 'hover:border-rose-300',
-    indicatorBg: 'bg-rose-100 text-rose-900 border-rose-300',
-    indicatorText: 'text-rose-900',
-    indicatorBorder: 'border-rose-300',
-    accentDot: 'bg-rose-500',
-    connectorLine: 'bg-rose-500',
-    treeCardBg: 'bg-rose-50/80',
-    treeCardBorder: 'border-rose-300 ring-1 ring-rose-200'
-  },
-  // 6. Teal / Cyan
-  {
-    name: 'فیروزه‌ای دریایی',
-    badgeBg: 'bg-teal-100 text-teal-900 border-teal-300',
-    badgeText: 'text-teal-900',
-    badgeBorder: 'border-teal-300',
-    borderRight: 'border-r-teal-500',
-    cardBg: 'bg-teal-50/50 hover:bg-teal-50/80',
-    cardBorder: 'border-teal-200/90',
-    cardHoverBorder: 'hover:border-teal-300',
-    indicatorBg: 'bg-teal-100 text-teal-900 border-teal-300',
-    indicatorText: 'text-teal-900',
-    indicatorBorder: 'border-teal-300',
-    accentDot: 'bg-teal-500',
-    connectorLine: 'bg-teal-500',
-    treeCardBg: 'bg-teal-50/80',
-    treeCardBorder: 'border-teal-300 ring-1 ring-teal-200'
-  },
-  // 7. Orange / Tangerine
-  {
-    name: 'نارنجی پرتغالی',
-    badgeBg: 'bg-orange-100 text-orange-900 border-orange-300',
-    badgeText: 'text-orange-900',
-    badgeBorder: 'border-orange-300',
-    borderRight: 'border-r-orange-500',
-    cardBg: 'bg-orange-50/50 hover:bg-orange-50/80',
-    cardBorder: 'border-orange-200/90',
-    cardHoverBorder: 'hover:border-orange-300',
-    indicatorBg: 'bg-orange-100 text-orange-900 border-orange-300',
-    indicatorText: 'text-orange-900',
-    indicatorBorder: 'border-orange-300',
-    accentDot: 'bg-orange-500',
-    connectorLine: 'bg-orange-500',
-    treeCardBg: 'bg-orange-50/80',
-    treeCardBorder: 'border-orange-300 ring-1 ring-orange-200'
-  },
-  // 8. Indigo / Violet
-  {
-    name: 'نیلی لاجوردی',
-    badgeBg: 'bg-indigo-100 text-indigo-900 border-indigo-300',
-    badgeText: 'text-indigo-900',
-    badgeBorder: 'border-indigo-300',
-    borderRight: 'border-r-indigo-500',
-    cardBg: 'bg-indigo-50/50 hover:bg-indigo-50/80',
-    cardBorder: 'border-indigo-200/90',
-    cardHoverBorder: 'hover:border-indigo-300',
-    indicatorBg: 'bg-indigo-100 text-indigo-900 border-indigo-300',
-    indicatorText: 'text-indigo-900',
-    indicatorBorder: 'border-indigo-300',
-    accentDot: 'bg-indigo-500',
-    connectorLine: 'bg-indigo-500',
-    treeCardBg: 'bg-indigo-50/80',
-    treeCardBorder: 'border-indigo-300 ring-1 ring-indigo-200'
+    name: 'سطح ۳',
+    badgeBg: 'bg-white text-slate-700 border-slate-300',
+    badgeText: 'text-slate-700',
+    badgeBorder: 'border-slate-300',
+    borderRight: 'border-r-slate-400',
+    cardBg: 'bg-white/90 hover:bg-white',
+    cardBorder: 'border-slate-200',
+    cardHoverBorder: 'hover:border-slate-300',
+    indicatorBg: 'bg-slate-100 text-slate-600 border-slate-200',
+    indicatorText: 'text-slate-600',
+    indicatorBorder: 'border-slate-200',
+    accentDot: 'bg-slate-500',
+    connectorLine: 'bg-slate-300',
+    treeCardBg: 'bg-white',
+    treeCardBorder: 'border-slate-300'
   }
 ];
 
-export const getSubStageTheme = (subIndex: number = 0, depth: number = 1): SubStageTheme => {
-  const index = Math.abs((depth - 1) * 3 + subIndex) % SUB_STAGE_THEMES.length;
-  return SUB_STAGE_THEMES[index];
+export const getSubStageTheme = (_subIndex: number = 0, depth: number = 1): SubStageTheme => {
+  const safeDepth = Math.max(1, depth);
+  return SUB_STAGE_THEMES[Math.min(safeDepth - 1, SUB_STAGE_THEMES.length - 1)];
 };
 
 // Helper Component for True 2D Graphical Organizational Tree Diagram with Connecting Branch Lines
@@ -238,14 +148,14 @@ const GraphicalOrgTreeNode: React.FC<{
   return (
     <div className="flex flex-col items-center relative">
       {/* Step Card Box */}
-      <div className={`w-64 p-3 rounded-2xl border transition-all duration-200 shadow-sm relative z-10 hover:shadow-md hover:scale-[1.02] ${
+      <div className={`w-64 p-3 rounded-xl border transition-colors relative z-10 ${
         step.status === 'Completed'
-          ? `bg-emerald-50 border-emerald-300 text-emerald-950 ring-2 ring-emerald-200 ${isSubStage ? `border-r-4 ${theme?.borderRight}` : ''}`
+          ? 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
           : step.status === 'InProgress'
-          ? `bg-indigo-50 border-indigo-300 text-indigo-950 ring-2 ring-indigo-300 ${isSubStage ? `border-r-4 ${theme?.borderRight}` : ''}`
+          ? 'bg-white border-[var(--erp-accent)] text-slate-900 shadow-xs'
           : isSubStage
-          ? `${theme?.treeCardBg} ${theme?.treeCardBorder} border-r-4 ${theme?.borderRight} text-slate-900`
-          : 'bg-white border-slate-300 text-slate-800'
+          ? `${theme?.treeCardBg} ${theme?.treeCardBorder} text-slate-800`
+          : 'bg-white border-slate-300 text-slate-900 shadow-2xs'
       }`}>
         <div className="flex items-center justify-between gap-1 mb-1.5">
           <div className="flex items-center gap-1.5">
@@ -276,8 +186,8 @@ const GraphicalOrgTreeNode: React.FC<{
                 تکمیل شد
               </span>
             ) : step.status === 'InProgress' ? (
-              <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded-full font-bold text-[9px] flex items-center gap-1 border border-indigo-300 animate-pulse">
-                <Clock className="w-3 h-3 text-indigo-600 animate-spin" />
+              <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 rounded-full font-bold text-[9px] flex items-center gap-1 border border-indigo-300">
+                <Clock className="w-3 h-3 text-indigo-600" />
                 در حال انجام
               </span>
             ) : (
@@ -484,21 +394,21 @@ const LinearStepCard: React.FC<{
   const stepProgress = step.status === 'Completed' ? 100 : (step.progressPercent !== undefined ? step.progressPercent : Math.min(100, Math.round((stepCompleted / stepTarget) * 100)));
 
   return (
-    <div className={`rounded-2xl border transition-all duration-200 overflow-hidden ${
+    <div className={`rounded-xl border transition-colors overflow-hidden ${
       isSubStage
-        ? `mr-3 sm:mr-6 border-r-[5px] ${subStageTheme?.borderRight} ${
+        ? `${
             step.status === 'Completed'
-              ? 'bg-emerald-50/40 border-emerald-200/90 hover:border-emerald-300'
+              ? 'bg-emerald-50/40 border-emerald-200'
               : step.status === 'InProgress'
-              ? `${subStageTheme?.cardBg} border-indigo-300/90 ring-2 ring-indigo-200/60 shadow-xs`
+              ? 'bg-slate-50 border-[var(--erp-accent-border)]'
               : `${subStageTheme?.cardBg} ${subStageTheme?.cardBorder} ${subStageTheme?.cardHoverBorder}`
-          } shadow-2xs my-2.5`
-        : `shadow-2xs my-1.5 ${
+          } my-1.5`
+        : `my-2 ${
             step.status === 'Completed'
-              ? 'border-emerald-200 bg-emerald-50/40 hover:border-emerald-300'
+              ? 'border-emerald-200 bg-white hover:border-emerald-300'
               : step.status === 'InProgress'
-              ? 'border-indigo-200 bg-indigo-50/40 hover:border-indigo-300 ring-1 ring-indigo-200/50'
-              : 'border-slate-200/90 bg-white hover:border-slate-300'
+              ? 'border-[var(--erp-accent-border)] bg-white'
+              : 'border-slate-200 bg-white hover:border-slate-300'
           }`
     }`}>
       {/* Linear Header Row (Click to toggle expansion) */}
@@ -508,102 +418,81 @@ const LinearStepCard: React.FC<{
       >
         {/* Right side: Step code, Name, Badges */}
         <div className="flex items-center gap-2.5 flex-1 min-w-0">
-          <span className={`w-8 h-8 rounded-xl flex items-center justify-center font-mono font-black text-xs shrink-0 shadow-2xs border ${
+          <span className={`min-w-[2.25rem] h-7 px-2 rounded-lg flex items-center justify-center font-mono font-bold text-xs shrink-0 border tabular-nums ${
             step.status === 'Completed'
-              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
               : step.status === 'InProgress'
-              ? 'bg-indigo-600 text-white border-indigo-600'
+              ? 'bg-[var(--erp-accent)] text-white border-[var(--erp-accent)]'
               : isSubStage
-              ? `${subStageTheme?.badgeBg} ${subStageTheme?.badgeBorder}`
-              : 'bg-slate-100 text-slate-700 border-slate-200'
+              ? 'bg-white text-slate-600 border-slate-300'
+              : 'bg-slate-800 text-white border-slate-800'
           }`}>
             {stepCodeStr}
           </span>
 
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h4 className="font-bold text-xs sm:text-sm text-slate-900 group-hover:text-indigo-600 transition-colors truncate">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <span className={`text-[10px] font-semibold shrink-0 ${isSubStage ? 'text-slate-500' : 'text-[var(--erp-accent-text)]'}`}>
+                {isSubStage ? `زیرمرحله سطح ${depth}` : 'مرحله اصلی'}
+              </span>
+              <h4 className={`text-xs sm:text-sm text-slate-900 truncate ${isSubStage ? 'font-semibold' : 'font-bold'}`}>
                 {step.name || step.title}
               </h4>
-
-              {/* Sub-Stage Indicator Badge */}
-              {isSubStage && (
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border flex items-center gap-1.5 shrink-0 shadow-2xs ${subStageTheme?.indicatorBg}`}>
-                  <span className={`w-2 h-2 rounded-full ${subStageTheme?.accentDot} ring-1 ring-white/90`} />
-                  <span>زیرمرحله {subIndex + 1}</span>
-                </span>
-              )}
-
-              {/* Badges */}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5 text-[11px] text-slate-500">
               {step.isOutsourced || step.contractorId ? (
-                <span className="text-[10px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-lg border border-amber-200 flex items-center gap-1 shrink-0">
-                  <Building2 className="w-3 h-3 text-amber-600" />
-                  <span>پیمانکار: {step.contractorName || contractor?.name || 'برون‌سپاری'}</span>
+                <span className="inline-flex items-center gap-1 text-amber-800 font-medium">
+                  <Building2 className="w-3 h-3 text-amber-600 shrink-0" />
+                  <span>{step.contractorName || contractor?.name || 'برون‌سپاری'}</span>
                 </span>
               ) : (
-                <span className="text-[10px] text-slate-500 bg-slate-100 px-2 py-0.5 rounded-lg shrink-0">
-                  اپراتور: {step.lastHandoverOperator || step.assignedOperators?.join(', ') || 'داخلی'}
-                </span>
-              )}
-
-              {step.lastHandoverDate && (
-                <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200 flex items-center gap-1 shrink-0">
-                  <Package className="w-3 h-3 text-emerald-600" />
-                  <span>تحویل مواد: {step.lastHandoverDate}</span>
+                <span className="truncate max-w-[180px]">
+                  {step.lastHandoverOperator || step.assignedOperators?.join('، ') || 'تولید داخلی'}
                 </span>
               )}
 
               {outputItem && (
-                <span className="text-[10px] font-bold text-purple-800 bg-purple-50 px-2 py-0.5 rounded-lg border border-purple-200 flex items-center gap-1 shrink-0">
-                  <Boxes className="w-3 h-3 text-purple-600" />
+                <span className="inline-flex items-center gap-1 text-slate-600 truncate max-w-[180px]">
+                  <Boxes className="w-3 h-3 text-slate-400 shrink-0" />
                   <span>{outputItem.name}</span>
                 </span>
               )}
 
               {stepBomItems.length > 0 && (
-                <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200 font-mono shrink-0">
+                <span className="font-mono text-[10px] text-slate-500 tabular-nums">
                   {stepBomItems.length} قلم BOM
                 </span>
               )}
 
-              {hasSubSteps && !isSubStage && (
-                <span className="text-[10px] font-bold text-slate-700 bg-slate-100/95 px-2 py-0.5 rounded-lg border border-slate-200 flex items-center gap-1.5 shrink-0 shadow-2xs">
-                  <GitBranch className="w-3 h-3 text-indigo-600" />
-                  <span className="flex items-center gap-1">
-                    {step.subSteps?.slice(0, 5).map((_, i) => (
-                      <span 
-                        key={i} 
-                        className={`w-2 h-2 rounded-full ${getSubStageTheme(i, depth + 1).accentDot} ring-1 ring-white`}
-                        title={`زیرمرحله ${i + 1}`}
-                      />
-                    ))}
-                    {(step.subSteps?.length || 0) > 5 && <span className="text-[9px] text-slate-400 font-mono">+</span>}
-                  </span>
+              {hasSubSteps && (
+                <span className="inline-flex items-center gap-1 font-medium text-[var(--erp-accent-text)]">
+                  <GitBranch className="w-3 h-3 shrink-0" />
                   <span>{step.subSteps?.length} زیرمرحله</span>
                 </span>
               )}
-              {hasSubSteps && isSubStage && (
-                <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-200 font-mono shrink-0">
-                  {step.subSteps?.length} زیرمرحله داخلی
+
+              {step.lastHandoverDate && (
+                <span className="text-[10px] text-emerald-700">
+                  تحویل: {step.lastHandoverDate}
                 </span>
               )}
             </div>
           </div>
         </div>
 
-        {/* Left side: Mini Progress Bar, Status badge, quick action buttons, and Chevron */}
-        <div className="flex items-center justify-between md:justify-end gap-2.5 shrink-0 pt-1 md:pt-0 border-t md:border-t-0 border-slate-100" onClick={e => e.stopPropagation()}>
+        {/* Left side: Progress bar, status, quick action buttons, and chevron */}
+        <div className="flex flex-wrap items-center justify-between md:justify-end gap-2 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-slate-100" onClick={e => e.stopPropagation()}>
           {/* Mini Progress Bar */}
-          <div className="hidden sm:flex items-center gap-2 px-2.5 py-1 bg-white/80 rounded-xl border border-slate-200/80 min-w-[130px] shadow-2xs">
+          <div className="flex items-center gap-2 min-w-[116px]">
             <div className="flex-1 space-y-0.5">
-              <div className="flex justify-between text-[10px] font-mono">
-                <span className="text-slate-500 font-bold">{stepCompleted}/{stepTarget}</span>
-                <span className="font-bold text-indigo-700">{stepProgress}%</span>
+              <div className="flex justify-between text-[10px] font-mono tabular-nums">
+                <span className="text-slate-500">{stepCompleted}/{stepTarget}</span>
+                <span className={`font-semibold ${stepProgress === 100 ? 'text-emerald-700' : 'text-slate-700'}`}>{stepProgress}%</span>
               </div>
-              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200/50">
+              <div className="w-full h-1.5 bg-slate-200/80 rounded-full overflow-hidden">
                 <div 
                   className={`h-full rounded-full transition-all duration-300 ${
-                    stepProgress === 100 ? 'bg-emerald-500' : stepProgress > 0 ? 'bg-indigo-600' : 'bg-slate-300'
+                    stepProgress === 100 ? 'bg-emerald-600' : stepProgress > 0 ? 'bg-[var(--erp-accent)]' : 'bg-slate-300'
                   }`} 
                   style={{ width: `${stepProgress}%` }}
                 />
@@ -611,20 +500,20 @@ const LinearStepCard: React.FC<{
             </div>
           </div>
 
-          {/* Status Indicator Pill */}
+          {/* Status Label */}
           {step.status === 'Completed' ? (
-            <span className="flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-100/90 px-2.5 py-1 rounded-xl border border-emerald-200">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-700 px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 whitespace-nowrap">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
               تکمیل شد
             </span>
           ) : step.status === 'InProgress' ? (
-            <span className="flex items-center gap-1 text-[11px] font-bold text-indigo-700 bg-indigo-100/90 px-2.5 py-1 rounded-xl border border-indigo-200">
-              <Clock className="w-3.5 h-3.5 text-indigo-600 animate-spin" />
+            <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--erp-accent-text)] px-2 py-1 rounded-lg bg-[var(--erp-accent-soft)] border border-[var(--erp-accent-border)] whitespace-nowrap">
+              <Clock className="w-3.5 h-3.5 shrink-0" />
               در حال انجام
             </span>
           ) : (
-            <span className="flex items-center gap-1 text-[11px] font-medium text-slate-500 bg-slate-100 px-2.5 py-1 rounded-xl border border-slate-200">
-              <PlayCircle className="w-3.5 h-3.5 text-slate-400" />
+            <span className="flex items-center gap-1 text-[11px] font-medium text-slate-500 px-2 py-1 rounded-lg bg-slate-100 border border-slate-200 whitespace-nowrap">
+              <PlayCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               در انتظار
             </span>
           )}
@@ -695,60 +584,60 @@ const LinearStepCard: React.FC<{
         <div className={`p-4 sm:p-5 ${
           isSubStage ? `${subStageTheme?.cardBg} border-t ${subStageTheme?.cardBorder}` : 'bg-slate-50/80 border-t border-slate-200/90'
         } space-y-4 animate-fadeIn`}>
-          {/* Automated Stage Progress & Handover Banner */}
-          <div className="bg-gradient-to-r from-indigo-900 to-slate-900 text-white p-4 rounded-2xl shadow-sm space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/10 pb-2">
-              <div className="flex items-center gap-2">
-                <TrendingUp className="w-4 h-4 text-emerald-400" />
-                <span className="font-bold text-xs">وضعیت خودکار مرحله و پیشرفت کار</span>
+          {/* Automated Stage Progress & Handover Summary */}
+          <div className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-100 pb-2.5">
+              <div className="flex items-center gap-2 text-slate-800">
+                <TrendingUp className="w-4 h-4 text-[var(--erp-accent)] shrink-0" />
+                <span className="font-semibold text-xs">پایش خودکار پیشرفت و عملیات مرحله</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {onHandoverStep && (
                   <button
                     type="button"
                     onClick={() => onHandoverStep(step, project)}
-                    className="px-3 py-1 bg-indigo-500 hover:bg-indigo-600 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="min-h-[36px] px-3 py-1.5 bg-[var(--erp-accent)] hover:bg-[var(--erp-accent-hover)] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Package className="w-3.5 h-3.5" />
-                    <span>📦 تحویل قطعات و شروع کار</span>
+                    <span>تحویل قطعات و شروع کار</span>
                   </button>
                 )}
                 {onRecordOutput && (
                   <button
                     type="button"
                     onClick={() => onRecordOutput(step, project)}
-                    className="px-3 py-1 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="min-h-[36px] px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Boxes className="w-3.5 h-3.5" />
-                    <span>📥 ثبت دریافت خروجی مرحله</span>
+                    <span>ثبت دریافت خروجی مرحله</span>
                   </button>
                 )}
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center font-mono">
-              <div className="bg-white/10 p-2 rounded-xl">
-                <span className="text-[10px] text-slate-300 block">تیراژ هدف مرحله:</span>
-                <strong className="text-sm font-bold text-white">{stepTarget.toLocaleString('fa-IR')}</strong>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center font-mono tabular-nums">
+              <div className="bg-slate-50 border border-slate-200/80 p-2 rounded-lg">
+                <span className="text-[10px] font-vazir text-slate-500 block">تیراژ هدف</span>
+                <strong className="text-sm font-bold text-slate-900">{stepTarget.toLocaleString('fa-IR')}</strong>
               </div>
-              <div className="bg-white/10 p-2 rounded-xl">
-                <span className="text-[10px] text-emerald-300 block">دریافت/تولید شده:</span>
-                <strong className="text-sm font-bold text-emerald-300">{stepCompleted.toLocaleString('fa-IR')}</strong>
+              <div className="bg-emerald-50/70 border border-emerald-200/80 p-2 rounded-lg">
+                <span className="text-[10px] font-vazir text-emerald-700 block">تولید سالم</span>
+                <strong className="text-sm font-bold text-emerald-800">{stepCompleted.toLocaleString('fa-IR')}</strong>
               </div>
-              <div className="bg-white/10 p-2 rounded-xl">
-                <span className="text-[10px] text-amber-300 block">ضایعات ثبت‌شده:</span>
-                <strong className="text-sm font-bold text-amber-300">{stepScrap.toLocaleString('fa-IR')}</strong>
+              <div className="bg-amber-50/70 border border-amber-200/80 p-2 rounded-lg">
+                <span className="text-[10px] font-vazir text-amber-700 block">ضایعات ثبت‌شده</span>
+                <strong className="text-sm font-bold text-amber-800">{stepScrap.toLocaleString('fa-IR')}</strong>
               </div>
-              <div className="bg-white/10 p-2 rounded-xl">
-                <span className="text-[10px] text-indigo-200 block">درصد پیشرفت مرحله:</span>
-                <strong className="text-sm font-bold text-indigo-300">{stepProgress}٪</strong>
+              <div className="bg-[var(--erp-accent-soft)] border border-[var(--erp-accent-border)] p-2 rounded-lg">
+                <span className="text-[10px] font-vazir text-[var(--erp-accent-text)] block">پیشرفت مرحله</span>
+                <strong className="text-sm font-bold text-[var(--erp-accent-text)]">{stepProgress}٪</strong>
               </div>
             </div>
 
             {step.lastHandoverDate && (
-              <div className="text-[11px] text-indigo-200 bg-white/5 p-2 rounded-xl flex items-center justify-between">
-                <span>آخرین تحویل قطعات: <strong>{step.lastHandoverOperator}</strong> ({step.lastHandoverDate})</span>
-                {step.lastHandoverDocNumber && <span className="font-mono text-slate-400">سند: {step.lastHandoverDocNumber}</span>}
+              <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200/70 px-3 py-2 rounded-lg flex flex-wrap items-center justify-between gap-2">
+                <span>آخرین تحویل قطعات: <strong className="text-slate-900">{step.lastHandoverOperator}</strong> ({step.lastHandoverDate})</span>
+                {step.lastHandoverDocNumber && <span className="font-mono text-slate-500">سند: {step.lastHandoverDocNumber}</span>}
               </div>
             )}
           </div>
@@ -903,34 +792,20 @@ const LinearStepCard: React.FC<{
             </div>
           )}
 
-          {/* SubSteps Rendering */}
+          {/* SubSteps Rendering with Clear Architectural Tree Indentation */}
           {hasSubSteps && (
-            <div className="pt-3 border-t border-slate-200/80 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-800 bg-white/90 p-2.5 rounded-xl border border-slate-200 shadow-2xs">
-                <span className="flex items-center gap-2">
-                  <GitBranch className="w-4 h-4 text-indigo-600" />
-                  <span>زیرمراحل این بخش ({step.subSteps?.length} زیرمرحله با تفکیک رنگی اختصاصی):</span>
+            <div className="pt-3 border-t border-slate-200/80 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 px-1">
+                <span className="flex items-center gap-1.5">
+                  <GitBranch className="w-3.5 h-3.5 text-[var(--erp-accent)]" />
+                  <span>زیرمراحل «{step.name || step.title}» ({step.subSteps?.length} مورد)</span>
                 </span>
-
-                {/* Sub-stages color preview tags */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {step.subSteps?.map((sub, sIdx) => {
-                    const th = getSubStageTheme(sIdx, depth + 1);
-                    return (
-                      <span
-                        key={sub.id || sIdx}
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md border flex items-center gap-1 shadow-2xs ${th.indicatorBg}`}
-                        title={`زیرمرحله ${sIdx + 1}: ${sub.name || sub.title} (${th.name})`}
-                      >
-                        <span className={`w-1.5 h-1.5 rounded-full ${th.accentDot}`} />
-                        <span>{sIdx + 1}. {sub.name ? (sub.name.length > 14 ? sub.name.substring(0, 14) + '...' : sub.name) : `زیرمرحله ${sIdx + 1}`}</span>
-                      </span>
-                    );
-                  })}
-                </div>
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                  تکمیل‌شده: {step.subSteps?.filter(sub => sub.status === 'Completed').length || 0} از {step.subSteps?.length || 0}
+                </span>
               </div>
 
-              <div className="space-y-2.5 pr-1 sm:pr-2 border-r-2 border-dashed border-indigo-200/80 mr-1 sm:mr-2">
+              <div className="space-y-1.5 pr-3 sm:pr-5 mr-2 border-r border-slate-300">
                 {step.subSteps?.map((sub, sIdx) => (
                   <LinearStepCard
                     key={sub.id}
@@ -1104,8 +979,12 @@ export const ProjectsView: React.FC = () => {
   // Initialize source and destination warehouses when BOM Explosion modal opens
   useEffect(() => {
     if (bomExplosionProject) {
-      const defaultSource = warehouses.find(w => w.warehouseType === 'Central' || (w.warehouseType as string) === 'RawMaterials')?.id || warehouses[0]?.id || 'wh-raw';
-      const defaultTarget = warehouses.find(w => w.linkedProjectId === bomExplosionProject.id || w.warehouseType === 'Production')?.id || warehouses[1]?.id || warehouses[0]?.id || 'wh-prod-p101';
+      const defaultSource = warehouses.find(w => w.warehouseType === 'Central' || (w.warehouseType as string) === 'RawMaterials')?.id || warehouses[0]?.id || '';
+      const defaultTarget =
+        warehouses.find(w => w.linkedProjectId === bomExplosionProject.id)?.id ||
+        warehouses.find(w => w.warehouseType === 'Production' && w.id !== defaultSource)?.id ||
+        warehouses.find(w => w.id !== defaultSource)?.id ||
+        warehouses[0]?.id || '';
       setExplosionSourceWhId(defaultSource);
       setExplosionTargetWhId(defaultTarget);
       setExplosionCustomNotes('');
@@ -1142,6 +1021,14 @@ export const ProjectsView: React.FC = () => {
     setProjectToast({ type, message });
     setTimeout(() => setProjectToast(null), 5000);
   };
+
+  // In-app Confirm Dialog state (replaces blocking window.confirm)
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   // Optional BOM catalog persistence flags (false by default to prevent arbitrary BOM registration)
   const [saveToBomCatalog, setSaveToBomCatalog] = useState(false);
@@ -1461,34 +1348,50 @@ export const ProjectsView: React.FC = () => {
     e.preventDefault();
     if (!editingProject) return;
 
-    // Map editStepBoms into the project steps
-    const updatedSteps = (editingProject.steps || []).map((st, idx) => {
-      const stepBomConfig = editStepBoms.find(sb => sb.stepId === st.id || sb.stepNumber === (st.stepNumber || idx + 1));
-      if (stepBomConfig) {
-        const stepItems = (stepBomConfig.items || []).map(it => ({
-          itemId: it.itemId,
-          quantityNeeded: Number(it.quantityNeeded) || 1,
-          unit: it.unit || items.find(i => i.id === it.itemId)?.unit || 'عدد',
-          scrapAllowancePercent: Number(it.scrapAllowancePercent) || 0,
-        })).filter(it => it.itemId);
-        return { ...st, bomItems: stepItems };
-      }
-      return st;
-    });
+    if (!editProjName.trim()) {
+      showProjectToast('لطفاً عنوان پروژه را وارد کنید.', 'error');
+      return;
+    }
+    if (!Number(editProjTargetQty) || Number(editProjTargetQty) <= 0) {
+      showProjectToast('تیراژ هدف پروژه باید بزرگ‌تر از صفر باشد.', 'error');
+      return;
+    }
+
+    // Recursively map editStepBoms into the project steps (including nested subSteps)
+    const mapStepBomRec = (steps: ProjectStep[]): ProjectStep[] => {
+      return steps.map((st, idx) => {
+        const stepBomConfig = editStepBoms.find(sb => sb.stepId === st.id || sb.stepNumber === (st.stepNumber || idx + 1));
+        const nextBomItems = stepBomConfig
+          ? (stepBomConfig.items || []).map(it => ({
+              itemId: it.itemId,
+              quantityNeeded: Math.max(0.0001, Number(it.quantityNeeded) || 1),
+              unit: it.unit || items.find(i => i.id === it.itemId)?.unit || 'عدد',
+              scrapAllowancePercent: Math.max(0, Number(it.scrapAllowancePercent) || 0),
+            })).filter(it => it.itemId)
+          : st.bomItems;
+        return {
+          ...st,
+          bomItems: nextBomItems,
+          subSteps: st.subSteps && st.subSteps.length > 0 ? mapStepBomRec(st.subSteps) : st.subSteps,
+        };
+      });
+    };
+
+    const updatedSteps = mapStepBomRec(editingProject.steps || []);
 
     updateProject(editingProject.id, {
-      name: editProjName,
-      client: editProjClient,
+      name: editProjName.trim(),
+      client: editProjClient.trim(),
       projectManager: editProjManager,
       status: editProjStatus,
       targetQuantity: Number(editProjTargetQty),
-      producedQuantity: Number(editProjProducedQty),
-      progressPercent: Number(editProjProgress),
+      producedQuantity: Math.max(0, Number(editProjProducedQty) || 0),
+      progressPercent: Math.min(100, Math.max(0, Number(editProjProgress) || 0)),
       startDate: editProjStartDate,
       endDate: editProjEndDate,
       description: editProjDescription,
       targetFinishedItemId: editProjTargetItemId,
-      scrapAllowancePercent: Number(editProjScrapPercent) || 0,
+      scrapAllowancePercent: Math.max(0, Number(editProjScrapPercent) || 0),
       steps: updatedSteps,
     });
 
@@ -1540,9 +1443,16 @@ export const ProjectsView: React.FC = () => {
 
   const handleDeleteProject = (projId: string, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    if (confirm('آیا از حذف این پروژه و کلیه مراحل آن اطمینان دارید؟')) {
-      deleteProject(projId);
-    }
+    const targetProj = projects.find(p => p.id === projId);
+    setConfirmAction({
+      title: 'حذف کامل پروژه',
+      message: `آیا از حذف پروژه «${targetProj?.name || ''}» و کلیه مراحل آن اطمینان دارید؟`,
+      confirmLabel: 'حذف پروژه',
+      onConfirm: () => {
+        deleteProject(projId);
+        showProjectToast('پروژه با موفقیت حذف شد.', 'success');
+      }
+    });
   };
 
   const handleOpenEditStep = (step: ProjectStep, projectId: string) => {
@@ -1573,12 +1483,13 @@ export const ProjectsView: React.FC = () => {
       contractorId: editStepIsOutsourced ? editStepContractorId || undefined : undefined,
       contractorName: editStepIsOutsourced ? selectedCont?.name : undefined,
       outsourcingCost: editStepIsOutsourced ? editStepCost : undefined,
+      contractorCost: editStepIsOutsourced ? editStepCost : undefined,
       assignedOperators: editStepIsOutsourced 
         ? [selectedCont?.name || 'پیمانکار برون‌سپاری'] 
         : editStepOperators ? editStepOperators.split(',').map(s => s.trim()) : ['خط مونتاژ داخلی'],
       outputItemId: editStepOutputItemId || undefined,
       outputQuantity: editStepOutputQty || undefined,
-      scrapAllowancePercent: Number(editStepScrapPercent) || 0,
+      scrapAllowancePercent: Math.max(0, Number(editStepScrapPercent) || 0),
       bomItems: editStepBomItems,
     });
 
@@ -1586,10 +1497,15 @@ export const ProjectsView: React.FC = () => {
   };
 
   const handleClearStepBom = (projectId: string, stepId: string) => {
-    if (confirm('آیا از حذف کامل فرمول ساخت و اقلام مصرفی این مرحله اطمینان دارید؟')) {
-      updateProjectStepDetails(projectId, stepId, { bomItems: [] });
-      showProjectToast('فرمول ساخت این مرحله با موفقیت پاکسازی شد.', 'success');
-    }
+    setConfirmAction({
+      title: 'پاکسازی فرمول ساخت مرحله',
+      message: 'آیا از حذف کامل فرمول ساخت و اقلام مصرفی این مرحله اطمینان دارید؟',
+      confirmLabel: 'پاکسازی',
+      onConfirm: () => {
+        updateProjectStepDetails(projectId, stepId, { bomItems: [] });
+        showProjectToast('فرمول ساخت این مرحله با موفقیت پاکسازی شد.', 'success');
+      }
+    });
   };
 
   const handleRemoveSingleBomItem = (projectId: string, stepId: string, itemIdx: number) => {
@@ -1614,51 +1530,60 @@ export const ProjectsView: React.FC = () => {
   const handleClearAllProjectBoms = (projectId: string) => {
     const proj = projects.find(p => p.id === projectId);
     if (!proj) return;
-    if (confirm(`آیا از حذف کامل فرمول ساخت از تمامی مراحل پروژه «${proj.name}» اطمینان دارید؟`)) {
-      const clearRec = (steps: ProjectStep[]): ProjectStep[] => {
-        return steps.map(s => ({
-          ...s,
-          bomItems: [],
-          subSteps: s.subSteps ? clearRec(s.subSteps) : [],
-        }));
-      };
-      updateProject(projectId, { steps: clearRec(proj.steps || []) });
-      showProjectToast('کلیه اقلام فرمول ساخت از تمامی مراحل پروژه حذف گردید.', 'success');
-    }
+    setConfirmAction({
+      title: 'حذف فرمول ساخت کل پروژه',
+      message: `آیا از حذف کامل فرمول ساخت از تمامی مراحل پروژه «${proj.name}» اطمینان دارید؟`,
+      confirmLabel: 'حذف همه',
+      onConfirm: () => {
+        const clearRec = (steps: ProjectStep[]): ProjectStep[] => {
+          return steps.map(s => ({
+            ...s,
+            bomItems: [],
+            subSteps: s.subSteps ? clearRec(s.subSteps) : [],
+          }));
+        };
+        updateProject(projectId, { steps: clearRec(proj.steps || []) });
+        showProjectToast('کلیه اقلام فرمول ساخت از تمامی مراحل پروژه حذف گردید.', 'success');
+      }
+    });
   };
 
   const handleDeleteStep = (stepId: string, projectId: string) => {
-    if (confirm('آیا از حذف این مرحله از ساختار پروژه اطمینان دارید؟')) {
-      deleteProjectStep(projectId, stepId);
-    }
+    setConfirmAction({
+      title: 'حذف مرحله پروژه',
+      message: 'آیا از حذف این مرحله از ساختار پروژه اطمینان دارید؟',
+      confirmLabel: 'حذف مرحله',
+      onConfirm: () => {
+        deleteProjectStep(projectId, stepId);
+        showProjectToast('مرحله با موفقیت حذف شد.', 'success');
+      }
+    });
   };
 
   const handleAddStepRow = () => {
     const newStepId = `step-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`;
-    setCustomSteps(prev => {
-      const nextSteps = [
-        ...prev,
-        {
-          id: newStepId,
-          name: '',
-          operator: 'اپراتور خط',
-          isOutsourced: false,
-          outputItemId: '',
-          scrapAllowancePercent: 0
-        }
-      ];
-      setStepBoms(sPrev => [
-        ...sPrev,
-        {
-          stepId: newStepId,
-          stepNumber: nextSteps.length,
-          stepName: `مرحله ${nextSteps.length}`,
-          outputItemId: '',
-          items: []
-        }
-      ]);
-      return nextSteps;
-    });
+    const nextNumber = customSteps.length + 1;
+    setCustomSteps(prev => [
+      ...prev,
+      {
+        id: newStepId,
+        name: '',
+        operator: 'اپراتور خط',
+        isOutsourced: false,
+        outputItemId: '',
+        scrapAllowancePercent: 0
+      }
+    ]);
+    setStepBoms(sPrev => [
+      ...sPrev,
+      {
+        stepId: newStepId,
+        stepNumber: nextNumber,
+        stepName: `مرحله ${nextNumber}`,
+        outputItemId: '',
+        items: []
+      }
+    ]);
   };
 
   const handleRemoveStepRow = (id: string) => {
@@ -1666,31 +1591,22 @@ export const ProjectsView: React.FC = () => {
       showProjectToast('پروژه باید حداقل دارای ۱ مرحله باشد.', 'error');
       return;
     }
-    setCustomSteps(prev => {
-      const nextSteps = prev.filter(s => s.id !== id);
-      setStepBoms(sPrev => sPrev.filter(s => s.stepId !== id).map((s, idx) => ({ ...s, stepNumber: idx + 1 })));
-      return nextSteps;
-    });
+    setCustomSteps(prev => prev.filter(s => s.id !== id));
+    setStepBoms(sPrev => sPrev.filter(s => s.stepId !== id).map((s, idx) => ({ ...s, stepNumber: idx + 1 })));
   };
 
   const handleUpdateStepRow = (id: string, field: string, value: any) => {
-    setCustomSteps(prev => {
-      const nextSteps = prev.map(s => {
-        if (s.id !== id) return s;
-        return { ...s, [field]: value };
-      });
-      if (field === 'name' || field === 'outputItemId') {
-        setStepBoms(sPrev => sPrev.map(sb => {
-          if (sb.stepId !== id) return sb;
-          return {
-            ...sb,
-            stepName: field === 'name' ? (value || sb.stepName) : sb.stepName,
-            outputItemId: field === 'outputItemId' ? value : sb.outputItemId,
-          };
-        }));
-      }
-      return nextSteps;
-    });
+    setCustomSteps(prev => prev.map(s => (s.id === id ? { ...s, [field]: value } : s)));
+    if (field === 'name' || field === 'outputItemId') {
+      setStepBoms(sPrev => sPrev.map(sb => {
+        if (sb.stepId !== id) return sb;
+        return {
+          ...sb,
+          stepName: field === 'name' ? (value || sb.stepName) : sb.stepName,
+          outputItemId: field === 'outputItemId' ? value : sb.outputItemId,
+        };
+      }));
+    }
   };
 
   const handleMoveStepRow = (index: number, direction: 'up' | 'down') => {
@@ -1746,7 +1662,14 @@ export const ProjectsView: React.FC = () => {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name || !client) return;
+    if (!name.trim() || !client.trim()) {
+      showProjectToast('لطفاً عنوان پروژه و نام کارفرما را وارد کنید.', 'error');
+      return;
+    }
+    if (!Number(targetQuantity) || Number(targetQuantity) <= 0) {
+      showProjectToast('تیراژ هدف پروژه باید بزرگ‌تر از صفر باشد.', 'error');
+      return;
+    }
 
     if (customSteps.length === 0) {
       showProjectToast('لطفا حداقل یک مرحله برای پروژه تعریف کنید.', 'error');
@@ -1870,8 +1793,8 @@ export const ProjectsView: React.FC = () => {
     const result: Map<string, RequiredMaterialItem> = new Map();
     if (!proj) return [];
 
-    const effectiveSourceWh = sourceWhId || explosionSourceWhId || 'wh-raw';
-    const effectiveTargetWh = targetWhId || explosionTargetWhId || 'wh-prod-p101';
+    const effectiveSourceWh = sourceWhId || explosionSourceWhId || warehouses[0]?.id || '';
+    const effectiveTargetWh = targetWhId || explosionTargetWhId || warehouses[1]?.id || warehouses[0]?.id || '';
 
     const getStockInWh = (itemId: string, whId: string) => {
       return (inventory || [])
@@ -1931,7 +1854,7 @@ export const ProjectsView: React.FC = () => {
           const targetItem = (items || []).find(i => i.id === bIt.itemId || i.code === bIt.itemId);
           if (!targetItem) return;
           const scrapRate = bIt.scrapAllowancePercent !== undefined ? bIt.scrapAllowancePercent : stepScrap;
-          const totalQty = Math.ceil((bIt.quantityNeeded || 0) * stepTargetQty * (1 + scrapRate / 100));
+          const totalQty = Math.ceil((bIt.quantityNeeded || 0) * stepTargetQty * (1 + scrapRate / 100) - 1e-9);
           if (totalQty > 0) {
             addOrMergeComponent(
               targetItem, 
@@ -1952,10 +1875,10 @@ export const ProjectsView: React.FC = () => {
           foundStageBOMs = true;
           stageBom.items.forEach(bIt => {
             if (!bIt) return;
-            const targetItem = (items || []).find(i => i.id === bIt.itemId);
+            const targetItem = (items || []).find(i => i.id === bIt.itemId || i.code === bIt.itemId);
             if (!targetItem) return;
             const scrapRate = bIt.scrapAllowancePercent !== undefined ? bIt.scrapAllowancePercent : stepScrap;
-            const totalQty = Math.ceil((bIt.quantityNeeded || 0) * stepTargetQty * (1 + scrapRate / 100));
+            const totalQty = Math.ceil((bIt.quantityNeeded || 0) * stepTargetQty * (1 + scrapRate / 100) - 1e-9);
             if (totalQty > 0) {
               addOrMergeComponent(
                 targetItem,
@@ -2055,7 +1978,12 @@ export const ProjectsView: React.FC = () => {
 
     const srcWh = warehouses.find(w => w.id === sourceWhId) || warehouses[0];
     const tgtWh = warehouses.find(w => w.id === targetWhId) || warehouses[1] || warehouses[0];
-    const docNumber = `TRF-PRJ-${proj.code.replace('PRJ-', '')}-${Math.floor(100 + Math.random() * 900)}`;
+    if (!srcWh || !tgtWh) {
+      showProjectToast('انبار مبدا یا مقصد معتبر یافت نشد.', 'error');
+      return;
+    }
+
+    const docNumber = `TRF-PRJ-${proj.code.replace('PRJ-', '')}-${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 89)}`;
 
     createTransfer({
       docNumber,
@@ -2072,7 +2000,7 @@ export const ProjectsView: React.FC = () => {
     });
 
     // Mark Step 1 (Material Delivery) as InProgress if Pending
-    const firstStep = proj.steps[0];
+    const firstStep = proj.steps?.[0];
     if (firstStep && firstStep.status === 'Pending') {
       updateProjectStep(proj.id, firstStep.id, 'InProgress');
     }
@@ -3742,7 +3670,7 @@ export const ProjectsView: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-5xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
             {/* Modal Header */}
-            <div className="p-4 bg-gradient-to-r from-amber-600 via-amber-500 to-indigo-600 text-white flex items-center justify-between">
+            <div className="p-4 bg-[#1e3a5f] text-white flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 bg-white/20 rounded-xl shadow-xs">
                   <Boxes className="w-5 h-5 text-white" />
@@ -4950,6 +4878,50 @@ export const ProjectsView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* In-app Confirmation Modal (replaces blocking window.confirm) */}
+      {confirmAction && (
+        <div className="fixed inset-0 z-60 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn">
+          <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="p-4 bg-[#1e3a5f] text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-300" />
+                <h3 className="font-bold text-sm">{confirmAction.title}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmAction(null)}
+                className="p-1 text-white/80 hover:text-white hover:bg-white/10 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">{confirmAction.message}</p>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setConfirmAction(null)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = confirmAction.onConfirm;
+                    setConfirmAction(null);
+                    action();
+                  }}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  {confirmAction.confirmLabel || 'تایید'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

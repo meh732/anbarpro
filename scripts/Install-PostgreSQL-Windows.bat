@@ -4,8 +4,9 @@ title AnbarMeh Enterprise - 1-Click PostgreSQL 16 Server Setup (Windows)
 color 0B
 
 echo ===============================================================================
-echo    AnbarMeh Enterprise ERP - PostgreSQL 16 Database Auto-Configurator
-echo    نصب و پیکربندی خودکار دیتابیس سازمانی PostgreSQL روی سرور ویندوز
+echo    AnbarMeh Enterprise ERP - Standalone External PostgreSQL 16 Configurator
+echo    نکته: نسخه سرور آل‌این‌وان انبارمه دارای PostgreSQL 16 آفلاین داخلی است.
+echo    این اسکریپت فقط برای نصب/اتصال PostgreSQL مستقل و جداگانه استفاده می‌شود.
 echo ===============================================================================
 echo.
 
@@ -96,16 +97,20 @@ if %errorlevel% NEQ 0 (
 "%PGBIN%\psql.exe" -U postgres -h 127.0.0.1 -p 5432 -d anbarmeh_erp -c "GRANT ALL PRIVILEGES ON DATABASE anbarmeh_erp TO anbarmeh_user; GRANT ALL ON SCHEMA public TO anbarmeh_user;"
 set "PGPASSWORD="
 
-:: 4. Write data\postgres_config.json safely in both local project data & AppData (Electron)
+:: 4. Write data\postgres_config.json safely in authoritative ProgramData data dir & local project data
 echo.
 echo [4/4] در حال ثبت تنظیمات اتصال امن برای سرور مرکزی انبارمه...
 set "ROOT_DIR=%~dp0.."
-set "APPDATA_DIR=%APPDATA%\AnbarMeh Enterprise\data"
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$cfg = @{ enabled = $true; host = '127.0.0.1'; port = 5432; database = 'anbarmeh_erp'; user = 'anbarmeh_user'; password = $env:AM_USER_PASS; ssl = $false } | ConvertTo-Json -Depth 3;" ^
-  "$dirs = @('%ROOT_DIR%\data', '%APPDATA_DIR%');" ^
-  "foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null; Set-Content -Path (Join-Path $d 'postgres_config.json') -Value $cfg -Encoding UTF8 }"
+  "$utf8NoBom = [System.Text.UTF8Encoding]::new($false);" ^
+  "$pd = Join-Path $env:ProgramData 'AnbarMeh Enterprise Server';" ^
+  "$ptr = Join-Path $pd 'data_path.txt';" ^
+  "$mainData = Join-Path $pd 'data';" ^
+  "if (Test-Path $ptr) { $t = ([System.IO.File]::ReadAllText($ptr)).Trim([char]0xFEFF).Trim(); if ($t) { $mainData = $t } };" ^
+  "$cfg = @{ enabled = $true; host = '127.0.0.1'; port = 5432; database = 'anbarmeh_erp'; user = 'anbarmeh_user'; password = $env:AM_USER_PASS; ssl = $false; managedByEmbeddedServer = $false } | ConvertTo-Json -Depth 3;" ^
+  "$dirs = @($mainData, (Join-Path '%ROOT_DIR%' 'data'));" ^
+  "foreach ($d in $dirs) { New-Item -ItemType Directory -Force -Path $d | Out-Null; [System.IO.File]::WriteAllText((Join-Path $d 'postgres_config.json'), $cfg, $utf8NoBom) }"
 
 set "AM_USER_PASS="
 set "PG_SUPER_PASS="

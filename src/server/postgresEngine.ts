@@ -5,6 +5,7 @@ import { spawn } from 'child_process';
 import pg from 'pg';
 import { resolveCentralDataDir } from './dataDirResolver.ts';
 import type { ServerDatabaseState } from './serverStore.ts';
+import { toEnglishDigits } from '../utils/security.ts';
 
 const { Pool } = pg;
 
@@ -556,8 +557,9 @@ function resolvePgDumpExecutable(): string | null {
   candidateBins.push(path.join(execDir, 'resources', 'pgsql', 'bin'));
   candidateBins.push(path.join(execDir, 'pgsql', 'bin'));
   candidateBins.push(path.resolve(process.cwd(), 'vendor', 'pgsql', 'bin'));
-  candidateBins.push(path.resolve(__dirname, '..', 'vendor', 'pgsql', 'bin'));
-  candidateBins.push(path.resolve(__dirname, '..', '..', 'vendor', 'pgsql', 'bin'));
+  const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
+  candidateBins.push(path.resolve(baseDir, '..', 'vendor', 'pgsql', 'bin'));
+  candidateBins.push(path.resolve(baseDir, '..', '..', 'vendor', 'pgsql', 'bin'));
 
   if (isWin) {
     for (const ver of ['17', '16', '15', '14']) {
@@ -1103,14 +1105,18 @@ class EnterprisePostgresManager {
     const sslConfig = cfg.ssl
       ? { rejectUnauthorized: process.env.PG_SSL_ALLOW_SELF_SIGNED !== 'true' }
       : undefined;
+    // Optimal pool sizing for ~100 concurrent active users (supports PgBouncer transaction pooling via PG_POOL_MAX)
+    const poolMax = Math.min(80, Math.max(20, Number(process.env.PG_POOL_MAX) || 50));
 
     const poolConfig: pg.PoolConfig = cfg.connectionString
       ? {
           connectionString: cfg.connectionString,
-          max: 40,
+          max: poolMax,
           idleTimeoutMillis: 30000,
-          connectionTimeoutMillis: 5000,
-          statement_timeout: 30000,
+          connectionTimeoutMillis: 8000,
+          statement_timeout: 25000,
+          keepAlive: true,
+          allowExitOnIdle: false,
           ssl: sslConfig,
         }
       : {
@@ -1119,14 +1125,20 @@ class EnterprisePostgresManager {
           database: cfg.database,
           user: cfg.user,
           password: cfg.password,
-          max: 40,
+          max: poolMax,
           idleTimeoutMillis: 30000,
-          connectionTimeoutMillis: 5000,
-          statement_timeout: 30000,
+          connectionTimeoutMillis: 8000,
+          statement_timeout: 25000,
+          keepAlive: true,
+          allowExitOnIdle: false,
           ssl: sslConfig,
         };
 
     const p = new Pool(poolConfig);
+    p.on('connect', (poolClient) => {
+      // Prevent abandoned transactions from holding row locks under heavy concurrency
+      poolClient.query(`SET idle_in_transaction_session_timeout = '15s'`).catch(() => {});
+    });
     p.on('error', (err) => {
       this.lastError = err?.message || 'Idle pool connection error';
       console.error('[PostgresEngine] Idle pool error:', this.lastError);
@@ -1199,14 +1211,6 @@ class EnterprisePostgresManager {
   }
 
   private async ensureSchema(client: pg.PoolClient): Promise<void> {
-    const existingRes = await client.query(
-      `SELECT count(*)::int AS cnt FROM information_schema.tables WHERE table_schema = ANY(current_schemas(false)) AND table_name LIKE 'am_%'`
-    );
-    const existingCount = Number(existingRes.rows[0]?.cnt || 0);
-    if (existingCount >= ENTITY_TABLE_DEFINITIONS.length + 1) {
-      return;
-    }
-
     const privRes = await client.query(
       `SELECT has_schema_privilege(current_user, 'public', 'CREATE') AS pub_create,
               has_database_privilege(current_user, current_database(), 'CREATE') AS db_create`
@@ -1220,6 +1224,12 @@ class EnterprisePostgresManager {
         await client.query(`SET search_path TO anbarmeh, public`);
         this.activeSchema = 'anbarmeh';
       } else {
+        const existingRes = await client.query(
+          `SELECT count(*)::int AS cnt FROM information_schema.tables WHERE table_schema = ANY(current_schemas(false)) AND table_name LIKE 'am_%'`
+        );
+        if (Number(existingRes.rows[0]?.cnt || 0) >= ENTITY_TABLE_DEFINITIONS.length + 1) {
+          return;
+        }
         const permErr: any = new Error('permission denied for schema public');
         permErr.code = '42501';
         throw permErr;
@@ -1242,6 +1252,33 @@ class EnterprisePostgresManager {
       );
     `);
 
+    // Atomic deadlock-free document/voucher numbering table (eliminates MAX(number)+1 concurrency races)
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS am_doc_sequences (
+        seq_key TEXT PRIMARY KEY,
+        last_val BIGINT NOT NULL DEFAULT 0,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+
+    // Pre-aggregated monthly stock movement summary table (fast managerial & running balance reports without full scans)
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS am_inventory_monthly_summary (
+        period_ym TEXT NOT NULL,
+        warehouse_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        in_qty DOUBLE PRECISION NOT NULL DEFAULT 0,
+        out_qty DOUBLE PRECISION NOT NULL DEFAULT 0,
+        in_value DOUBLE PRECISION NOT NULL DEFAULT 0,
+        out_value DOUBLE PRECISION NOT NULL DEFAULT 0,
+        doc_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMPTZ DEFAULT NOW(),
+        PRIMARY KEY (period_ym, warehouse_id, item_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_am_inv_monthly_period_wh ON am_inventory_monthly_summary(period_ym DESC, warehouse_id);
+      CREATE INDEX IF NOT EXISTS idx_am_inv_monthly_item_period ON am_inventory_monthly_summary(item_id, period_ym DESC);
+    `);
+
     for (const def of ENTITY_TABLE_DEFINITIONS) {
       if (!ALLOWED_TABLES.has(def.tableName)) continue;
       await client.query(`
@@ -1259,7 +1296,43 @@ class EnterprisePostgresManager {
         CREATE INDEX IF NOT EXISTS idx_${def.tableName}_code ON ${def.tableName}(code);
         CREATE INDEX IF NOT EXISTS idx_${def.tableName}_ref ON ${def.tableName}(ref_id);
         CREATE INDEX IF NOT EXISTS idx_${def.tableName}_status ON ${def.tableName}(status);
+        CREATE INDEX IF NOT EXISTS idx_${def.tableName}_status_date ON ${def.tableName}(status, date_val DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_${def.tableName}_ref_date ON ${def.tableName}(ref_id, date_val DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_${def.tableName}_date_id ON ${def.tableName}(date_val DESC, id DESC);
       `);
+    }
+
+    // Specialized sub-millisecond barcode, code, and serial lookup indexes for high-volume SKUs & scans
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_am_items_barcode_norm
+        ON am_items (LOWER(BTRIM(COALESCE(payload->>'barcode', code))));
+      CREATE INDEX IF NOT EXISTS idx_am_items_code_norm
+        ON am_items (LOWER(BTRIM(code)));
+      CREATE INDEX IF NOT EXISTS idx_am_items_payload_gin
+        ON am_items USING GIN (payload jsonb_path_ops);
+      CREATE INDEX IF NOT EXISTS idx_am_inventory_ref_code
+        ON am_inventory (ref_id, code);
+      CREATE INDEX IF NOT EXISTS idx_am_traceability_serial_norm
+        ON am_traceability_events (LOWER(BTRIM(COALESCE(payload->>'serialNumber', payload->>'batchCode', code))));
+    `);
+
+    // Optional pg_trgm GIN indexes for fast ILIKE '%...%' substring search across millions of SKUs & labels
+    try {
+      await client.query(`CREATE EXTENSION IF NOT EXISTS pg_trgm;`);
+      await client.query(`
+        CREATE INDEX IF NOT EXISTS idx_am_items_code_trgm
+          ON am_items USING GIN (code gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_am_items_title_trgm
+          ON am_items USING GIN (title gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_am_items_barcode_trgm
+          ON am_items USING GIN ((COALESCE(payload->>'barcode', '')) gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_am_traceability_code_trgm
+          ON am_traceability_events USING GIN (code gin_trgm_ops);
+        CREATE INDEX IF NOT EXISTS idx_am_traceability_serial_trgm
+          ON am_traceability_events USING GIN ((COALESCE(payload->>'serialNumber', payload->>'batchCode', '')) gin_trgm_ops);
+      `);
+    } catch {
+      // Gracefully continue when database role lacks CREATE EXTENSION privilege
     }
   }
 
@@ -1612,6 +1685,15 @@ class EnterprisePostgresManager {
         this.syncedRowHashes.set(def.tableName, nextMap);
       }
 
+      const shouldRefreshSummary =
+        !changedKeys ||
+        changedKeys.length === 0 ||
+        changedKeys.includes('stockInDocs') ||
+        changedKeys.includes('stockOutDocs');
+      if (shouldRefreshSummary) {
+        await this.refreshMonthlySummaryTx(client, state);
+      }
+
       await client.query('COMMIT');
       this.lastSyncedAt = new Date().toLocaleString('fa-IR');
       this.lastError = null;
@@ -1786,6 +1868,366 @@ class EnterprisePostgresManager {
 
   public isActive(): boolean {
     return this.isConnected && this.pool !== null;
+  }
+
+  private extractPeriodYm(rawDate: unknown): string {
+    const str = String(rawDate || '').trim();
+    const m = str.match(/(\d{4})[-/](\d{1,2})/);
+    if (m) {
+      return `${m[1]}-${m[2].padStart(2, '0')}`;
+    }
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  /**
+   * Recomputes pre-aggregated monthly inventory movement summary inside the active ACID transaction.
+   * Keeps managerial reports & monthly running balance rollups O(1) without scanning years of document rows.
+   */
+  private async refreshMonthlySummaryTx(client: pg.PoolClient, state: ServerDatabaseState): Promise<void> {
+    const agg = new Map<string, {
+      periodYm: string;
+      warehouseId: string;
+      itemId: string;
+      inQty: number;
+      outQty: number;
+      inValue: number;
+      outValue: number;
+      docCount: number;
+    }>();
+
+    const itemPriceById = new Map<string, number>();
+    for (const it of state.items || []) {
+      const p = Number((it as any)?.unitPrice ?? (it as any)?.price ?? 0) || 0;
+      if (it?.id) itemPriceById.set(String(it.id), p);
+    }
+
+    const addBucket = (
+      periodYm: string,
+      warehouseId: string,
+      itemId: string,
+      dir: 'in' | 'out',
+      qty: number,
+      unitPrice: number
+    ) => {
+      if (!warehouseId || !itemId || !Number.isFinite(qty) || qty === 0) return;
+      const key = `${periodYm}__${warehouseId}__${itemId}`;
+      let b = agg.get(key);
+      if (!b) {
+        b = { periodYm, warehouseId, itemId, inQty: 0, outQty: 0, inValue: 0, outValue: 0, docCount: 0 };
+        agg.set(key, b);
+      }
+      const val = qty * (Number.isFinite(unitPrice) && unitPrice > 0 ? unitPrice : itemPriceById.get(itemId) || 0);
+      if (dir === 'in') {
+        b.inQty += qty;
+        b.inValue += val;
+      } else {
+        b.outQty += qty;
+        b.outValue += val;
+      }
+      b.docCount += 1;
+    };
+
+    for (const doc of state.stockInDocs || []) {
+      if ((doc as any)?.status === 'Draft') continue;
+      const ym = this.extractPeriodYm(doc?.date);
+      const whId = String(doc?.warehouseId || '');
+      for (const line of doc?.items || []) {
+        addBucket(ym, whId, String(line?.itemId || ''), 'in', Number(line?.quantity || 0), Number(line?.unitPrice || 0));
+      }
+    }
+
+    for (const doc of state.stockOutDocs || []) {
+      if ((doc as any)?.status === 'Draft') continue;
+      const ym = this.extractPeriodYm(doc?.date);
+      const whId = String(doc?.warehouseId || '');
+      for (const line of doc?.items || []) {
+        addBucket(ym, whId, String(line?.itemId || ''), 'out', Number(line?.quantity || 0), Number(line?.unitPrice || 0));
+      }
+    }
+
+    await client.query('DELETE FROM am_inventory_monthly_summary');
+    const rows = Array.from(agg.values());
+    const CHUNK = 300;
+    for (let start = 0; start < rows.length; start += CHUNK) {
+      const slice = rows.slice(start, start + CHUNK);
+      await client.query(
+        `INSERT INTO am_inventory_monthly_summary
+           (period_ym, warehouse_id, item_id, in_qty, out_qty, in_value, out_value, doc_count, updated_at)
+         SELECT u.period_ym, u.warehouse_id, u.item_id, u.in_qty, u.out_qty, u.in_value, u.out_value, u.doc_count, NOW()
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::double precision[], $5::double precision[], $6::double precision[], $7::double precision[], $8::int[])
+           AS u(period_ym, warehouse_id, item_id, in_qty, out_qty, in_value, out_value, doc_count)`,
+        [
+          slice.map((r) => r.periodYm),
+          slice.map((r) => r.warehouseId),
+          slice.map((r) => r.itemId),
+          slice.map((r) => r.inQty),
+          slice.map((r) => r.outQty),
+          slice.map((r) => r.inValue),
+          slice.map((r) => r.outValue),
+          slice.map((r) => r.docCount),
+        ]
+      );
+    }
+  }
+
+  /**
+   * Atomic, deadlock-free sequence generator for concurrent document/voucher numbering.
+   * Uses a single PostgreSQL upsert returning last_val — safe for 100+ simultaneous writers.
+   */
+  public async nextSequenceNumber(seqKey: string, minFloor: number = 0): Promise<number | null> {
+    if (!this.isActive() || !this.pool) return null;
+    const cleanKey = String(seqKey || '').trim().toLowerCase().replace(/[^a-z0-9:_-]/g, '').slice(0, 64);
+    if (!cleanKey) return null;
+    const floor = Math.max(0, Math.floor(Number(minFloor) || 0));
+    const res = await this.pool.query(
+      `INSERT INTO am_doc_sequences (seq_key, last_val, updated_at)
+       VALUES ($1, $2 + 1, NOW())
+       ON CONFLICT (seq_key) DO UPDATE
+       SET last_val = GREATEST(am_doc_sequences.last_val, $2) + 1,
+           updated_at = NOW()
+       RETURNING last_val`,
+      [cleanKey, floor]
+    );
+    return Number(res.rows[0]?.last_val || floor + 1);
+  }
+
+  /**
+   * High-speed indexed barcode/code lookup directly in PostgreSQL (UNION ALL avoids OR BitmapScan overhead at 1M+ rows).
+   */
+  public async lookupItemByBarcode(rawCode: string): Promise<any | null> {
+    if (!this.isActive() || !this.pool) return null;
+    const norm = toEnglishDigits(String(rawCode || '')).trim().toLowerCase();
+    if (!norm) return null;
+    const res = await this.pool.query(
+      `(SELECT payload FROM am_items
+         WHERE LOWER(BTRIM(COALESCE(payload->>'barcode', code))) = $1
+         LIMIT 1)
+       UNION ALL
+       (SELECT payload FROM am_items
+         WHERE LOWER(BTRIM(code)) = $1
+         LIMIT 1)
+       LIMIT 1`,
+      [norm]
+    );
+    if (res.rows.length === 0) return null;
+    const p = res.rows[0].payload;
+    return typeof p === 'string' ? JSON.parse(p) : p;
+  }
+
+  /**
+   * Strict server-side paginated query (max 50 rows/page) with parameterized filtering,
+   * optional O(1) keyset cursor pagination, safe allowlisted sorting, and fast catalog count estimates.
+   */
+  public async queryEntityPage(params: {
+    stateKey: keyof ServerDatabaseState;
+    limit?: number;
+    offset?: number;
+    cursorDate?: string;
+    cursorId?: string;
+    search?: string;
+    status?: string;
+    refId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    sortBy?: 'date_val' | 'code' | 'title' | 'numeric_val' | 'updated_at';
+    sortDir?: 'ASC' | 'DESC';
+  }): Promise<{ rows: any[]; total: number; limit: number; offset: number; nextCursor?: { cursorDate: string | null; cursorId: string } | null } | null> {
+    if (!this.isActive() || !this.pool) return null;
+    const def = ENTITY_TABLE_DEFINITIONS.find((d) => d.stateKey === params.stateKey);
+    if (!def || !ALLOWED_TABLES.has(def.tableName)) return null;
+
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(params.limit) || 25)));
+    const offset = Math.max(0, Math.floor(Number(params.offset) || 0));
+
+    const SORT_COLUMN_MAP: Record<string, string> = {
+      date_val: 'date_val',
+      code: 'code',
+      title: 'title',
+      numeric_val: 'numeric_val',
+      updated_at: 'updated_at',
+    };
+    const sortCol = SORT_COLUMN_MAP[String(params.sortBy || 'date_val')] || 'date_val';
+    const sortDir = String(params.sortDir || 'DESC').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+
+    const whereClauses: string[] = [];
+    const values: any[] = [];
+
+    if (params.status && params.status.trim()) {
+      values.push(params.status.trim());
+      whereClauses.push(`status = $${values.length}`);
+    }
+    if (params.refId && params.refId.trim()) {
+      values.push(params.refId.trim());
+      whereClauses.push(`ref_id = $${values.length}`);
+    }
+    if (params.dateFrom && params.dateFrom.trim()) {
+      values.push(params.dateFrom.trim());
+      whereClauses.push(`date_val >= $${values.length}`);
+    }
+    if (params.dateTo && params.dateTo.trim()) {
+      values.push(params.dateTo.trim());
+      whereClauses.push(`date_val <= $${values.length}`);
+    }
+    if (params.search && params.search.trim()) {
+      const normalizedSearch = toEnglishDigits(params.search.trim());
+      const pattern = `%${normalizedSearch}%`;
+      values.push(pattern);
+      const idx = values.length;
+      whereClauses.push(
+        `(code ILIKE $${idx} OR title ILIKE $${idx} OR ref_id ILIKE $${idx} OR COALESCE(payload->>'barcode', '') ILIKE $${idx})`
+      );
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    let total = 0;
+    if (whereClauses.length === 0) {
+      // Avoid full-table COUNT(*) scan on millions of rows by checking pg_class estimate first
+      const estRes = await this.pool.query(
+        `SELECT GREATEST(0, reltuples)::bigint AS est
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relname = $1 AND n.nspname = $2
+         LIMIT 1`,
+        [def.tableName, this.activeSchema || 'public']
+      );
+      const est = Number(estRes.rows[0]?.est || 0);
+      if (est > 50000) {
+        total = est;
+      } else {
+        const countRes = await this.pool.query(`SELECT COUNT(*)::int AS total FROM ${def.tableName}`);
+        total = Number(countRes.rows[0]?.total || 0);
+      }
+    } else {
+      const countRes = await this.pool.query(
+        `SELECT COUNT(*)::int AS total FROM ${def.tableName} ${whereSql}`,
+        values
+      );
+      total = Number(countRes.rows[0]?.total || 0);
+    }
+
+    const useCursor = Boolean(params.cursorDate !== undefined && params.cursorId && sortCol === 'date_val');
+    const dataClauses = [...whereClauses];
+    const dataValues = [...values];
+    let dataRes;
+    if (useCursor) {
+      const cmp = sortDir === 'DESC' ? '<' : '>';
+      dataValues.push(String(params.cursorDate || ''), String(params.cursorId || ''), limit);
+      const pDate = dataValues.length - 2;
+      const pId = dataValues.length - 1;
+      const pLim = dataValues.length;
+      dataClauses.push(`(date_val, id) ${cmp} ($${pDate}, $${pId})`);
+      const dataWhereSql = `WHERE ${dataClauses.join(' AND ')}`;
+      dataRes = await this.pool.query(
+        `SELECT id, code, title, status, ref_id, date_val, numeric_val, payload
+         FROM ${def.tableName}
+         ${dataWhereSql}
+         ORDER BY ${sortCol} ${sortDir}, id ${sortDir}
+         LIMIT $${pLim}`,
+        dataValues
+      );
+    } else {
+      dataValues.push(limit, offset);
+      dataRes = await this.pool.query(
+        `SELECT id, code, title, status, ref_id, date_val, numeric_val, payload
+         FROM ${def.tableName}
+         ${whereSql}
+         ORDER BY ${sortCol} ${sortDir}, id ${sortDir}
+         LIMIT $${dataValues.length - 1} OFFSET $${dataValues.length}`,
+        dataValues
+      );
+    }
+
+    const rows = dataRes.rows.map((r) => {
+      const payload = typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
+      return {
+        id: r.id,
+        code: r.code,
+        title: r.title,
+        status: r.status,
+        refId: r.ref_id,
+        dateVal: r.date_val,
+        numericVal: Number(r.numeric_val || 0),
+        payload,
+      };
+    });
+
+    const last = rows[rows.length - 1];
+    return {
+      rows,
+      total,
+      limit,
+      offset,
+      nextCursor: last && rows.length === limit ? { cursorDate: last.dateVal, cursorId: last.id } : null,
+    };
+  }
+
+  /**
+   * On-demand full record detail fetch by ID (separates list summary views from detail payload views).
+   */
+  public async getEntityDetailById(stateKey: keyof ServerDatabaseState, id: string): Promise<any | null> {
+    if (!this.isActive() || !this.pool) return null;
+    const def = ENTITY_TABLE_DEFINITIONS.find((d) => d.stateKey === stateKey);
+    if (!def || !ALLOWED_TABLES.has(def.tableName)) return null;
+    const res = await this.pool.query(`SELECT payload FROM ${def.tableName} WHERE id = $1 LIMIT 1`, [String(id || '')]);
+    if (res.rows.length === 0) return null;
+    const p = res.rows[0].payload;
+    return typeof p === 'string' ? JSON.parse(p) : p;
+  }
+
+  /**
+   * Reads pre-aggregated monthly inventory summaries directly from PostgreSQL without scanning historical docs.
+   */
+  public async getMonthlyInventorySummary(filters?: {
+    periodYm?: string;
+    warehouseId?: string;
+    itemId?: string;
+  }): Promise<Array<{
+    periodYm: string;
+    warehouseId: string;
+    itemId: string;
+    inQty: number;
+    outQty: number;
+    netQty: number;
+    inValue: number;
+    outValue: number;
+    docCount: number;
+  }> | null> {
+    if (!this.isActive() || !this.pool) return null;
+    const where: string[] = [];
+    const params: any[] = [];
+    if (filters?.periodYm) {
+      params.push(filters.periodYm);
+      where.push(`period_ym = $${params.length}`);
+    }
+    if (filters?.warehouseId) {
+      params.push(filters.warehouseId);
+      where.push(`warehouse_id = $${params.length}`);
+    }
+    if (filters?.itemId) {
+      params.push(filters.itemId);
+      where.push(`item_id = $${params.length}`);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const res = await this.pool.query(
+      `SELECT period_ym, warehouse_id, item_id, in_qty, out_qty, in_value, out_value, doc_count
+       FROM am_inventory_monthly_summary
+       ${whereSql}
+       ORDER BY period_ym DESC, warehouse_id ASC, item_id ASC
+       LIMIT 2000`,
+      params
+    );
+    return res.rows.map((r) => ({
+      periodYm: String(r.period_ym),
+      warehouseId: String(r.warehouse_id),
+      itemId: String(r.item_id),
+      inQty: Number(r.in_qty || 0),
+      outQty: Number(r.out_qty || 0),
+      netQty: Number(r.in_qty || 0) - Number(r.out_qty || 0),
+      inValue: Number(r.in_value || 0),
+      outValue: Number(r.out_value || 0),
+      docCount: Number(r.doc_count || 0),
+    }));
   }
 
   public async flushAndDumpPostgresSqlAsync(

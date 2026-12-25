@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, ipcMain, session, Notification, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -407,6 +407,11 @@ async function ensureEmbeddedPostgresReady(dataDir) {
   }
 
   const ext = process.platform === 'win32' ? '.exe' : '';
+  const requiredExes = ['postgres', 'initdb', 'pg_ctl', 'psql', 'pg_dump'];
+  const missing = requiredExes
+    .map((name) => `${name}${ext}`)
+    .filter((file) => !fs.existsSync(path.join(pgBin, file)));
+
   const initdbExe = path.join(pgBin, `initdb${ext}`);
   const pgCtlExe = path.join(pgBin, `pg_ctl${ext}`);
   const psqlExe = path.join(pgBin, `psql${ext}`);
@@ -417,6 +422,14 @@ async function ensureEmbeddedPostgresReady(dataDir) {
 
   embeddedPgBinDir = pgBin;
   embeddedPgDataDir = pgDataDir;
+
+  if (missing.length > 0) {
+    appendGuiLog(
+      'ERR',
+      `Embedded PostgreSQL 16 bundle in "${pgBin}" is INCOMPLETE! Missing: ${missing.join(', ')}. Rebuild Server Setup installer with full vendor/pgsql binaries.`
+    );
+    return false;
+  }
 
   let existingCfg = null;
   if (fs.existsSync(pgConfigFile)) {
@@ -951,6 +964,7 @@ async function startCentralServer(dataDir, forceRestart = false) {
     UV_THREADPOOL_SIZE: uvPoolSize,
     PORT: String(activePort),
     DATA_DIR: dataDir,
+    ...(app.isPackaged ? { ANBARMEH_INSTALL_DIR: path.dirname(process.execPath) } : {}),
     ...(embeddedPgBinDir ? { ANBARMEH_PG_BIN_DIR: embeddedPgBinDir } : {}),
   };
   delete childEnv.NODE_OPTIONS;
@@ -1375,7 +1389,7 @@ function assertTrustedServerIpcSender(event) {
       throw new Error('Unauthorized IPC protocol');
     }
     const host = parsed.hostname.toLowerCase();
-    if (host !== '127.0.0.1' && host !== 'localhost') {
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
       throw new Error('Unauthorized IPC host');
     }
     const dataDir = activeDataDir || resolveAppDataDir();
@@ -1510,9 +1524,163 @@ ipcMain.handle('server:launch-installer-upgrade', async (event, rawInstallerPath
   }
 });
 
+const ALLOWED_SERVER_PERMISSIONS = new Set([
+  'notifications',
+  'media',
+  'audioCapture',
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fullscreen',
+]);
+
+function isTrustedServerOrigin(rawUrl) {
+  try {
+    if (!rawUrl || rawUrl === 'null') return false;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost') return false;
+    const dataDir = activeDataDir || resolveAppDataDir();
+    const configured = String(resolveConfiguredPort(dataDir));
+    const current = String(activePort || configured);
+    const port = String(parsed.port || '80');
+    return port === current || port === configured;
+  } catch {
+    return false;
+  }
+}
+
+function configureServerSessionPermissions() {
+  try {
+    const sess = session.defaultSession;
+    if (!sess) return;
+    sess.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const candidateOrigin = details?.requestingUrl || webContents?.getURL?.() || '';
+      const allowed = ALLOWED_SERVER_PERMISSIONS.has(permission) && isTrustedServerOrigin(candidateOrigin);
+      callback(allowed);
+    });
+    sess.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+      const candidateOrigin = requestingOrigin || webContents?.getURL?.() || '';
+      return ALLOWED_SERVER_PERMISSIONS.has(permission) && isTrustedServerOrigin(candidateOrigin);
+    });
+  } catch (err) {
+    appendGuiLog('ERR', `Failed to configure server session permissions: ${err?.message || err}`);
+  }
+}
+
+ipcMain.handle('desktop:get-app-version', (event) => {
+  assertTrustedServerIpcSender(event);
+  return app.getVersion();
+});
+
+ipcMain.handle('desktop:show-notification', (event, payload) => {
+  assertTrustedServerIpcSender(event);
+  try {
+    if (!Notification.isSupported()) {
+      return { success: false, unsupported: true };
+    }
+    const title = String(payload?.title || 'AnbarMeh Enterprise Server').slice(0, 140);
+    const body = String(payload?.body || '').slice(0, 400);
+    const linkTab = typeof payload?.linkTab === 'string' ? payload.linkTab.slice(0, 64) : undefined;
+    const metadata = payload?.metadata && typeof payload.metadata === 'object' ? payload.metadata : undefined;
+
+    const notif = new Notification({
+      title,
+      body,
+      icon: getAppIconPath(),
+      silent: true,
+    });
+
+    notif.on('click', () => {
+      revealMainWindow();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('desktop:notification-clicked', { linkTab, metadata });
+      }
+    });
+
+    notif.show();
+    return { success: true };
+  } catch (err) {
+    return { success: false, message: err?.message || 'Notification failed' };
+  }
+});
+
+function getSavedCredentialsFilePath() {
+  const userDataDir = app.getPath('userData');
+  fs.mkdirSync(userDataDir, { recursive: true });
+  return path.join(userDataDir, 'saved_credentials.enc');
+}
+
+ipcMain.handle('desktop:get-saved-credentials', (event) => {
+  assertTrustedServerIpcSender(event);
+  try {
+    if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+      return { supported: false, saved: false };
+    }
+    const filePath = getSavedCredentialsFilePath();
+    if (!fs.existsSync(filePath)) {
+      return { supported: true, saved: false };
+    }
+    const encrypted = fs.readFileSync(filePath);
+    if (!encrypted || encrypted.length === 0) {
+      return { supported: true, saved: false };
+    }
+    const raw = safeStorage.decryptString(encrypted);
+    const parsed = JSON.parse(raw);
+    const username = typeof parsed?.username === 'string' ? parsed.username.trim().slice(0, 120) : '';
+    const password = typeof parsed?.password === 'string' ? parsed.password.slice(0, 256) : '';
+    if (!username) {
+      return { supported: true, saved: false };
+    }
+    return { supported: true, saved: true, username, password };
+  } catch {
+    return { supported: true, saved: false };
+  }
+});
+
+ipcMain.handle('desktop:save-credentials', (event, payload) => {
+  assertTrustedServerIpcSender(event);
+  try {
+    if (!safeStorage || !safeStorage.isEncryptionAvailable()) {
+      return { success: false, unsupported: true };
+    }
+    const username = typeof payload?.username === 'string' ? payload.username.trim().slice(0, 120) : '';
+    const password = typeof payload?.password === 'string' ? payload.password.slice(0, 256) : '';
+    if (!username || !password) {
+      return { success: false, message: 'نام کاربری و رمز عبور معتبر نیست.' };
+    }
+    const encrypted = safeStorage.encryptString(JSON.stringify({ username, password }));
+    const filePath = getSavedCredentialsFilePath();
+    fs.writeFileSync(filePath, encrypted, { mode: 0o600 });
+    return { success: true };
+  } catch {
+    return { success: false, message: 'خطا در ذخیره‌سازی امن اطلاعات ورود.' };
+  }
+});
+
+ipcMain.handle('desktop:clear-credentials', (event) => {
+  assertTrustedServerIpcSender(event);
+  try {
+    const filePath = getSavedCredentialsFilePath();
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    return { success: true };
+  } catch {
+    return { success: false };
+  }
+});
+
 if (gotTheLock) {
   app.whenReady()
     .then(async () => {
+      if (process.platform === 'win32') {
+        try {
+          app.setAppUserModelId('com.anbarmeh.enterprise.server');
+        } catch {}
+      }
+      configureServerSessionPermissions();
+
       const dataDir = resolveAppDataDir();
       activeDataDir = dataDir;
       appendGuiLog('INFO', `Electron GUI booting (packaged=${app.isPackaged}, dataDir=${dataDir}, execPath=${process.execPath})`);

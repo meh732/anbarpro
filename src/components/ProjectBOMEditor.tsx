@@ -67,26 +67,27 @@ export const ProjectBOMEditor: React.FC<ProjectBOMEditorProps> = ({
 
   const handleImportExistingBom = () => {
     if (!existingBom || !existingBom.items || existingBom.items.length === 0) return;
+    const mergeItems = (existing: BOMRowItem[]): BOMRowItem[] => {
+      const merged = [...existing];
+      existingBom.items.forEach(it => {
+        if (!it.itemId) return;
+        const alreadyIdx = merged.findIndex(m => m.itemId === it.itemId);
+        if (alreadyIdx === -1) {
+          merged.push({
+            itemId: it.itemId,
+            quantityNeeded: it.quantityNeeded || 1,
+            unit: it.unit || items.find(i => i.id === it.itemId)?.unit || 'عدد',
+            scrapAllowancePercent: it.scrapAllowancePercent ?? 2,
+          });
+        }
+      });
+      return merged;
+    };
     if (isStageMode && stepBoms && setStepBoms) {
       const targetStageIdx = activeStepIndex === -1 ? 0 : activeStepIndex;
-      setStepBoms(prev => prev.map((cfg, idx) => {
-        if (idx !== targetStageIdx) return cfg;
-        const newItems: BOMRowItem[] = existingBom.items.map(it => ({
-          itemId: it.itemId,
-          quantityNeeded: it.quantityNeeded || 1,
-          unit: it.unit || items.find(i => i.id === it.itemId)?.unit || 'عدد',
-          scrapAllowancePercent: it.scrapAllowancePercent ?? 2,
-        }));
-        return { ...cfg, items: [...cfg.items, ...newItems] };
-      }));
+      setStepBoms(prev => prev.map((cfg, idx) => (idx === targetStageIdx ? { ...cfg, items: mergeItems(cfg.items) } : cfg)));
     } else if (setBomRows) {
-      const newItems: BOMRowItem[] = existingBom.items.map(it => ({
-        itemId: it.itemId,
-        quantityNeeded: it.quantityNeeded || 1,
-        unit: it.unit || items.find(i => i.id === it.itemId)?.unit || 'عدد',
-        scrapAllowancePercent: it.scrapAllowancePercent ?? 2,
-      }));
-      setBomRows(prev => [...prev, ...newItems]);
+      setBomRows(prev => mergeItems(prev));
     }
   };
 
@@ -229,12 +230,16 @@ export const ProjectBOMEditor: React.FC<ProjectBOMEditorProps> = ({
 
   const totalEstimatedCost = isStageMode
     ? allStageItems.reduce((acc, x) => {
-        const it = items.find(i => i.id === x.item.itemId);
-        return acc + (it?.unitPrice || 0) * (x.item.quantityNeeded || 0);
+        const it = items.find(i => i.id === x.item.itemId || i.code === x.item.itemId);
+        const unitCost = it?.unitPrice || it?.price || 0;
+        const scrapFactor = 1 + ((x.item.scrapAllowancePercent || 0) / 100);
+        return acc + unitCost * (x.item.quantityNeeded || 0) * scrapFactor;
       }, 0)
     : (bomRows || []).reduce((acc, row) => {
-        const it = items.find(i => i.id === row.itemId);
-        return acc + (it?.unitPrice || 0) * (row.quantityNeeded || 0);
+        const it = items.find(i => i.id === row.itemId || i.code === row.itemId);
+        const unitCost = it?.unitPrice || it?.price || 0;
+        const scrapFactor = 1 + ((row.scrapAllowancePercent || 0) / 100);
+        return acc + unitCost * (row.quantityNeeded || 0) * scrapFactor;
       }, 0);
 
   return (
@@ -547,7 +552,8 @@ export const ProjectBOMEditor: React.FC<ProjectBOMEditorProps> = ({
                           step="any"
                           value={row.quantityNeeded}
                           onChange={(e) => {
-                            const val = parseFloat(e.target.value) || 0;
+                            const parsed = parseFloat(e.target.value);
+                            const val = isNaN(parsed) || parsed < 0 ? 0 : parsed;
                             if (isStageMode) {
                               handleStageRowChange(activeStepIndex, rowIdx, 'quantityNeeded', val);
                             } else {

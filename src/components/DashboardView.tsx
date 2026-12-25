@@ -16,8 +16,11 @@ export const DashboardView: React.FC = () => {
     setActiveTab, hasTabPermission, items, purchaseRequests, 
     inventory, stockInDocs, stockOutDocs, transfers, 
     stockCountings, projects, currentUser, updatePurchaseRequestStatus,
-    hasActionPermission, boms
+    hasActionPermission, boms, liteMode
   } = useApp();
+
+  const chartPrimaryColor = liteMode ? '#1d4ed8' : '#0f766e';
+  const chartOutColor = '#c2410c';
 
   const [selectedWorkflowFilter, setSelectedWorkflowFilter] = useState<'all' | 'purchase' | 'transfer' | 'docs' | 'production'>('all');
   const [chartRange, setChartRange] = useState<'7d' | '30d'>('7d');
@@ -171,7 +174,7 @@ export const DashboardView: React.FC = () => {
         actionText: 'ورود به کارتابل خرید',
         icon: FileCheck,
         iconBg: 'bg-rose-50 text-rose-700 border border-rose-200',
-        cardBg: 'bg-white border-[#d5dbe3] hover:border-rose-300',
+        cardBg: 'erp-card hover:border-rose-300',
         textColor: 'text-rose-700',
         isUrgent: urgentPurchaseReqsCount > 0,
       });
@@ -190,7 +193,7 @@ export const DashboardView: React.FC = () => {
         actionText: 'ورود به کارتابل انتقالات',
         icon: ArrowLeftRight,
         iconBg: 'bg-amber-50 text-amber-800 border border-amber-200',
-        cardBg: 'bg-white border-[#d5dbe3] hover:border-amber-300',
+        cardBg: 'erp-card hover:border-amber-300',
         textColor: 'text-amber-800',
       });
     }
@@ -206,9 +209,9 @@ export const DashboardView: React.FC = () => {
         badgeText: `${totalDraftDocsCount} پیش‌نویس`,
         actionText: 'ورود به اسناد انبارداری',
         icon: ArrowDownUp,
-        iconBg: 'bg-slate-100 text-[#1e3a5f] border border-slate-200',
-        cardBg: 'bg-white border-[#d5dbe3] hover:border-[#1e3a5f]/50',
-        textColor: 'text-[#1e3a5f]',
+        iconBg: 'bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)] border border-[var(--erp-accent-border)]',
+        cardBg: 'erp-card hover:border-[var(--erp-accent-border)]',
+        textColor: 'text-[var(--erp-accent-text)]',
       });
     }
 
@@ -224,7 +227,7 @@ export const DashboardView: React.FC = () => {
         actionText: 'ورود به انبارگردانی',
         icon: ClipboardCheck,
         iconBg: 'bg-teal-50 text-teal-800 border border-teal-200',
-        cardBg: 'bg-white border-[#d5dbe3] hover:border-teal-300',
+        cardBg: 'erp-card hover:border-teal-300',
         textColor: 'text-teal-800',
       });
     }
@@ -241,7 +244,7 @@ export const DashboardView: React.FC = () => {
         actionText: 'ورود به مدیریت پروژه‌ها',
         icon: Factory,
         iconBg: 'bg-sky-50 text-sky-800 border border-sky-200',
-        cardBg: 'bg-white border-[#d5dbe3] hover:border-sky-300',
+        cardBg: 'erp-card hover:border-sky-300',
         textColor: 'text-sky-800',
       });
     }
@@ -258,7 +261,7 @@ export const DashboardView: React.FC = () => {
         actionText: 'مشاهده فرمول‌ها و رفع کسری',
         icon: Cpu,
         iconBg: 'bg-rose-50 text-rose-700 border border-rose-200',
-        cardBg: 'bg-white border-[#d5dbe3] hover:border-rose-300',
+        cardBg: 'erp-card hover:border-rose-300',
         textColor: 'text-rose-700',
         isUrgent: true,
       });
@@ -276,9 +279,9 @@ export const DashboardView: React.FC = () => {
         badgeText: `${myPendingReqs.length} در جریان`,
         actionText: 'مشاهده و پیگیری',
         icon: Send,
-        iconBg: 'bg-[#edf2f7] text-[#1e3a5f] border border-[#d5dbe3]',
-        cardBg: 'bg-white border-[#d5dbe3] hover:border-[#1e3a5f]/50',
-        textColor: 'text-[#1e3a5f]',
+        iconBg: 'bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)] border border-[var(--erp-accent-border)]',
+        cardBg: 'erp-card hover:border-[var(--erp-accent-border)]',
+        textColor: 'text-[var(--erp-accent-text)]',
       });
     }
 
@@ -291,22 +294,22 @@ export const DashboardView: React.FC = () => {
   ]);
 
 
-  // Standard module tiles (restrained corporate palette)
+  // Standard module tiles (warm, crisp, human-friendly color variety)
   const standardTiles = [
-    { id: 'items', label: 'کالاها و قطعات', icon: Boxes, color: 'bg-[#edf2f7] text-[#1e3a5f]', count: items.length, badgeColor: 'bg-slate-100 text-slate-700' },
-    { id: 'kardex', label: 'کاردکس کالا و انبار', icon: ClipboardList, color: 'bg-[#edf2f7] text-[#1e3a5f]', count: null, badgeColor: '' },
+    { id: 'items', label: 'کالاها و قطعات', icon: Boxes, color: 'bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)]', count: items.length, badgeColor: 'bg-[var(--erp-surface-subtle)] text-[var(--erp-text-secondary)] border border-[var(--erp-border)]' },
+    { id: 'kardex', label: 'کاردکس کالا و انبار', icon: ClipboardList, color: 'bg-sky-50 text-sky-700', count: null, badgeColor: '' },
     { id: 'warehouses', label: 'انبارها و قفسه‌ها', icon: Warehouse, color: 'bg-emerald-50 text-emerald-700', count: null, badgeColor: '' },
-    { id: 'stock_movement', label: 'ورود و خروج', icon: ArrowDownUp, color: 'bg-sky-50 text-sky-700', count: totalDraftDocsCount > 0 ? `${totalDraftDocsCount} پیش‌نویس` : null, badgeColor: 'bg-sky-50 text-sky-800 border border-sky-200' },
+    { id: 'stock_movement', label: 'ورود و خروج', icon: ArrowDownUp, color: 'bg-teal-50 text-teal-700', count: totalDraftDocsCount > 0 ? `${totalDraftDocsCount} پیش‌نویس` : null, badgeColor: 'bg-teal-50 text-teal-800 border border-teal-200' },
     { id: 'transfers', label: 'انتقال بین انبار', icon: ArrowLeftRight, color: 'bg-amber-50 text-amber-700', count: (pendingTransfers.length + inTransitTransfers.length) > 0 ? `${pendingTransfers.length + inTransitTransfers.length} در انتظار` : null, badgeColor: 'bg-amber-50 text-amber-800 border border-amber-200' },
     { id: 'requests', label: 'درخواست‌های خرید', icon: FileCheck, color: 'bg-rose-50 text-rose-700', count: pendingPurchaseReqs.length > 0 ? `${pendingPurchaseReqs.length} تایید نشده` : null, badgeColor: 'bg-rose-50 text-rose-700 border border-rose-200' },
-    { id: 'projects', label: 'پروژه‌های تولید', icon: Factory, color: 'bg-slate-100 text-slate-700', count: `${projects.length} پروژه`, badgeColor: 'bg-slate-100 text-slate-700' },
-    { id: 'contractors', label: 'پیمانکاران', icon: Building2, color: 'bg-slate-100 text-slate-700', count: null, badgeColor: '' },
-    { id: 'bom', label: 'فرمول ساخت (BOM)', icon: Cpu, color: 'bg-[#edf2f7] text-[#1e3a5f]', count: null, badgeColor: '' },
-    { id: 'operator_logger', label: 'ثبت شیفت اپراتور', icon: ClipboardList, color: 'bg-teal-50 text-teal-700', count: null, badgeColor: '' },
-    { id: 'operator_perf', label: 'راندمان اپراتور', icon: Users, color: 'bg-slate-100 text-slate-700', count: null, badgeColor: '' },
+    { id: 'projects', label: 'پروژه‌های تولید', icon: Factory, color: 'bg-sky-50 text-sky-800', count: `${projects.length} پروژه`, badgeColor: 'bg-[var(--erp-surface-subtle)] text-[var(--erp-text-secondary)] border border-[var(--erp-border)]' },
+    { id: 'contractors', label: 'پیمانکاران', icon: Building2, color: 'bg-stone-100 text-stone-700', count: null, badgeColor: '' },
+    { id: 'bom', label: 'فرمول ساخت (BOM)', icon: Cpu, color: 'bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)]', count: null, badgeColor: '' },
+    { id: 'operator_logger', label: 'ثبت شیفت اپراتور', icon: ClipboardList, color: 'bg-emerald-50 text-emerald-700', count: null, badgeColor: '' },
+    { id: 'operator_perf', label: 'راندمان اپراتور', icon: Users, color: 'bg-amber-50 text-amber-800', count: null, badgeColor: '' },
     { id: 'traceability', label: 'رهگیری قطعات', icon: SearchCheck, color: 'bg-sky-50 text-sky-700', count: null, badgeColor: '' },
-    { id: 'stock_counting', label: 'انبارگردانی', icon: ClipboardCheck, color: 'bg-slate-100 text-slate-700', count: activeStockCountings.length > 0 ? `${activeStockCountings.length} فعال` : null, badgeColor: 'bg-slate-100 text-slate-800 border border-slate-200' },
-    { id: 'backup', label: 'پشتیبان و دیتابیس', icon: Settings, color: 'bg-slate-100 text-slate-700', count: null, badgeColor: '' },
+    { id: 'stock_counting', label: 'انبارگردانی', icon: ClipboardCheck, color: 'bg-teal-50 text-teal-700', count: activeStockCountings.length > 0 ? `${activeStockCountings.length} فعال` : null, badgeColor: 'bg-teal-50 text-teal-800 border border-teal-200' },
+    { id: 'backup', label: 'پشتیبان و دیتابیس', icon: Settings, color: 'bg-stone-100 text-stone-700', count: null, badgeColor: '' },
   ];
 
   // Real aggregated inbound / outbound chart data from confirmed documents
@@ -343,26 +346,45 @@ export const DashboardView: React.FC = () => {
     <div className="space-y-6 pb-12">
       
       {/* ======================================================== */}
-      {/* 1. Corporate Executive Summary Header                    */}
+      {/* 1. Theme-Aware Executive Header Banner                   */}
       {/* ======================================================== */}
-      <div className="rounded-xl bg-[#1e293b] text-white p-5 md:p-6 border border-slate-700">
+      <div className="erp-hero p-5 md:p-6">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 text-[11px] font-semibold">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                سیستم فعال و متصل
-              </span>
-              <span className="px-2.5 py-0.5 rounded bg-white/10 text-slate-200 text-[11px] font-medium">
+              <span
+                className="px-2.5 py-0.5 rounded-md text-[11px] font-semibold border"
+                style={{
+                  background: 'var(--erp-hero-chip-bg)',
+                  borderColor: 'var(--erp-hero-chip-border)',
+                  color: 'var(--erp-hero-text)',
+                }}
+              >
                 {currentUser.department || 'واحد عملیات و تولید'}
+              </span>
+              <span
+                className="px-2.5 py-0.5 rounded-md text-[11px] font-medium border"
+                style={{
+                  background: 'var(--erp-hero-chip-bg)',
+                  borderColor: 'var(--erp-hero-chip-border)',
+                  color: 'var(--erp-hero-muted)',
+                }}
+              >
+                {liteMode ? 'حالت ساده و روشن' : 'حالت استاندارد'}
               </span>
             </div>
 
-            <h1 className="text-xl md:text-2xl font-bold tracking-tight text-white">
+            <h1
+              className="text-xl md:text-2xl font-bold tracking-tight"
+              style={{ color: 'var(--erp-hero-text)' }}
+            >
               کارتابل و میز کار مدیریت — {currentUser.fullName}
             </h1>
 
-            <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
+            <p
+              className="text-xs sm:text-sm max-w-2xl leading-relaxed"
+              style={{ color: 'var(--erp-hero-muted)' }}
+            >
               خلاصه اسناد تاییدنشده انبار، حواله‌های انتقال، درخواست‌های خرید و وضعیت موجودی در یک نگاه.
             </p>
           </div>
@@ -370,26 +392,48 @@ export const DashboardView: React.FC = () => {
           {/* Quick Stats Box */}
           <div className="flex flex-wrap items-center gap-3 shrink-0">
             {totalPendingActionCount > 0 ? (
-              <div className="bg-white/10 border border-white/15 px-4 py-3 rounded-xl flex items-center gap-3">
-                <div className="w-10 h-10 rounded-lg bg-rose-500/20 border border-rose-400/30 text-rose-200 flex items-center justify-center">
-                  <Inbox className="w-5 h-5" />
+              <div
+                className="px-4 py-3 rounded-xl border flex items-center gap-3"
+                style={{
+                  background: 'var(--erp-hero-stat-bg)',
+                  borderColor: 'var(--erp-hero-stat-border)',
+                }}
+              >
+                <div className="w-10 h-10 rounded-lg bg-rose-600/15 text-rose-500 flex items-center justify-center shrink-0">
+                  <Inbox className="w-5 h-5" style={liteMode ? undefined : { color: '#fecdd3' }} />
                 </div>
                 <div>
-                  <span className="text-[11px] text-slate-300 font-medium block">تاییدات معلق</span>
+                  <span className="text-[11px] font-medium block" style={{ color: 'var(--erp-hero-muted)' }}>
+                    تاییدات معلق
+                  </span>
                   <div className="flex items-baseline gap-1.5">
-                    <span className="text-xl font-bold text-white tabular-nums">{totalPendingActionCount}</span>
-                    <span className="text-xs text-slate-300">مورد نیازمند بررسی</span>
+                    <span className="text-xl font-bold tabular-nums" style={{ color: 'var(--erp-hero-text)' }}>
+                      {totalPendingActionCount}
+                    </span>
+                    <span className="text-xs" style={{ color: 'var(--erp-hero-muted)' }}>
+                      مورد نیازمند بررسی
+                    </span>
                   </div>
                 </div>
               </div>
             ) : (
-              <div className="bg-emerald-500/15 border border-emerald-400/30 px-4 py-3 rounded-xl flex items-center gap-3">
-                <div className="w-10 h-10 rounded-lg bg-emerald-500/20 text-emerald-200 flex items-center justify-center">
-                  <CheckCircle2 className="w-5 h-5" />
+              <div
+                className="px-4 py-3 rounded-xl border flex items-center gap-3"
+                style={{
+                  background: 'var(--erp-hero-stat-bg)',
+                  borderColor: 'var(--erp-hero-stat-border)',
+                }}
+              >
+                <div className="w-10 h-10 rounded-lg bg-emerald-500/20 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-5 h-5" style={{ color: liteMode ? '#047857' : '#a7f3d0' }} />
                 </div>
                 <div>
-                  <span className="text-[11px] text-emerald-200 font-medium block">وضعیت کارتابل</span>
-                  <span className="text-xs font-bold text-white">مورد معلقی در کارتابل وجود ندارد</span>
+                  <span className="text-[11px] font-medium block" style={{ color: 'var(--erp-hero-muted)' }}>
+                    وضعیت کارتابل
+                  </span>
+                  <span className="text-xs font-bold" style={{ color: 'var(--erp-hero-text)' }}>
+                    مورد معلقی در کارتابل وجود ندارد
+                  </span>
                 </div>
               </div>
             )}
@@ -417,16 +461,16 @@ export const DashboardView: React.FC = () => {
         <div className="space-y-4 animate-fadeIn">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-2">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-[#1e3a5f] text-white flex items-center justify-center">
+              <div className="w-8 h-8 rounded-lg bg-[var(--erp-accent)] text-white flex items-center justify-center">
                 <Inbox className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-base font-bold text-slate-900">کارتابل درخواست‌ها و تاییدات معلق</h2>
-                <p className="text-xs text-slate-500">برای ورود به کارتابل و بررسی، روی کارت مربوطه کلیک کنید</p>
+                <h2 className="text-base font-bold text-[var(--erp-text)]">کارتابل درخواست‌ها و تاییدات معلق</h2>
+                <p className="text-xs text-[var(--erp-text-muted)]">برای ورود به کارتابل و بررسی، روی کارت مربوطه کلیک کنید</p>
               </div>
             </div>
 
-            <span className="text-xs font-semibold text-[#1e3a5f] bg-[#edf2f7] px-3 py-1 rounded-lg border border-[#d5dbe3] self-start sm:self-auto tabular-nums">
+            <span className="text-xs font-semibold text-[var(--erp-accent-text)] bg-[var(--erp-accent-soft)] px-3 py-1 rounded-lg border border-[var(--erp-accent-border)] self-start sm:self-auto tabular-nums">
               {totalPendingActionCount} فرآیند در انتظار اقدام
             </span>
           </div>
@@ -450,7 +494,7 @@ export const DashboardView: React.FC = () => {
                   key={tile.id}
                   type="button"
                   onClick={() => setActiveTab(tile.tab as any)}
-                  className={`group text-right p-4 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between min-h-[168px] ${tile.cardBg}`}
+                  className={`group text-right p-4 border cursor-pointer flex flex-col justify-between min-h-[168px] ${tile.cardBg}`}
                 >
                   <div className="flex items-start justify-between w-full">
                     <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${tile.iconBg}`}>
@@ -458,7 +502,7 @@ export const DashboardView: React.FC = () => {
                     </div>
 
                     <span className={`px-2 py-0.5 rounded text-[11px] font-bold flex items-center gap-1 tabular-nums ${
-                      tile.isUrgent ? 'bg-rose-600 text-white' : 'bg-slate-100 text-slate-700 border border-slate-200'
+                      tile.isUrgent ? 'bg-rose-600 text-white' : 'bg-[var(--erp-surface-subtle)] text-[var(--erp-text-secondary)] border border-[var(--erp-border)]'
                     }`}>
                       <span>{tile.count}</span>
                       <span className="text-[10px]">معلق</span>
@@ -466,15 +510,15 @@ export const DashboardView: React.FC = () => {
                   </div>
 
                   <div className="space-y-1 my-3">
-                    <h3 className="text-sm font-bold text-slate-900 group-hover:text-[#1e3a5f] transition-colors">
+                    <h3 className="text-sm font-bold text-[var(--erp-text)] group-hover:text-[var(--erp-accent-text)] transition-colors">
                       {tile.title}
                     </h3>
-                    <p className="text-xs text-slate-500">
+                    <p className="text-xs text-[var(--erp-text-muted)]">
                       {tile.subtitle}
                     </p>
                   </div>
 
-                  <div className={`pt-2 border-t border-[#e5e9ef] flex items-center justify-between text-xs font-semibold w-full ${tile.textColor}`}>
+                  <div className={`pt-2 border-t border-[var(--erp-border)] flex items-center justify-between text-xs font-semibold w-full ${tile.textColor}`}>
                     <span>{tile.actionText}</span>
                     <ChevronLeft className="w-4 h-4" />
                   </div>
@@ -489,28 +533,28 @@ export const DashboardView: React.FC = () => {
       {/* 3. Live Pending Requests Stream with 1-Click Action      */}
       {/* ======================================================== */}
       {totalPendingActionCount > 0 && (
-        <div className="bg-white border border-slate-200 rounded-[2rem] p-6 shadow-sm space-y-6 animate-fadeIn">
+        <div className="erp-surface p-5 space-y-5 animate-fadeIn">
           
           {/* Header & Filter Tabs */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-5">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[var(--erp-border)] pb-4">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center font-bold">
-                <Clock className="w-5 h-5" />
+              <div className="w-9 h-9 rounded-lg bg-[var(--erp-accent-soft)] border border-[var(--erp-accent-border)] text-[var(--erp-accent-text)] flex items-center justify-center">
+                <Clock className="w-4.5 h-4.5" />
               </div>
               <div>
-                <h3 className="text-base font-black text-slate-900">لیست زنده فرآیندها و درخواست‌های منتظر تایید</h3>
-                <p className="text-xs text-slate-500">مشاهده و بررسی فوری اسناد بدون نیاز به جستجوی دستی</p>
+                <h3 className="text-base font-bold text-[var(--erp-text)]">لیست زنده فرآیندها و درخواست‌های منتظر تایید</h3>
+                <p className="text-xs text-[var(--erp-text-muted)]">مشاهده و بررسی فوری اسناد بدون نیاز به جستجوی دستی</p>
               </div>
             </div>
 
             {/* Workflow Filter Chips - Only display filters for categories that exist */}
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 onClick={() => setSelectedWorkflowFilter('all')}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                   selectedWorkflowFilter === 'all'
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    ? 'bg-[var(--erp-accent)] text-white'
+                    : 'bg-[var(--erp-surface-subtle)] text-[var(--erp-text-secondary)] border border-[var(--erp-border)] hover:bg-[var(--erp-surface-muted)]'
                 }`}
               >
                 همه ({totalPendingActionCount})
@@ -580,7 +624,7 @@ export const DashboardView: React.FC = () => {
                     <div
                       key={req.id}
                       onClick={() => setActiveTab('requests')}
-                      className="p-4 rounded-2xl border border-rose-100 hover:border-rose-300 bg-gradient-to-r from-rose-50/50 via-white to-white hover:shadow-md transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
+                      className="p-4 rounded-[var(--erp-card-sm-radius)] border border-[var(--erp-border)] hover:border-rose-300 bg-[var(--erp-surface)] hover:bg-[var(--erp-surface-subtle)] transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
                     >
                       <div className="flex items-start gap-3.5">
                         <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center font-bold shrink-0 mt-0.5">
@@ -662,7 +706,7 @@ export const DashboardView: React.FC = () => {
                     <div
                       key={tr.id}
                       onClick={() => setActiveTab('transfers')}
-                      className="p-4 rounded-2xl border border-amber-100 hover:border-amber-300 bg-gradient-to-r from-amber-50/50 via-white to-white hover:shadow-md transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
+                      className="p-4 rounded-[var(--erp-card-sm-radius)] border border-[var(--erp-border)] hover:border-amber-300 bg-[var(--erp-surface)] hover:bg-[var(--erp-surface-subtle)] transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
                     >
                       <div className="flex items-start gap-3.5">
                         <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center font-bold shrink-0 mt-0.5">
@@ -715,31 +759,31 @@ export const DashboardView: React.FC = () => {
                     <div
                       key={doc.id}
                       onClick={() => setActiveTab('stock_movement')}
-                      className="p-4 rounded-2xl border border-purple-100 hover:border-purple-300 bg-gradient-to-r from-purple-50/50 via-white to-white hover:shadow-md transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
+                      className="p-4 rounded-[var(--erp-card-sm-radius)] border border-[var(--erp-border)] hover:border-[var(--erp-accent-border)] bg-[var(--erp-surface)] hover:bg-[var(--erp-surface-subtle)] transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
                     >
                       <div className="flex items-start gap-3.5">
-                        <div className="w-10 h-10 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center font-bold shrink-0 mt-0.5">
+                        <div className="w-10 h-10 rounded-xl bg-[var(--erp-accent-soft)] border border-[var(--erp-accent-border)] text-[var(--erp-accent-text)] flex items-center justify-center font-bold shrink-0 mt-0.5">
                           <FileText className="w-5 h-5" />
                         </div>
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono font-black text-xs text-purple-700 bg-purple-100/80 px-2 py-0.5 rounded-md">
+                            <span className="font-mono font-bold text-xs text-[var(--erp-accent-text)] bg-[var(--erp-accent-soft)] border border-[var(--erp-accent-border)] px-2 py-0.5 rounded-md">
                               {doc.docNumber}
                             </span>
-                            <span className="text-xs font-black text-slate-900">
+                            <span className="text-xs font-bold text-[var(--erp-text)]">
                               {doc.docType === 'in' ? 'سند رسید ورود به انبار (پیش‌نویس)' : 'سند حواله خروج از انبار (پیش‌نویس)'}
                             </span>
-                            <span className="px-2 py-0.5 rounded text-[10px] font-black bg-purple-100 text-purple-800">
+                            <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)] border border-[var(--erp-accent-border)]">
                               منتظر تایید نهایی
                             </span>
                           </div>
 
-                          <div className="text-xs text-slate-500 font-medium flex flex-wrap items-center gap-x-3 gap-y-1">
-                            <span>ثبت‌کننده: <strong className="text-slate-700">{doc.registeredBy}</strong></span>
+                          <div className="text-xs text-[var(--erp-text-muted)] font-medium flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span>ثبت‌کننده: <strong className="text-[var(--erp-text-secondary)]">{doc.registeredBy}</strong></span>
                             <span>•</span>
-                            <span>تاریخ: <strong className="text-slate-700 font-mono">{doc.date}</strong></span>
+                            <span>تاریخ: <strong className="text-[var(--erp-text-secondary)] font-mono">{doc.date}</strong></span>
                             <span>•</span>
-                            <span>تعداد اقلام: <strong className="text-slate-700">{doc.items.length} ردیف</strong></span>
+                            <span>تعداد اقلام: <strong className="text-[var(--erp-text-secondary)] tabular-nums">{doc.items.length} ردیف</strong></span>
                           </div>
                         </div>
                       </div>
@@ -748,7 +792,7 @@ export const DashboardView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setActiveTab('stock_movement')}
-                          className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shadow-xs"
+                          className="px-3 py-1.5 bg-[var(--erp-accent)] hover:bg-[var(--erp-accent-hover)] text-white rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           <span>تایید سند ورود/خروج</span>
@@ -764,7 +808,7 @@ export const DashboardView: React.FC = () => {
                     <div
                       key={`${project.id}-${step.id}`}
                       onClick={() => setActiveTab('projects')}
-                      className="p-4 rounded-2xl border border-cyan-100 hover:border-cyan-300 bg-gradient-to-r from-cyan-50/50 via-white to-white hover:shadow-md transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
+                      className="p-4 rounded-[var(--erp-card-sm-radius)] border border-[var(--erp-border)] hover:border-sky-300 bg-[var(--erp-surface)] hover:bg-[var(--erp-surface-subtle)] transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4 cursor-pointer group"
                     >
                       <div className="flex items-start gap-3.5">
                         <div className="w-10 h-10 rounded-xl bg-cyan-100 text-cyan-700 flex items-center justify-center font-bold shrink-0 mt-0.5">
@@ -818,24 +862,24 @@ export const DashboardView: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         
         {/* Main Chart Area - Takes up 2 columns */}
-        <div className="lg:col-span-2 bg-white border border-[#d5dbe3] rounded-xl p-5">
+        <div className="lg:col-span-2 erp-surface p-5">
           <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
             <div>
-              <h3 className="text-base font-bold text-slate-900">جریان واقعی ورود و خروج کالا</h3>
-              <p className="text-xs text-slate-500 mt-0.5">بر اساس اسناد تاییدشده ورود و خروج انبار</p>
+              <h3 className="text-base font-bold text-[var(--erp-text)]">جریان واقعی ورود و خروج کالا</h3>
+              <p className="text-xs text-[var(--erp-text-muted)] mt-0.5">بر اساس اسناد تاییدشده ورود و خروج انبار</p>
             </div>
-            <div className="flex items-center gap-1 bg-[#f4f6f9] border border-[#d5dbe3] p-1 rounded-lg text-xs font-semibold">
+            <div className="flex items-center gap-1 bg-[var(--erp-surface-subtle)] border border-[var(--erp-border)] p-1 rounded-lg text-xs font-semibold">
               <button
                 type="button"
                 onClick={() => setChartRange('7d')}
-                className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${chartRange === '7d' ? 'bg-white text-[#1e3a5f] shadow-2xs' : 'text-slate-500 hover:text-slate-800'}`}
+                className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${chartRange === '7d' ? 'bg-[var(--erp-surface)] text-[var(--erp-accent-text)] border border-[var(--erp-border)]' : 'text-[var(--erp-text-muted)] hover:text-[var(--erp-text)]'}`}
               >
                 ۷ روز اخیر
               </button>
               <button
                 type="button"
                 onClick={() => setChartRange('30d')}
-                className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${chartRange === '30d' ? 'bg-white text-[#1e3a5f] shadow-2xs' : 'text-slate-500 hover:text-slate-800'}`}
+                className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${chartRange === '30d' ? 'bg-[var(--erp-surface)] text-[var(--erp-accent-text)] border border-[var(--erp-border)]' : 'text-[var(--erp-text-muted)] hover:text-[var(--erp-text)]'}`}
               >
                 ۳۰ روز اخیر
               </button>
@@ -843,9 +887,9 @@ export const DashboardView: React.FC = () => {
           </div>
           
           {chartData.length === 0 ? (
-            <div className="h-60 flex flex-col items-center justify-center text-slate-400 bg-[#fafbfc] rounded-lg border border-dashed border-[#d5dbe3] text-xs font-medium gap-1">
+            <div className="h-60 flex flex-col items-center justify-center text-[var(--erp-text-muted)] bg-[var(--erp-surface-subtle)] rounded-lg border border-dashed border-[var(--erp-border-strong)] text-xs font-medium gap-1">
               <span>هنوز سند تاییدشده ورود یا خروجی برای رسم نمودار ثبت نشده است.</span>
-              <span className="text-[11px] text-slate-400">با ثبت اولین رسید یا حواله، آمار واقعی اینجا نمایش داده می‌شود.</span>
+              <span className="text-[11px] opacity-80">با ثبت اولین رسید یا حواله، آمار واقعی اینجا نمایش داده می‌شود.</span>
             </div>
           ) : (
             <div className="h-60 w-full" dir="ltr">
@@ -853,23 +897,23 @@ export const DashboardView: React.FC = () => {
                 <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                   <defs>
                     <linearGradient id="colorIn" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#1e3a5f" stopOpacity={0.2}/>
-                      <stop offset="95%" stopColor="#1e3a5f" stopOpacity={0}/>
+                      <stop offset="5%" stopColor={chartPrimaryColor} stopOpacity={0.22}/>
+                      <stop offset="95%" stopColor={chartPrimaryColor} stopOpacity={0}/>
                     </linearGradient>
                     <linearGradient id="colorOut" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#b91c1c" stopOpacity={0.18}/>
-                      <stop offset="95%" stopColor="#b91c1c" stopOpacity={0}/>
+                      <stop offset="5%" stopColor={chartOutColor} stopOpacity={0.18}/>
+                      <stop offset="95%" stopColor={chartOutColor} stopOpacity={0}/>
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
                   <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#64748b', fontSize: 11}} dy={8} />
                   <YAxis axisLine={false} tickLine={false} tick={{fill: '#64748b', fontSize: 11}} dx={-8} />
                   <Tooltip 
-                    contentStyle={{ borderRadius: '8px', border: '1px solid #d5dbe3', background: '#ffffff', boxShadow: '0 4px 12px rgba(15,23,42,0.08)', fontWeight: 600, fontSize: '12px' }}
-                    labelStyle={{ color: '#0f172a', marginBottom: '4px' }}
+                    contentStyle={{ borderRadius: '10px', border: '1px solid var(--erp-border)', background: 'var(--erp-surface)', boxShadow: '0 8px 20px rgba(15,23,42,0.08)', fontWeight: 600, fontSize: '12px' }}
+                    labelStyle={{ color: 'var(--erp-text)', marginBottom: '4px' }}
                   />
-                  <Area type="monotone" dataKey="ورود" stroke="#1e3a5f" strokeWidth={2.2} fillOpacity={1} fill="url(#colorIn)" />
-                  <Area type="monotone" dataKey="خروج" stroke="#b91c1c" strokeWidth={2.2} fillOpacity={1} fill="url(#colorOut)" />
+                  <Area type="monotone" dataKey="ورود" stroke={chartPrimaryColor} strokeWidth={2.3} fillOpacity={1} fill="url(#colorIn)" />
+                  <Area type="monotone" dataKey="خروج" stroke={chartOutColor} strokeWidth={2.3} fillOpacity={1} fill="url(#colorOut)" />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
@@ -881,11 +925,11 @@ export const DashboardView: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('items')}
-            className="bg-white border border-rose-200 hover:border-rose-300 rounded-xl p-5 text-right transition-colors cursor-pointer flex-1 flex flex-col justify-between"
+            className="erp-surface border-rose-200 hover:border-rose-300 p-5 text-right transition-colors cursor-pointer flex-1 flex flex-col justify-between"
           >
             <div className="flex items-start justify-between">
               <div>
-                <p className="text-slate-600 font-semibold mb-1 text-xs">هشدارهای نقطه سفارش و کسری</p>
+                <p className="text-[var(--erp-text-muted)] font-semibold mb-1 text-xs">هشدارهای نقطه سفارش و کسری</p>
                 <h3 className="text-3xl font-bold text-rose-700 tabular-nums">{lowStockItems.length}</h3>
                 <p className="text-xs mt-2.5 font-medium text-rose-700 bg-rose-50 border border-rose-200 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -897,7 +941,7 @@ export const DashboardView: React.FC = () => {
               </div>
             </div>
 
-            <div className="mt-5 pt-3 border-t border-[#e5e9ef] flex items-center justify-between text-xs font-semibold text-rose-700">
+            <div className="mt-5 pt-3 border-t border-[var(--erp-border)] flex items-center justify-between text-xs font-semibold text-rose-700">
               <span>مشاهده کالاهای کم‌موجود</span>
               <ChevronLeft className="w-4 h-4" />
             </div>
@@ -911,8 +955,8 @@ export const DashboardView: React.FC = () => {
       {/* ======================================================== */}
       <div className="space-y-3">
         <div className="flex items-center gap-2 px-1">
-          <LayoutGrid className="w-5 h-5 text-[#1e3a5f]" />
-          <h2 className="text-base font-bold text-slate-900">ماژول‌ها و بخش‌های عملیاتی سامانه</h2>
+          <LayoutGrid className="w-5 h-5 text-[var(--erp-accent-text)]" />
+          <h2 className="text-base font-bold text-[var(--erp-text)]">ماژول‌ها و بخش‌های عملیاتی سامانه</h2>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 gap-3">
@@ -924,7 +968,7 @@ export const DashboardView: React.FC = () => {
                 key={tile.id}
                 type="button"
                 onClick={() => setActiveTab(tile.id)}
-                className="group rounded-xl p-4 text-right flex flex-col items-start justify-between min-h-[126px] cursor-pointer bg-white border border-[#d5dbe3] hover:border-[#1e3a5f]/50 transition-colors"
+                className="group erp-card p-4 text-right flex flex-col items-start justify-between min-h-[126px] cursor-pointer hover:border-[var(--erp-accent-border)]"
               >
                 <div className="flex items-center justify-between w-full gap-1">
                   <div className={`${tile.color} p-2.5 rounded-lg border border-black/5`}>
@@ -938,10 +982,10 @@ export const DashboardView: React.FC = () => {
                 </div>
                 
                 <div className="mt-3">
-                  <h3 className="text-slate-900 font-bold text-xs md:text-[13px] leading-snug group-hover:text-[#1e3a5f] transition-colors">
+                  <h3 className="text-[var(--erp-text)] font-bold text-xs md:text-[13px] leading-snug group-hover:text-[var(--erp-accent-text)] transition-colors">
                     {tile.label}
                   </h3>
-                  <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1 group-hover:text-slate-600">
+                  <p className="text-[11px] text-[var(--erp-text-muted)] mt-1 flex items-center gap-1 group-hover:text-[var(--erp-text-secondary)]">
                     <span>ورود</span>
                     <ArrowRight className="w-3 h-3 transform rotate-180" />
                   </p>

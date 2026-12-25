@@ -85,8 +85,8 @@ export function calculateStepSmartTarget(
   allItems: Item[],
   scrapOverrides?: { projectScrap?: number; stepScraps?: Record<string, number> }
 ): SmartStageCalculation {
-  const currentOutputQty = step.outputQuantity || step.completedQuantity || 0;
-  const outputItem = allItems.find(i => i.id === step.outputItemId);
+  const currentOutputQty = step.outputQuantity || step.targetQuantity || 0;
+  const outputItem = allItems.find(i => i.id === step.outputItemId || i.code === step.outputItemId);
 
   // Determine effective scrap allowance for this step
   let effectiveScrap = 0;
@@ -230,10 +230,11 @@ function getStepSubComponents(
   if (!matchedBom || !matchedBom.items) return [];
 
   return matchedBom.items.map(bomIt => {
-    const raw = allItems.find(i => i.id === bomIt.itemId);
-    const itemScrap = bomIt.scrapAllowancePercent || parentScrapPercent || 0;
+    const raw = allItems.find(i => i.id === bomIt.itemId || i.code === bomIt.itemId);
+    const itemScrap = bomIt.scrapAllowancePercent !== undefined ? bomIt.scrapAllowancePercent : (parentScrapPercent || 0);
     const scrapFactor = 1 + (itemScrap / 100);
-    const totalNeeded = Math.ceil(bomIt.quantityNeeded * stageTargetQty * scrapFactor);
+    const rawTotal = bomIt.quantityNeeded * stageTargetQty * scrapFactor;
+    const totalNeeded = Math.ceil(rawTotal - 1e-9);
     return {
       itemId: bomIt.itemId,
       itemCode: raw?.code || bomIt.itemId,
@@ -298,11 +299,15 @@ export function applySmartTargetsToProjectSteps(
     const updatedStep: ProjectStep = {
       ...s,
       outputQuantity: smartTarget !== undefined ? smartTarget : s.outputQuantity,
+      targetQuantity: smartTarget !== undefined ? smartTarget : s.targetQuantity,
       scrapAllowancePercent: scrapVal !== undefined ? scrapVal : s.scrapAllowancePercent
     };
 
     if (s.subSteps && s.subSteps.length > 0) {
       updatedStep.subSteps = applySmartTargetsToProjectSteps(s.subSteps, calculationsMap, scrapMap);
+    }
+    if (s.children && s.children.length > 0) {
+      updatedStep.children = applySmartTargetsToProjectSteps(s.children, calculationsMap, scrapMap);
     }
     return updatedStep;
   });

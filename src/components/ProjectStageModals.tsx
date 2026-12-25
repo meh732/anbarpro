@@ -17,7 +17,7 @@ export const StepMaterialHandoverModal: React.FC<{
   project: Project;
   step: ProjectStep;
 }> = ({ isOpen, onClose, project, step }) => {
-  const { items, warehouses, operators, inventory, handoverStepMaterials, currentUser } = useApp();
+  const { items, warehouses, operators, getItemQuantityInWarehouse, handoverStepMaterials, currentUser } = useApp();
 
   const [operatorId, setOperatorId] = useState('');
   const [operatorName, setOperatorName] = useState('');
@@ -112,10 +112,15 @@ export const StepMaterialHandoverModal: React.FC<{
     });
 
     if (res.success) {
-      setNotification({ type: 'success', text: `${res.message} (سند شماره: ${res.docNumber})` });
+      setNotification({
+        type: 'success',
+        text: res.docNumber ? `${res.message} (سند شماره: ${res.docNumber})` : res.message
+      });
       setTimeout(() => {
         onClose();
       }, 1200);
+    } else {
+      setNotification({ type: 'error', text: res.message || 'خطا در ثبت تحویل قطعات.' });
     }
   };
 
@@ -123,7 +128,7 @@ export const StepMaterialHandoverModal: React.FC<{
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn">
       <div className="bg-white rounded-3xl max-w-2xl w-full border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Modal Header */}
-        <div className="p-5 bg-gradient-to-r from-indigo-600 to-indigo-700 text-white flex items-center justify-between">
+        <div className="p-5 bg-[#1e3a5f] text-white flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center">
               <Package className="w-5 h-5 text-white" />
@@ -249,8 +254,8 @@ export const StepMaterialHandoverModal: React.FC<{
                     </tr>
                   ) : (
                     handoverItems.map((hItem, idx) => {
-                    const selItem = items.find(i => i.id === hItem.itemId);
-                    const currentStock = inventory.find(inv => inv.itemId === hItem.itemId && inv.warehouseId === sourceWarehouseId)?.quantity || 0;
+                    const selItem = items.find(i => i.id === hItem.itemId || i.code === hItem.itemId);
+                    const currentStock = getItemQuantityInWarehouse(hItem.itemId, sourceWarehouseId);
                     const isShortage = currentStock < hItem.quantity;
 
                     return (
@@ -391,8 +396,20 @@ export const StepOutputReceiptModal: React.FC<{
   const unitWage = matchedContract?.wagePerUnit || step.contractorCost || step.outsourcingCost || assignedContractor?.defaultUnitWage || 0;
   const calculatedTotalWage = (Number(quantityProduced) || 0) * unitWage;
 
-  // Initialize operator
+  // Initialize operator & reset quantities whenever modal opens for a step
   useEffect(() => {
+    if (isOpen) {
+      const rem = Math.max(0, (step.outputQuantity || step.targetQuantity || project.targetQuantity || 100) - (step.completedQuantity || 0));
+      setQuantityProduced(rem > 0 ? rem : 10);
+      setQuantityScrapped(0);
+      setNotes('');
+      setNotification(null);
+      setTargetWarehouseId(
+        step.targetWarehouseId ||
+        warehouses.find(w => w.isFinishedGoods || w.warehouseType === 'SemiFinished' || w.warehouseType === 'FinishedGoods')?.id ||
+        warehouses[0]?.id || ''
+      );
+    }
     if (step.assignedOperators && step.assignedOperators.length > 0) {
       const firstOp = operators.find(op => step.assignedOperators.includes(op.name) || step.assignedOperators.includes(op.id));
       if (firstOp) {
@@ -405,7 +422,7 @@ export const StepOutputReceiptModal: React.FC<{
       setOperatorId(operators[0].id);
       setOperatorName(operators[0].name);
     }
-  }, [step, operators]);
+  }, [isOpen, step, project.targetQuantity, operators, warehouses]);
 
   if (!isOpen) return null;
 
@@ -416,8 +433,13 @@ export const StepOutputReceiptModal: React.FC<{
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!quantityProduced || Number(quantityProduced) <= 0) {
-      setNotification({ type: 'error', text: 'لطفاً تعداد قطعات سالم تولید/دریافت شده را وارد فرمایید.' });
+    if ((Number(quantityProduced) || 0) <= 0 && (Number(quantityScrapped) || 0) <= 0) {
+      setNotification({ type: 'error', text: 'لطفاً تعداد قطعات سالم یا ضایعات تولید/دریافت شده را وارد فرمایید.' });
+      return;
+    }
+
+    if (!targetWarehouseId) {
+      setNotification({ type: 'error', text: 'لطفاً انبار مقصد را برای دریافت خروجی انتخاب کنید.' });
       return;
     }
 
@@ -452,7 +474,7 @@ export const StepOutputReceiptModal: React.FC<{
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn">
       <div className="bg-white rounded-3xl max-w-xl w-full border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Modal Header */}
-        <div className="p-5 bg-gradient-to-r from-purple-700 to-indigo-600 text-white flex items-center justify-between">
+        <div className="p-5 bg-[#1e3a5f] text-white flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center">
               <Boxes className="w-5 h-5 text-white" />

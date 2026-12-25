@@ -71,14 +71,15 @@ class EmbeddedSqliteManager {
         this.db = new sqlite.DatabaseSync(this.dbFilePath);
         this.isNativeSqliteAvailable = true;
 
-        // Configure high-concurrency WAL mode & RAM page cache for low-CPU/low-IOPS VMs
+        // Configure high-concurrency WAL mode, RAM page cache & memory-mapped I/O for million-row read/write speed
         this.db.exec(`
           PRAGMA journal_mode = WAL;
           PRAGMA synchronous = NORMAL;
           PRAGMA temp_store = MEMORY;
           PRAGMA busy_timeout = 5000;
-          PRAGMA cache_size = -16000;
-          PRAGMA wal_autocheckpoint = 1000;
+          PRAGMA cache_size = -64000;
+          PRAGMA mmap_size = 268435456;
+          PRAGMA wal_autocheckpoint = 2000;
 
           CREATE TABLE IF NOT EXISTS system_state_snapshot (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -90,7 +91,7 @@ class EmbeddedSqliteManager {
           );
         `);
 
-        // Create all 24 normalized, indexed relational tables (identical schema to PostgreSQL!)
+        // Create all normalized, indexed relational tables (identical schema & composite indexes to PostgreSQL!)
         for (const def of ENTITY_TABLE_DEFINITIONS) {
           if (!ALLOWED_SQLITE_TABLES.has(def.tableName)) continue;
           this.db.exec(`
@@ -108,6 +109,26 @@ class EmbeddedSqliteManager {
             CREATE INDEX IF NOT EXISTS idx_${def.tableName}_code ON ${def.tableName}(code);
             CREATE INDEX IF NOT EXISTS idx_${def.tableName}_ref ON ${def.tableName}(ref_id);
             CREATE INDEX IF NOT EXISTS idx_${def.tableName}_status ON ${def.tableName}(status);
+            CREATE INDEX IF NOT EXISTS idx_${def.tableName}_status_date ON ${def.tableName}(status, date_val DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_${def.tableName}_ref_date ON ${def.tableName}(ref_id, date_val DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_${def.tableName}_date_id ON ${def.tableName}(date_val DESC, id DESC);
+          `);
+        }
+
+        // Specialized sub-millisecond barcode, code, and serial expression indexes for high-volume SKUs & scans
+        try {
+          this.db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_am_items_barcode_norm
+              ON am_items(LOWER(TRIM(COALESCE(json_extract(payload, '$.barcode'), code))));
+            CREATE INDEX IF NOT EXISTS idx_am_items_code_norm
+              ON am_items(LOWER(TRIM(code)));
+            CREATE INDEX IF NOT EXISTS idx_am_traceability_serial_norm
+              ON am_traceability_events(LOWER(TRIM(COALESCE(json_extract(payload, '$.serialNumber'), json_extract(payload, '$.batchCode'), code))));
+          `);
+        } catch {
+          // Older SQLite builds without json_extract expression indexes fall back to standard B-Tree indexes on code
+          this.db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_am_items_code_norm ON am_items(LOWER(TRIM(code)));
           `);
         }
 
@@ -284,6 +305,203 @@ class EmbeddedSqliteManager {
         } catch {}
       }
     } catch {}
+  }
+
+  /**
+   * Lightweight single-row audit log insert so routine logins never re-serialize the entire state snapshot.
+   */
+  public appendAuditLogRow(entry: any): boolean {
+    if (!this.isNativeSqliteAvailable || !this.db || !entry) return false;
+    try {
+      const def = ENTITY_TABLE_DEFINITIONS.find((d) => d.stateKey === 'auditLogs');
+      if (!def || !ALLOWED_SQLITE_TABLES.has(def.tableName)) return false;
+      const id = String(entry.id || `aud-${Date.now()}`);
+      const cols = def.extractCols(entry);
+      const serialized = JSON.stringify(entry);
+      this.db
+        .prepare(
+          `INSERT INTO ${def.tableName} (id, code, title, status, ref_id, date_val, numeric_val, payload, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(id) DO UPDATE SET
+             payload = excluded.payload,
+             updated_at = CURRENT_TIMESTAMP`
+        )
+        .run(
+          id,
+          cols.code,
+          cols.title,
+          cols.status,
+          cols.refId,
+          cols.dateVal,
+          Number.isFinite(cols.numericVal) ? cols.numericVal : 0,
+          serialized
+        );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Sub-millisecond indexed barcode/SKU lookup directly in SQLite WAL.
+   */
+  public lookupItemByBarcode(rawCode: string): any | null {
+    if (!this.isNativeSqliteAvailable || !this.db) return null;
+    const norm = String(rawCode || '').trim().toLowerCase();
+    if (!norm) return null;
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT payload FROM am_items
+           WHERE LOWER(TRIM(COALESCE(json_extract(payload, '$.barcode'), code))) = ?
+           LIMIT 1`
+        )
+        .get(norm) as { payload?: string } | undefined;
+      if (row?.payload) return JSON.parse(row.payload);
+
+      const rowByCode = this.db
+        .prepare(`SELECT payload FROM am_items WHERE LOWER(TRIM(code)) = ? LIMIT 1`)
+        .get(norm) as { payload?: string } | undefined;
+      return rowByCode?.payload ? JSON.parse(rowByCode.payload) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Strict parameterized server-side paginated query (offset OR keyset cursor, max 50 rows/page) on SQLite WAL.
+   */
+  public queryEntityPage(params: {
+    stateKey: keyof ServerDatabaseState;
+    limit?: number;
+    offset?: number;
+    cursorDate?: string;
+    cursorId?: string;
+    search?: string;
+    status?: string;
+    refId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    sortBy?: 'date_val' | 'code' | 'title' | 'numeric_val' | 'updated_at';
+    sortDir?: 'ASC' | 'DESC';
+  }): { rows: any[]; total: number; limit: number; offset: number; nextCursor?: { cursorDate: string | null; cursorId: string } | null } | null {
+    if (!this.isNativeSqliteAvailable || !this.db) return null;
+    const def = ENTITY_TABLE_DEFINITIONS.find((d) => d.stateKey === params.stateKey);
+    if (!def || !ALLOWED_SQLITE_TABLES.has(def.tableName)) return null;
+
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(params.limit) || 25)));
+    const offset = Math.max(0, Math.floor(Number(params.offset) || 0));
+
+    const SORT_COLUMN_MAP: Record<string, string> = {
+      date_val: 'date_val',
+      code: 'code',
+      title: 'title',
+      numeric_val: 'numeric_val',
+      updated_at: 'updated_at',
+    };
+    const sortCol = SORT_COLUMN_MAP[String(params.sortBy || 'date_val')] || 'date_val';
+    const sortDir = String(params.sortDir || 'DESC').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+
+    const whereClauses: string[] = [];
+    const values: any[] = [];
+
+    if (params.status && params.status.trim()) {
+      whereClauses.push('status = ?');
+      values.push(params.status.trim());
+    }
+    if (params.refId && params.refId.trim()) {
+      whereClauses.push('ref_id = ?');
+      values.push(params.refId.trim());
+    }
+    if (params.dateFrom && params.dateFrom.trim()) {
+      whereClauses.push('date_val >= ?');
+      values.push(params.dateFrom.trim());
+    }
+    if (params.dateTo && params.dateTo.trim()) {
+      whereClauses.push('date_val <= ?');
+      values.push(params.dateTo.trim());
+    }
+    if (params.search && params.search.trim()) {
+      const pattern = `%${params.search.trim()}%`;
+      whereClauses.push(
+        `(code LIKE ? OR title LIKE ? OR ref_id LIKE ? OR COALESCE(json_extract(payload, '$.barcode'), '') LIKE ?)`
+      );
+      values.push(pattern, pattern, pattern, pattern);
+    }
+
+    const useCursor = Boolean(params.cursorDate !== undefined && params.cursorId && sortCol === 'date_val');
+    const dataClauses = [...whereClauses];
+    const dataValues = [...values];
+    if (useCursor) {
+      const cmp = sortDir === 'DESC' ? '<' : '>';
+      dataClauses.push(`(date_val ${cmp} ? OR (date_val = ? AND id ${cmp} ?))`);
+      dataValues.push(String(params.cursorDate || ''), String(params.cursorDate || ''), String(params.cursorId || ''));
+    }
+
+    try {
+      const countWhereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+      const countRow = this.db
+        .prepare(`SELECT COUNT(*) AS total FROM ${def.tableName} ${countWhereSql}`)
+        .get(...values) as { total?: number } | undefined;
+      const total = Number(countRow?.total || 0);
+      if (total === 0) return null; // Allow fallback to in-memory state if SQLite relational table isn't populated yet
+
+      const dataWhereSql = dataClauses.length > 0 ? `WHERE ${dataClauses.join(' AND ')}` : '';
+      const rawRows = useCursor
+        ? (this.db
+            .prepare(
+              `SELECT id, code, title, status, ref_id, date_val, numeric_val, payload
+               FROM ${def.tableName}
+               ${dataWhereSql}
+               ORDER BY ${sortCol} ${sortDir}, id ${sortDir}
+               LIMIT ?`
+            )
+            .all(...dataValues, limit) as any[])
+        : (this.db
+            .prepare(
+              `SELECT id, code, title, status, ref_id, date_val, numeric_val, payload
+               FROM ${def.tableName}
+               ${dataWhereSql}
+               ORDER BY ${sortCol} ${sortDir}, id ${sortDir}
+               LIMIT ? OFFSET ?`
+            )
+            .all(...dataValues, limit, offset) as any[]);
+
+      const rows = rawRows.map((r) => ({
+        id: String(r.id),
+        code: r.code ?? null,
+        title: r.title ?? null,
+        status: r.status ?? null,
+        refId: r.ref_id ?? null,
+        dateVal: r.date_val ?? null,
+        numericVal: Number(r.numeric_val || 0),
+        payload: typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload,
+      }));
+      const last = rows[rows.length - 1];
+      return {
+        rows,
+        total,
+        limit,
+        offset,
+        nextCursor: last && rows.length === limit ? { cursorDate: last.dateVal, cursorId: last.id } : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  public getEntityDetailById(stateKey: keyof ServerDatabaseState, id: string): any | null {
+    if (!this.isNativeSqliteAvailable || !this.db) return null;
+    const def = ENTITY_TABLE_DEFINITIONS.find((d) => d.stateKey === stateKey);
+    if (!def || !ALLOWED_SQLITE_TABLES.has(def.tableName)) return null;
+    try {
+      const row = this.db
+        .prepare(`SELECT payload FROM ${def.tableName} WHERE id = ? LIMIT 1`)
+        .get(String(id || '')) as { payload?: string } | undefined;
+      return row?.payload ? JSON.parse(row.payload) : null;
+    } catch {
+      return null;
+    }
   }
 
   public getDiagnostics(currentState?: ServerDatabaseState): SqlEngineDiagnostics {

@@ -9,9 +9,9 @@
     <link rel="manifest" href="/manifest.json" />
     
     <!-- Theme & Color Settings for Mobile Browsers -->
-    <meta name="theme-color" content="#4f46e5" />
-    <meta name="msapplication-navbutton-color" content="#4f46e5" />
-    <meta name="msapplication-TileColor" content="#0f172a" />
+    <meta name="theme-color" content="#0f766e" />
+    <meta name="msapplication-navbutton-color" content="#0f766e" />
+    <meta name="msapplication-TileColor" content="#112b38" />
     
     <!-- iOS Safari PWA Standalone Support -->
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -27,12 +27,9 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
     <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png" />
 
-    <!-- Google Fonts -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@100..900&display=swap" rel="stylesheet">
+    <!-- Local bundled fonts (Vazirmatn + IBM Plex Mono) are imported in src/main.tsx for 100% offline/LAN use -->
   </head>
-  <body class="lite-mode-active bg-slate-900 text-slate-100 font-['Vazirmatn',sans-serif] antialiased selection:bg-cyan-500 selection:text-slate-900 overflow-x-hidden">
+  <body class="bg-[#eef3f6] text-[#17242e] font-['Vazirmatn',sans-serif] antialiased overflow-x-hidden">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

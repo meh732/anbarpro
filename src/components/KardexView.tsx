@@ -11,6 +11,9 @@ import {
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar, Legend } from 'recharts';
 import { exportElementToPdf } from '../utils/pdfExport';
 import { printElement } from '../utils/printEngine';
+import { buildItemLookupIndexes } from '../utils/barcodeIndex';
+import { useDebouncedValue, usePaginatedList } from '../hooks/usePerformanceList';
+import { PaginationBar } from './PaginationBar';
 
 export const KardexView: React.FC = () => {
   const { 
@@ -37,25 +40,31 @@ export const KardexView: React.FC = () => {
   const [selectedWhId, setSelectedWhId] = useState<string>('ALL');
   const [selectedEventType, setSelectedEventType] = useState<string>('ALL');
 
+  const debouncedItemSearchQuery = useDebouncedValue(itemSearchQuery, 300);
+
+  // O(1) stock totals & item maps for fast SKU sidebar rendering
+  const itemLookupIndexes = useMemo(
+    () => buildItemLookupIndexes(items, inventory, warehouses),
+    [items, inventory, warehouses]
+  );
+
   // Selected item details
   const selectedItem = useMemo(() => {
-    return items.find(it => it.id === selectedItemId) || items[0];
-  }, [items, selectedItemId]);
+    return itemLookupIndexes.byId.get(selectedItemId) || items[0];
+  }, [itemLookupIndexes.byId, items, selectedItemId]);
 
   // Filtered Item List (SKU list)
   const filteredSKUs = useMemo(() => {
+    const grp = selectedGroupId !== 'ALL' ? itemGroups.find(g => g.id === selectedGroupId) : undefined;
+    const q = debouncedItemSearchQuery.toLowerCase().trim();
     return items.filter(it => {
       // Group filter
-      if (selectedGroupId !== 'ALL') {
-        const grp = itemGroups.find(g => g.id === selectedGroupId);
-        if (grp && it.group !== grp.name && it.group !== grp.id) {
-          return false;
-        }
+      if (grp && it.group !== grp.name && it.group !== grp.id) {
+        return false;
       }
 
       // Search query
-      if (itemSearchQuery.trim()) {
-        const q = itemSearchQuery.toLowerCase().trim();
+      if (q) {
         const nameMatch = it.name.toLowerCase().includes(q);
         const codeMatch = it.code.toLowerCase().includes(q);
         const barcodeMatch = it.barcode?.toLowerCase().includes(q) || false;
@@ -65,7 +74,9 @@ export const KardexView: React.FC = () => {
 
       return true;
     });
-  }, [items, itemGroups, selectedGroupId, itemSearchQuery]);
+  }, [items, itemGroups, selectedGroupId, debouncedItemSearchQuery]);
+
+  const skuPagination = usePaginatedList(filteredSKUs, 25);
 
   // Detailed Standard Accounting Ledger Calculation
   const accountingLedger = useMemo(() => {
@@ -252,8 +263,8 @@ export const KardexView: React.FC = () => {
               case 'Adjustment': docTypeLabel = 'سند تعدیل انبارگردانی'; break;
             }
 
-            const srcWh = warehouses.find(w => w.id === ev.sourceWarehouseId)?.name;
-            const tgtWh = warehouses.find(w => w.id === ev.targetWarehouseId)?.name;
+            const srcWh = ev.sourceWarehouseId ? itemLookupIndexes.warehouseById.get(ev.sourceWarehouseId)?.name : undefined;
+            const tgtWh = ev.targetWarehouseId ? itemLookupIndexes.warehouseById.get(ev.targetWarehouseId)?.name : undefined;
             let refParty = '';
             if (ev.eventType === 'Transfer') {
               refParty = `انتقال از ${srcWh || 'مبدا'} به ${tgtWh || 'مقصد'}`;
@@ -298,7 +309,9 @@ export const KardexView: React.FC = () => {
       totalOutValue,
       avgUnitRate: currentBasePrice
     };
-  }, [selectedItem, traceabilityEvents, selectedWhId, dateFilter, startDate, endDate, selectedEventType, warehouses]);
+  }, [selectedItem, traceabilityEvents, selectedWhId, dateFilter, startDate, endDate, selectedEventType, itemLookupIndexes.warehouseById]);
+
+  const ledgerPagination = usePaginatedList(accountingLedger.lines, 50);
 
   // Chart Data
   const chartPoints = useMemo(() => {
@@ -505,11 +518,9 @@ export const KardexView: React.FC = () => {
                   کالایی با این مشخصات یافت نشد.
                 </div>
               ) : (
-                filteredSKUs.map(it => {
+                skuPagination.pageItems.map(it => {
                   const isSelected = it.id === selectedItemId;
-                  const totalStock = inventory
-                    .filter(i => i.itemId === it.id)
-                    .reduce((sum, c) => sum + c.quantity, 0);
+                  const totalStock = itemLookupIndexes.totalStockByItemId.get(it.id) || 0;
 
                   const isLowStock = totalStock <= (it.minStock || 10);
                   const isZeroStock = totalStock === 0;
@@ -566,6 +577,17 @@ export const KardexView: React.FC = () => {
                 })
               )}
             </div>
+            <PaginationBar
+              currentPage={skuPagination.currentPage}
+              totalPages={skuPagination.totalPages}
+              totalItems={skuPagination.totalItems}
+              pageSize={skuPagination.pageSize}
+              startIndex={skuPagination.startIndex}
+              endIndex={skuPagination.endIndex}
+              onPageChange={skuPagination.setPage}
+              compact
+              className="rounded-xl border border-slate-200"
+            />
           </div>
         </div>
 
@@ -910,10 +932,10 @@ export const KardexView: React.FC = () => {
                     <td className="p-2 text-center text-[10px] text-slate-400">سیستم مالی</td>
                   </tr>
 
-                  {/* Transaction Rows */}
-                  {accountingLedger.lines.map((row, idx) => (
+                  {/* Transaction Rows (Paginated 50/page for high-volume Kardex speed) */}
+                  {ledgerPagination.pageItems.map((row, idx) => (
                     <tr key={row.id} className="hover:bg-slate-50/80 transition-colors h-9 text-[11px]">
-                      <td className="p-2 border-l border-slate-300 text-center font-mono">{idx + 1}</td>
+                      <td className="p-2 border-l border-slate-300 text-center font-mono">{ledgerPagination.startIndex + idx + 1}</td>
                       <td className="p-2 border-l border-slate-300 text-center font-mono text-[10px] text-slate-500">{row.dateStr}</td>
                       <td className="p-2 border-l border-slate-300 font-mono font-bold text-indigo-700">{row.docNumber}</td>
                       <td className="p-2 border-l border-slate-300 font-semibold text-slate-800">{row.docType}</td>
@@ -1039,6 +1061,16 @@ export const KardexView: React.FC = () => {
                   </tr>
                 </tbody>
               </table>
+              <PaginationBar
+                currentPage={ledgerPagination.currentPage}
+                totalPages={ledgerPagination.totalPages}
+                totalItems={ledgerPagination.totalItems}
+                pageSize={ledgerPagination.pageSize}
+                startIndex={ledgerPagination.startIndex}
+                endIndex={ledgerPagination.endIndex}
+                onPageChange={ledgerPagination.setPage}
+                onPageSizeChange={ledgerPagination.setPageSize}
+              />
             </div>
 
             {/* Official Signatures Section for Cardex */}

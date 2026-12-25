@@ -11,13 +11,17 @@ import { formatCurrency } from '../utils/security';
 import { exportElementToPdf } from '../utils/pdfExport';
 import { printElement } from '../utils/printEngine';
 import { matchesItem } from '../utils/searchEngine';
+import { buildItemLookupIndexes } from '../utils/barcodeIndex';
+import { useDebouncedValue, usePaginatedList } from '../hooks/usePerformanceList';
+import { PaginationBar } from './PaginationBar';
+import { authFetch, downloadWithAuth } from '../utils/authToken';
 
 export const ReportsView: React.FC = () => {
   const { 
     inventory, warehouses, items, stockInDocs, stockOutDocs, 
     projects, operators, productionLogs, stockCountings, 
     currentUser, companyName, itemGroups, boms, materialHandovers,
-    contractorTransactions, fiscalYears
+    contractorTransactions, fiscalYears, getApiUrl
   } = useApp();
 
   const userCanViewPrice = currentUser?.canViewPrices ?? (
@@ -31,8 +35,90 @@ export const ReportsView: React.FC = () => {
   const [selectedGroupId, setSelectedGroupId] = useState<string>('all');
   const [stockStatusFilter, setStockStatusFilter] = useState<'all' | 'low' | 'out' | 'normal'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 300);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
   const [selectedOperatorId, setSelectedOperatorId] = useState<string>('all');
+
+  // Non-blocking background export job state (for high-volume datasets without freezing the browser/server)
+  const [bgExportState, setBgExportState] = useState<{
+    running: boolean;
+    progress: number;
+    statusText: string;
+    error: string | null;
+  }>({ running: false, progress: 0, statusText: '', error: null });
+
+  const handleStartBackgroundExport = async () => {
+    if (bgExportState.running) return;
+    const jobType =
+      activeReportTab === 'movements' ? 'stock_movements' : 'inventory_valuation';
+    setBgExportState({ running: true, progress: 5, statusText: 'در صف پردازش سرور...', error: null });
+    try {
+      const createRes = await authFetch(getApiUrl('/api/jobs/reports'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: jobType,
+          warehouseId: selectedWarehouseId !== 'all' ? selectedWarehouseId : undefined,
+        }),
+      });
+      const createJson = await createRes.json().catch(() => ({}));
+      if (!createRes.ok || !createJson?.job?.id) {
+        throw new Error(createJson?.error || 'ثبت گزارش پس‌زمینه ناموفق بود.');
+      }
+
+      const jobId = String(createJson.job.id);
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < 60000) {
+        await new Promise((r) => setTimeout(r, 350));
+        const statusRes = await authFetch(getApiUrl(`/api/jobs/reports/${encodeURIComponent(jobId)}`), {
+          method: 'GET',
+        });
+        const statusJson = await statusRes.json().catch(() => ({}));
+        const job = statusJson?.job;
+        if (!statusRes.ok || !job) {
+          throw new Error(statusJson?.error || 'خطا در بررسی وضعیت گزارش');
+        }
+        setBgExportState({
+          running: job.status === 'queued' || job.status === 'processing',
+          progress: Number(job.progress || 0),
+          statusText:
+            job.status === 'completed'
+              ? 'آماده دانلود'
+              : `پردازش پس‌زمینه (${Number(job.progress || 0)}٪)`,
+          error: null,
+        });
+        if (job.status === 'completed') {
+          await downloadWithAuth(
+            getApiUrl(`/api/jobs/reports/${encodeURIComponent(jobId)}/download`),
+            job.fileName || `anbarmeh-${jobType}.csv`
+          );
+          setBgExportState({ running: false, progress: 100, statusText: 'دانلود انجام شد', error: null });
+          setTimeout(() => setBgExportState({ running: false, progress: 0, statusText: '', error: null }), 3000);
+          return;
+        }
+        if (job.status === 'failed') {
+          throw new Error(job.error || 'تولید گزارش با خطا مواجه شد.');
+        }
+      }
+      throw new Error('زمان انتظار برای آماده شدن گزارش به پایان رسید.');
+    } catch (err: any) {
+      setBgExportState({
+        running: false,
+        progress: 0,
+        statusText: '',
+        error: err?.message || 'خطا در خروجی پس‌زمینه',
+      });
+      setTimeout(() => setBgExportState((prev) => ({ ...prev, error: null })), 5000);
+    }
+  };
+
+  // O(1) lookup maps eliminating O(N*M) nested loops across reports
+  const lookupIndexes = useMemo(
+    () => buildItemLookupIndexes(items, inventory, warehouses),
+    [items, inventory, warehouses]
+  );
+  const itemById = lookupIndexes.byId;
+  const warehouseById = lookupIndexes.warehouseById;
 
   // Helper to get min threshold
   const getItemMinStock = (it: any) => {
@@ -41,11 +127,11 @@ export const ReportsView: React.FC = () => {
     return typeof it.minStock === 'number' ? it.minStock : 0;
   };
 
-  // 1. Filtered Inventory Data
+  // 1. Filtered Inventory Data (O(N) via Map lookups + 300ms debounced search)
   const filteredInventory = useMemo(() => {
     return inventory.filter(inv => {
-      const item = items.find(i => i.id === inv.itemId);
-      const wh = warehouses.find(w => w.id === inv.warehouseId);
+      const item = itemById.get(inv.itemId);
+      const wh = warehouseById.get(inv.warehouseId);
       if (!item || !wh) return false;
 
       if (selectedWarehouseId !== 'all' && inv.warehouseId !== selectedWarehouseId) return false;
@@ -57,8 +143,8 @@ export const ReportsView: React.FC = () => {
       if (stockStatusFilter === 'out' && inv.quantity > 0) return false;
       if (stockStatusFilter === 'normal' && (inv.quantity <= minThreshold)) return false;
 
-      if (searchQuery.trim()) {
-        const isMatched = matchesItem(item, searchQuery, {
+      if (debouncedSearchQuery.trim()) {
+        const isMatched = matchesItem(item, debouncedSearchQuery, {
           warehouseNames: [wh.name],
           warehouseCodes: [wh.code]
         });
@@ -67,13 +153,15 @@ export const ReportsView: React.FC = () => {
 
       return true;
     });
-  }, [inventory, items, warehouses, selectedWarehouseId, selectedGroupId, stockStatusFilter, searchQuery]);
+  }, [inventory, itemById, warehouseById, selectedWarehouseId, selectedGroupId, stockStatusFilter, debouncedSearchQuery]);
+
+  const inventoryPagination = usePaginatedList(filteredInventory, 50);
 
   // Category Breakdown Summary (Mechanical, Electronic, SemiFinished, Finished, etc.)
   const categoryBreakdown = useMemo(() => {
     const map = new Map<string, { groupName: string; itemIds: Set<string>; totalQty: number; totalValue: number; lowCount: number }>();
     filteredInventory.forEach(inv => {
-      const it = items.find(i => i.id === inv.itemId);
+      const it = itemById.get(inv.itemId);
       if (!it) return;
       const grp = it.group || 'عمومی';
       const entry = map.get(grp) || { groupName: grp, itemIds: new Set<string>(), totalQty: 0, totalValue: 0, lowCount: 0 };
@@ -85,7 +173,7 @@ export const ReportsView: React.FC = () => {
       map.set(grp, entry);
     });
     return Array.from(map.values()).sort((a, b) => b.totalValue - a.totalValue);
-  }, [filteredInventory, items]);
+  }, [filteredInventory, itemById]);
 
   // Overall Inventory Valuation Stats
   const valuationStats = useMemo(() => {
@@ -96,7 +184,7 @@ export const ReportsView: React.FC = () => {
     let outOfStockCount = 0;
 
     inventory.forEach(inv => {
-      const it = items.find(i => i.id === inv.itemId);
+      const it = itemById.get(inv.itemId);
       if (it) {
         totalItemsCount++;
         totalInventoryQuantity += inv.quantity;
@@ -115,7 +203,7 @@ export const ReportsView: React.FC = () => {
       lowStockCount,
       outOfStockCount
     };
-  }, [inventory, items]);
+  }, [inventory, itemById]);
 
   // 0-to-100 Project Lifecycle Analytics
   const displayedProjects = useMemo(() => {
@@ -217,7 +305,27 @@ export const ReportsView: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Non-Blocking Server Background Export for Heavy Datasets */}
+          <button
+            type="button"
+            onClick={handleStartBackgroundExport}
+            disabled={bgExportState.running}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-xs transition-all cursor-pointer active:scale-95"
+            title="تولید فایل اکسل (CSV) در صف پس‌زمینه سرور بدون کندی مرورگر"
+          >
+            {bgExportState.running ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Download className="w-4 h-4" />
+            )}
+            <span>
+              {bgExportState.running
+                ? bgExportState.statusText
+                : bgExportState.statusText || 'خروجی پس‌زمینه سرور'}
+            </span>
+          </button>
+
           {/* Direct PDF Export */}
           <button
             onClick={handleExportPdf}
@@ -240,6 +348,11 @@ export const ReportsView: React.FC = () => {
             <Printer className="w-4 h-4" />
             <span>چاپ رسمی گزارش</span>
           </button>
+          {bgExportState.error && (
+            <span className="text-[11px] font-bold text-rose-600 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg">
+              {bgExportState.error}
+            </span>
+          )}
         </div>
       </div>
 
@@ -517,15 +630,15 @@ export const ReportsView: React.FC = () => {
                       </td>
                     </tr>
                   ) : (
-                    filteredInventory.map((inv, idx) => {
-                      const item = items.find(i => i.id === inv.itemId);
-                      const wh = warehouses.find(w => w.id === inv.warehouseId);
+                    inventoryPagination.pageItems.map((inv, idx) => {
+                      const item = itemById.get(inv.itemId);
+                      const wh = warehouseById.get(inv.warehouseId);
                       const minVal = getItemMinStock(item);
                       const isLow = item && inv.quantity <= minVal;
                       const isZero = inv.quantity === 0;
 
                       return (
-                        <tr key={idx} className="hover:bg-slate-50 transition-colors">
+                        <tr key={`${inv.warehouseId}-${inv.itemId}-${idx}`} className="hover:bg-slate-50 transition-colors">
                           <td className="py-2.5 px-3 font-mono font-bold text-indigo-600 text-[11px]">{item?.code}</td>
                           <td className="py-2.5 px-3 font-black text-slate-900">{item?.name}</td>
                           <td className="py-2.5 px-3 text-slate-600 text-[11px]">
@@ -561,6 +674,16 @@ export const ReportsView: React.FC = () => {
                   )}
                 </tbody>
               </table>
+              <PaginationBar
+                currentPage={inventoryPagination.currentPage}
+                totalPages={inventoryPagination.totalPages}
+                totalItems={inventoryPagination.totalItems}
+                pageSize={inventoryPagination.pageSize}
+                startIndex={inventoryPagination.startIndex}
+                endIndex={inventoryPagination.endIndex}
+                onPageChange={inventoryPagination.setPage}
+                onPageSizeChange={inventoryPagination.setPageSize}
+              />
             </div>
 
           </div>
@@ -636,14 +759,14 @@ export const ReportsView: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-800 font-medium">
-                  {filteredInventory.map((inv, idx) => {
-                    const item = items.find(i => i.id === inv.itemId);
-                    const wh = warehouses.find(w => w.id === inv.warehouseId);
+                  {inventoryPagination.pageItems.map((inv, idx) => {
+                    const item = itemById.get(inv.itemId);
+                    const wh = warehouseById.get(inv.warehouseId);
                     const price = item?.price || item?.unitPrice || 0;
                     const totalVal = inv.quantity * price;
 
                     return (
-                      <tr key={idx} className="hover:bg-slate-50 transition-colors">
+                      <tr key={`${inv.warehouseId}-${inv.itemId}-val-${idx}`} className="hover:bg-slate-50 transition-colors">
                         <td className="py-2.5 px-3 font-mono font-bold text-indigo-600">{item?.code}</td>
                         <td className="py-2.5 px-3 font-black text-slate-900">{item?.name}</td>
                         <td className="py-2.5 px-3 text-slate-500">{item?.group || '—'}</td>
@@ -656,6 +779,16 @@ export const ReportsView: React.FC = () => {
                   })}
                 </tbody>
               </table>
+              <PaginationBar
+                currentPage={inventoryPagination.currentPage}
+                totalPages={inventoryPagination.totalPages}
+                totalItems={inventoryPagination.totalItems}
+                pageSize={inventoryPagination.pageSize}
+                startIndex={inventoryPagination.startIndex}
+                endIndex={inventoryPagination.endIndex}
+                onPageChange={inventoryPagination.setPage}
+                onPageSizeChange={inventoryPagination.setPageSize}
+              />
             </div>
 
           </div>

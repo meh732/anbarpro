@@ -1,4 +1,5 @@
 // Web Notification & Audio Alert Engine for Desktop Browsers & Mobile Devices (PWA)
+import { isElectronRuntime, isTauriRuntime } from './hardwareLicense';
 
 export type SoundType = 'notification' | 'message' | 'urgent_message' | 'cartable' | 'alert' | 'success';
 
@@ -165,28 +166,62 @@ export interface BrowserNotificationOptions {
   requireInteraction?: boolean;
 }
 
-/**
- * Check if the current browser environment supports the Web Notification API
- */
-export function isBrowserNotificationSupported(): boolean {
-  return typeof window !== 'undefined' && 'Notification' in window;
+function getElectronNotifyBridge(): any | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as any).__ANBARMEH_ELECTRON__;
+  return bridge && typeof bridge.showNotification === 'function' ? bridge : null;
+}
+
+function getTauriNotificationApi(): any | null {
+  if (typeof window === 'undefined') return null;
+  const api = (window as any).__TAURI__?.notification;
+  return api && typeof api.sendNotification === 'function' ? api : null;
 }
 
 /**
- * Get current browser notification permission status ('granted', 'denied', 'default', or 'unsupported')
+ * Check if the current environment supports OS notifications (Electron, Tauri, or Web Notification API)
+ */
+export function isBrowserNotificationSupported(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (getElectronNotifyBridge() || getTauriNotificationApi()) return true;
+  return 'Notification' in window && window.isSecureContext;
+}
+
+/**
+ * Get current notification permission status ('granted', 'denied', 'default', or 'unsupported')
  */
 export function getBrowserNotificationPermission(): NotificationPermission | 'unsupported' {
-  if (!isBrowserNotificationSupported()) {
+  if (typeof window === 'undefined') return 'unsupported';
+  // Native Electron / Tauri shells handle OS notifications directly without browser permission popups
+  if (getElectronNotifyBridge() || getTauriNotificationApi()) {
+    return 'granted';
+  }
+  if (!('Notification' in window)) {
+    return 'unsupported';
+  }
+  // On plain non-loopback HTTP LAN browsers, native Notification API is restricted by browser policy
+  if (!window.isSecureContext) {
     return 'unsupported';
   }
   return Notification.permission;
 }
 
 /**
- * Request notification permission from user
+ * Request notification permission from user (returns 'granted' immediately inside native desktop apps)
  */
 export async function requestBrowserNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
-  if (!isBrowserNotificationSupported()) {
+  if (typeof window === 'undefined') return 'unsupported';
+
+  if (getElectronNotifyBridge() || getTauriNotificationApi()) {
+    soundEngine.play('success');
+    sendNativeBrowserNotification('اعلان‌های بومی دسکتاپ فعال هستند', {
+      body: 'کلیه رویدادهای کارتابل، درخواست‌ها و پیام‌ها به‌صورت مستقیم در نوتیفیکیشن ویندوز نمایش داده می‌شوند.',
+      soundType: 'success',
+    });
+    return 'granted';
+  }
+
+  if (!('Notification' in window) || !window.isSecureContext) {
     return 'unsupported';
   }
 
@@ -194,10 +229,9 @@ export async function requestBrowserNotificationPermission(): Promise<Notificati
     const permission = await Notification.requestPermission();
     if (permission === 'granted') {
       soundEngine.play('success');
-      // Fire a welcome test notification
-      sendNativeBrowserNotification('اعلان‌های AnbarMeh فعال شدند', {
+      sendNativeBrowserNotification('اعلان‌های انبار‌مه فعال شدند', {
         body: 'از این پس کلیه رویدادهای کارتابل، درخواست‌ها و پیام‌ها در مرورگر و موبایل شما اعلان خواهند شد.',
-        soundType: 'success'
+        soundType: 'success',
       });
     }
     return permission;
@@ -209,9 +243,29 @@ export async function requestBrowserNotificationPermission(): Promise<Notificati
 
 // Global listener for tab navigation on notification click
 let onNotificationClickCallback: ((tabId: string, metadata?: any) => void) | null = null;
+let electronClickSubscribed = false;
+let swMessageSubscribed = false;
 
 export function registerNotificationNavigationHandler(callback: (tabId: string, metadata?: any) => void) {
   onNotificationClickCallback = callback;
+  const electronBridge = getElectronNotifyBridge();
+  if (electronBridge && typeof electronBridge.onNotificationClick === 'function' && !electronClickSubscribed) {
+    electronClickSubscribed = true;
+    electronBridge.onNotificationClick((data: { linkTab?: string; metadata?: any }) => {
+      if (data?.linkTab && onNotificationClickCallback) {
+        onNotificationClickCallback(data.linkTab, data.metadata);
+      }
+    });
+  }
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !swMessageSubscribed) {
+    swMessageSubscribed = true;
+    navigator.serviceWorker.addEventListener('message', (event: MessageEvent) => {
+      const payload = event.data;
+      if (payload?.type === 'NOTIFICATION_CLICK' && payload?.linkTab && onNotificationClickCallback) {
+        onNotificationClickCallback(payload.linkTab, payload.metadata);
+      }
+    });
+  }
 }
 
 /**
@@ -233,7 +287,7 @@ export function flashDocumentTitle(alertText: string, durationSeconds: number = 
   }
 
   let isAlert = true;
-  let remainingSteps = durationSeconds * 2; // flash every 500ms
+  let remainingSteps = durationSeconds * 2;
 
   titleFlashTimer = setInterval(() => {
     if (document.hasFocus() || remainingSteps <= 0) {
@@ -259,7 +313,8 @@ export function flashDocumentTitle(alertText: string, durationSeconds: number = 
 }
 
 /**
- * Send a native notification to the OS desktop / mobile notification center
+ * Send a native notification to Electron Windows Action Center, Tauri OS notification center,
+ * or browser/PWA ServiceWorker/Web Notification API (with graceful audio + title-flash fallback on HTTP LAN).
  */
 export function sendNativeBrowserNotification(
   title: string,
@@ -272,37 +327,111 @@ export function sendNativeBrowserNotification(
     soundEngine.play('notification');
   }
 
-  // 2. Check if browser notification is supported and allowed
-  if (!isBrowserNotificationSupported()) {
+  // 2. Native Electron OS Notification (Server & Client editions)
+  const electronBridge = getElectronNotifyBridge();
+  if (electronBridge) {
+    void electronBridge
+      .showNotification({
+        title,
+        body: options.body,
+        linkTab: options.linkTab,
+        metadata: options.metadata,
+      })
+      .catch(() => {});
+    return null;
+  }
+
+  // 3. Native Tauri OS Notification
+  const tauriNotify = getTauriNotificationApi();
+  if (tauriNotify && isTauriRuntime()) {
+    try {
+      void Promise.resolve(
+        tauriNotify.sendNotification({
+          title,
+          body: options.body,
+          icon: options.icon || undefined,
+        })
+      ).catch(() => {});
+      return null;
+    } catch {}
+  }
+
+  // 4. Web / PWA Notification API (HTTPS / localhost / trusted LAN browsers)
+  if (typeof window === 'undefined' || !('Notification' in window) || !window.isSecureContext) {
+    if (isElectronRuntime() || isTauriRuntime()) {
+      return null;
+    }
+    flashDocumentTitle(title, 6);
     return null;
   }
 
   if (Notification.permission !== 'granted') {
+    flashDocumentTitle(title, 6);
+    return null;
+  }
+
+  const notifOptions: NotificationOptions & { vibrate?: number[]; renotify?: boolean } = {
+    body: options.body,
+    icon: options.icon || '/icon-192.png',
+    badge: options.badge || '/icon-192.png',
+    tag: options.tag || `anbarmeh-${Date.now()}`,
+    silent: options.silent ?? true,
+    renotify: true,
+    requireInteraction: options.requireInteraction ?? false,
+    vibrate: options.vibrate || [180, 80, 180],
+    data: {
+      linkTab: options.linkTab,
+      metadata: options.metadata,
+      timestamp: Date.now(),
+    },
+  };
+
+  if (options.vibrate && 'vibrate' in navigator) {
+    try { navigator.vibrate(options.vibrate); } catch {}
+  } else if ('vibrate' in navigator) {
+    try { navigator.vibrate([180, 80, 180]); } catch {}
+  }
+
+  // Prefer ServiceWorker registration.showNotification so Android Chrome & installed PWAs always succeed
+  if ('serviceWorker' in navigator && !isElectronRuntime() && !isTauriRuntime()) {
+    navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => {
+        if (reg && typeof reg.showNotification === 'function') {
+          return reg.showNotification(title, notifOptions).catch(() => {
+            try {
+              const fallback = new Notification(title, notifOptions);
+              fallback.onclick = (event) => {
+                event.preventDefault();
+                try { window.focus(); } catch {}
+                if (options.linkTab && onNotificationClickCallback) {
+                  onNotificationClickCallback(options.linkTab, options.metadata);
+                }
+                fallback.close();
+              };
+            } catch {}
+          });
+        }
+        try {
+          const n = new Notification(title, notifOptions);
+          n.onclick = (event) => {
+            event.preventDefault();
+            try { window.focus(); } catch {}
+            if (options.linkTab && onNotificationClickCallback) {
+              onNotificationClickCallback(options.linkTab, options.metadata);
+            }
+            n.close();
+          };
+        } catch {}
+        return undefined;
+      })
+      .catch(() => {
+        flashDocumentTitle(title, 6);
+      });
     return null;
   }
 
   try {
-    const notifOptions: NotificationOptions = {
-      body: options.body,
-      icon: options.icon || '/favicon.ico',
-      badge: options.badge || '/favicon.ico',
-      tag: options.tag || `anbarmeh-${Date.now()}`,
-      silent: true, // we handle our own Web Audio chime
-      requireInteraction: options.requireInteraction ?? false,
-      data: {
-        linkTab: options.linkTab,
-        metadata: options.metadata,
-        timestamp: Date.now()
-      }
-    };
-
-    // Mobile vibration pattern if supported (distinctive strong buzz for messages)
-    if (options.vibrate && 'vibrate' in navigator) {
-      navigator.vibrate(options.vibrate);
-    } else if ('vibrate' in navigator) {
-      navigator.vibrate([200, 100, 200, 100, 200]);
-    }
-
     const notification = new Notification(title, notifOptions);
 
     notification.onclick = function (event) {
@@ -320,6 +449,7 @@ export function sendNativeBrowserNotification(
     return notification;
   } catch (err) {
     console.warn('Native notification dispatch failed, fallback active:', err);
+    flashDocumentTitle(title, 6);
     return null;
   }
 }

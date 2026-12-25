@@ -54,7 +54,8 @@ export const BackupView: React.FC = () => {
   const [includeAttachments, setIncludeAttachments] = useState(false);
   const [isCreatingSqlBackup, setIsCreatingSqlBackup] = useState(false);
   const [isUploadingRestore, setIsUploadingRestore] = useState(false);
-  const [serverBackupsDir, setServerBackupsDir] = useState<string>('data/backups');
+  const [serverBackupsDir, setServerBackupsDir] = useState<string>('backups');
+  const [serverArchiveBackupsDir, setServerArchiveBackupsDir] = useState<string>('');
   const [diskBackups, setDiskBackups] = useState<Array<{
     fileName: string;
     filePath: string;
@@ -178,6 +179,16 @@ export const BackupView: React.FC = () => {
   const [githubChecking, setGithubChecking] = useState(false);
   const [githubApplying, setGithubApplying] = useState(false);
   const [githubFeedback, setGithubFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [clientReleasesDir, setClientReleasesDir] = useState<string>('');
+  const [clientReleases, setClientReleases] = useState<Array<{
+    fileName: string;
+    version: string;
+    platform: string;
+    sizeLabel: string;
+    downloadUrl: string;
+    modifiedAt: string;
+  }>>([]);
+  const [clientReleasesCopied, setClientReleasesCopied] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -225,7 +236,21 @@ export const BackupView: React.FC = () => {
       if (res.ok) {
         const data = await res.json();
         if (data?.backupsDir) setServerBackupsDir(data.backupsDir);
+        if (data?.archiveBackupsDir) setServerArchiveBackupsDir(data.archiveBackupsDir);
         if (Array.isArray(data?.diskFiles)) setDiskBackups(data.diskFiles);
+      }
+    } catch {}
+  }, [getApiUrl]);
+
+  const fetchClientReleases = useCallback(async () => {
+    try {
+      const res = await authFetch(getApiUrl('/api/client-releases/list'));
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success) {
+          if (data.primaryDir) setClientReleasesDir(String(data.primaryDir));
+          if (Array.isArray(data.releases)) setClientReleases(data.releases);
+        }
       }
     } catch {}
   }, [getApiUrl]);
@@ -234,7 +259,8 @@ export const BackupView: React.FC = () => {
     fetchServerDiskBackups();
     fetchDatabaseStatus();
     fetchGitHubUpdateStatus();
-  }, [fetchServerDiskBackups, fetchDatabaseStatus, fetchGitHubUpdateStatus, backupHistory]);
+    fetchClientReleases();
+  }, [fetchServerDiskBackups, fetchDatabaseStatus, fetchGitHubUpdateStatus, fetchClientReleases, backupHistory]);
 
   const triggerHiddenDownload = (url: string, fallbackName = 'anbarmeh-backup.sql.gz') => {
     void downloadWithAuth(url, fallbackName);
@@ -1508,6 +1534,13 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                 <div className="text-[11px] text-slate-400 mt-0.5">
                   حجم دیتابیس: {serverInfo?.storage?.sizeKb || serverInfo?.dataSizeKb || 24} KB ({dbStatus?.primaryEngine === 'postgresql' ? 'PostgreSQL 16 + SQLite WAL' : 'SQLite WAL Mirror'})
                 </div>
+                {Array.isArray(dbStatus?.postgresql?.missingBinaries) && dbStatus.postgresql.missingBinaries.length > 0 && (
+                  <div className="mt-1.5 p-2 rounded-lg bg-rose-50 border border-rose-200 text-[10px] font-bold text-rose-800 leading-relaxed">
+                    بسته آفلاین PostgreSQL در مسیر نصب ناقص است (فایل‌های غایب:{' '}
+                    <span className="font-mono dir-ltr">{dbStatus.postgresql.missingBinaries.join(', ')}</span>).
+                    برای فعال‌سازی واقعی PostgreSQL 16، نصب‌کننده جدید سرور باید با بسته کامل ساخته و نصب شود.
+                  </div>
+                )}
               </div>
 
               <div className="p-4 bg-slate-50 border border-slate-200/80 rounded-xl">
@@ -1862,6 +1895,80 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                   )}
                 </div>
               )}
+
+              {/* Local Client Releases Folder (Electron / Tauri Auto-Update Distribution) */}
+              <div className="mt-4 pt-4 border-t border-slate-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h5 className="text-xs font-bold text-slate-900">
+                      پوشه انتشار آپدیت کلاینت‌ها (Electron / Tauri)
+                    </h5>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      فایل‌های نصاب بیلدشده کلاینت (دارای شماره نسخه مثل <span className="font-mono">1.0.2</span> در نام فایل) را داخل این پوشه قرار دهید؛ کلاینت‌ها به‌صورت خودکار نسخه جدید را تشخیص داده و پیشنهاد دانلود/نصب می‌دهند.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void fetchClientReleases()}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-[11px] font-bold text-slate-700 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>بررسی مجدد پوشه</span>
+                  </button>
+                </div>
+
+                {clientReleasesDir && (
+                  <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                    <code className="text-[11px] font-mono text-slate-700 truncate flex-1 text-left" dir="ltr">
+                      {clientReleasesDir}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (navigator.clipboard && window.isSecureContext) {
+                          void navigator.clipboard.writeText(clientReleasesDir).catch(() => {});
+                        }
+                        setClientReleasesCopied(true);
+                        setTimeout(() => setClientReleasesCopied(false), 1800);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                    >
+                      {clientReleasesCopied ? 'کپی شد' : 'کپی مسیر'}
+                    </button>
+                  </div>
+                )}
+
+                {clientReleases.length === 0 ? (
+                  <div className="text-[11px] text-slate-500 bg-slate-50/70 border border-dashed border-slate-200 rounded-xl p-3">
+                    هنوز فایل نصاب کلاینت (.exe یا .msi) داخل پوشه قرار داده نشده است. پس از اجرای <span className="font-mono font-semibold">npm run electron:build:client</span> یا <span className="font-mono font-semibold">npm run tauri:build</span> فایل خروجی را در مسیر بالا کپی کنید.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {clientReleases.map((item) => (
+                      <div key={item.fileName} className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-white text-xs">
+                        <div className="min-w-0">
+                          <div className="font-mono font-semibold text-slate-800 truncate text-left" dir="ltr">{item.fileName}</div>
+                          <div className="text-[10px] text-slate-500 mt-0.5 flex items-center gap-2">
+                            <span className="font-bold text-teal-700">v{item.version}</span>
+                            <span>•</span>
+                            <span>{item.platform === 'tauri-client' ? 'Tauri' : item.platform === 'electron-client' ? 'Electron Client' : 'Desktop Client'}</span>
+                            <span>•</span>
+                            <span>{item.sizeLabel}</span>
+                          </div>
+                        </div>
+                        <a
+                          href={getApiUrl(item.downloadUrl)}
+                          download={item.fileName}
+                          className="px-2.5 py-1 rounded-lg bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)] border border-[var(--erp-accent-border)] text-[11px] font-bold flex items-center gap-1 hover:opacity-90"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>دانلود</span>
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           ) : (
             <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -2457,8 +2564,13 @@ echo "SUCCESS! Service is LIVE at http://\${DOMAIN} or https://\${DOMAIN}"
                   {t('backupHistory', 'تاریخچه نسخه‌های پشتیبان (ذخیره‌شده در دیسک سرور مرکزی)')}
                 </h3>
                 <p className="text-[11px] text-slate-500 mt-0.5 font-mono dir-ltr text-right">
-                  مسیر پوشه بکاپ روی سرور: <strong className="text-indigo-700">{serverBackupsDir}</strong>
+                  مسیر پوشه بکاپ (محل نصب): <strong className="text-indigo-700">{serverBackupsDir}</strong>
                 </p>
+                {serverArchiveBackupsDir && serverArchiveBackupsDir !== serverBackupsDir && (
+                  <p className="text-[10px] text-slate-400 mt-0.5 font-mono dir-ltr text-right">
+                    کپی محافظت‌شده ضدحذف: <span>{serverArchiveBackupsDir}</span>
+                  </p>
+                )}
               </div>
               <button
                 type="button"

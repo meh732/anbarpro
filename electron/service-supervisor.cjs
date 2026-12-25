@@ -25,6 +25,7 @@ let embeddedPgDataDir = null;
 let supervisorPidFile = null;
 let supervisorLogFile = null;
 let supervisorStateFile = null;
+let missingPgBinaries = [];
 let lastWrittenStateKey = '';
 let lastStateWriteMs = 0;
 
@@ -170,6 +171,8 @@ function writeSupervisorState(extra = {}) {
       dataDir: path.dirname(supervisorStateFile),
       activePort,
       activePgPort,
+      pgBinDir: embeddedPgBinDir,
+      missingPgBinaries,
       childPid: serverProcess?.pid || null,
       updatedAt: new Date().toISOString(),
       ...extra,
@@ -382,6 +385,12 @@ async function ensureEmbeddedPostgresReady(dataDir) {
   }
 
   const ext = process.platform === 'win32' ? '.exe' : '';
+  const requiredExes = ['postgres', 'initdb', 'pg_ctl', 'psql', 'pg_dump'];
+  const missing = requiredExes
+    .map((name) => `${name}${ext}`)
+    .filter((file) => !fs.existsSync(path.join(pgBin, file)));
+  missingPgBinaries = missing;
+
   const initdbExe = path.join(pgBin, `initdb${ext}`);
   const pgCtlExe = path.join(pgBin, `pg_ctl${ext}`);
   const psqlExe = path.join(pgBin, `psql${ext}`);
@@ -392,6 +401,15 @@ async function ensureEmbeddedPostgresReady(dataDir) {
 
   embeddedPgBinDir = pgBin;
   embeddedPgDataDir = pgDataDir;
+
+  if (missing.length > 0) {
+    appendSupervisorLog(
+      'ERR',
+      `Embedded PostgreSQL 16 bundle in "${pgBin}" is INCOMPLETE! Missing: ${missing.join(', ')}. Rebuild Server Setup installer with full vendor/pgsql binaries.`
+    );
+    writeSupervisorState({ pgReady: false, missingPgBinaries: missing });
+    return false;
+  }
 
   let existingCfg = null;
   if (fs.existsSync(pgConfigFile)) {
@@ -785,6 +803,7 @@ async function startCentralServer(dataDir) {
     UV_THREADPOOL_SIZE: uvPoolSize,
     PORT: String(activePort),
     DATA_DIR: dataDir,
+    ANBARMEH_INSTALL_DIR: path.dirname(process.execPath),
     ...(embeddedPgBinDir ? { ANBARMEH_PG_BIN_DIR: embeddedPgBinDir } : {}),
   };
   delete childEnv.NODE_OPTIONS;

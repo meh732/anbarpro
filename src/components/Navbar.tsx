@@ -3,11 +3,13 @@ import { useApp } from '../context/AppContext';
 import { 
   Bell, ChevronDown, LogOut, QrCode, AlertTriangle, Clock, CheckCircle, 
   Menu, Search, Server, Wifi, RefreshCw, Database, HardDrive, Cpu, CheckCircle2, ShieldCheck, X, Zap,
-  KeyRound, Eye, EyeOff, Shield, Smartphone, LockKeyhole, Lock, Volume2, VolumeX, MessageSquare, Send
+  KeyRound, Eye, EyeOff, Shield, Smartphone, LockKeyhole, Lock, Volume2, VolumeX, MessageSquare, Send, HelpCircle, Sun, Layers
 } from 'lucide-react';
 import { evaluatePasswordStrength } from '../utils/security';
-import { PWAInstallPrompt } from './PWAInstallPrompt';
+import { PWAInstallPrompt, SecureLanGuideModal } from './PWAInstallPrompt';
 import { ServerClientSetupModal } from './ServerClientSetupModal';
+import { triggerSectionGuideToggle } from './ContextualOnboardingHint';
+import { isDesktopAppRuntime, isInternalHttpContext } from '../utils/hardwareLicense';
 
 interface NavbarProps {
   onToggleMobileSidebar: () => void;
@@ -31,6 +33,9 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
   } = useApp();
 
   const [showNotifs, setShowNotifs] = useState(false);
+  const [showSecureLanGuide, setShowSecureLanGuide] = useState(false);
+  const isDesktopApp = isDesktopAppRuntime();
+  const isInsecureLan = isInternalHttpContext();
   const [showUserDropdown, setShowUserDropdown] = useState(false);
   const [showServerModal, setShowServerModal] = useState(false);
   const [showRoleSetupModal, setShowRoleSetupModal] = useState(false);
@@ -135,26 +140,26 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
   const currentTabInfo = tabTitles[activeTab] || { title: 'پنل مدیریت', category: 'سیستم انبار' };
 
   return (
-    <header className="sticky top-0 z-30 bg-white border-b border-[#d5dbe3] px-2.5 sm:px-6 lg:px-8 pt-[max(0.65rem,env(safe-area-inset-top))] pb-2 sm:py-3 print:hidden">
+    <header className="erp-topbar sticky top-0 z-30 border-b px-2.5 sm:px-6 lg:px-8 pt-[max(0.65rem,env(safe-area-inset-top))] pb-2 sm:py-3 print:hidden">
       <div className="flex items-center justify-between gap-1.5 sm:gap-4">
         
         {/* Right Section (in RTL): Mobile Hamburger + Breadcrumb */}
         <div className="flex items-center gap-1.5 sm:gap-3 md:gap-4 min-w-0">
           <button
             onClick={onToggleMobileSidebar}
-            className="lg:hidden p-2 bg-[#f4f6f9] hover:bg-slate-200 text-slate-700 rounded-lg border border-[#d5dbe3] transition-colors cursor-pointer shrink-0"
+            className="lg:hidden p-2 bg-[var(--erp-surface-subtle)] hover:bg-[var(--erp-surface-muted)] text-[var(--erp-text-secondary)] rounded-[var(--erp-btn-radius)] border border-[var(--erp-border)] transition-colors cursor-pointer shrink-0"
             title="باز کردن منو"
           >
             <Menu className="w-4.5 h-4.5" />
           </button>
 
           <div className="min-w-0">
-            <div className="hidden sm:flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
+            <div className="hidden sm:flex items-center gap-1.5 text-[11px] font-medium text-[var(--erp-text-muted)]">
               <span className="truncate">{companyName || 'انبار هوشمند'}</span>
               <span>/</span>
-              <span className="text-[#1e3a5f] font-semibold shrink-0">{currentTabInfo.category}</span>
+              <span className="text-[var(--erp-accent-text)] font-semibold shrink-0">{currentTabInfo.category}</span>
             </div>
-            <h1 className="text-xs sm:text-base md:text-lg font-bold text-slate-900 tracking-tight truncate max-w-[130px] sm:max-w-none">
+            <h1 className="text-xs sm:text-base md:text-lg font-bold text-[var(--erp-text)] tracking-tight truncate max-w-[130px] sm:max-w-none">
               {currentTabInfo.title}
             </h1>
           </div>
@@ -173,7 +178,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
             return (
               <button
                 onClick={() => setShowServerModal(true)}
-                className={`flex items-center gap-1 sm:gap-1.5 p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                className={`min-h-[38px] flex items-center gap-1.5 px-2 sm:px-2.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   isServerNode
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100/70'
                     : serverSyncStatus === 'connected'
@@ -184,13 +189,10 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
                 }`}
                 title={isServerNode ? 'این سیستم به عنوان سرور مرکزی و میزبان دیتابیس در شبکه فعال است' : 'وضعیت اتصال به سرور مرکزی شبکه'}
               >
-                <span className={`inline-block rounded-full h-2 w-2 shrink-0 ${
-                  isServerNode || serverSyncStatus === 'connected' ? 'bg-emerald-600' : serverSyncStatus === 'syncing' ? 'bg-amber-500' : 'bg-rose-600'
-                }`}></span>
                 <Server className="w-3.5 h-3.5 shrink-0" />
                 <span className="hidden md:inline text-[11px] font-semibold">
                   {isServerNode
-                    ? 'سرور مرکزی فعال'
+                    ? 'سرور مرکزی'
                     : serverSyncStatus === 'connected'
                     ? (isRealtimeLive ? 'متصل و همگام' : 'سرور متصل')
                     : serverSyncStatus === 'syncing'
@@ -205,7 +207,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
           {unreadMessagesCount > 0 && activeTab !== 'chat' && (
             <button
               onClick={() => setActiveTab('chat')}
-              className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1 transition-colors cursor-pointer"
+              className="min-h-[38px] px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               title="پیام جدید دارید"
             >
               <MessageSquare className="w-3.5 h-3.5" />
@@ -216,24 +218,39 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
           {/* Quick Scanner (Tablet / Desktop) */}
           <button
             onClick={() => setIsScannerOpen(true)}
-            className="hidden md:flex bg-[#1e3a5f] hover:bg-[#162d4b] text-white px-3 py-1.5 rounded-lg font-semibold text-xs items-center gap-1.5 transition-colors cursor-pointer"
+            className="hidden md:flex min-h-[38px] bg-[var(--erp-accent)] hover:bg-[var(--erp-accent-hover)] text-white px-3 rounded-[var(--erp-btn-radius)] font-semibold text-xs items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <QrCode className="w-3.5 h-3.5" />
             <span>اسکن</span>
           </button>
 
-          {/* Lite / Simple Theme Toggle */}
+          {/* Standard / Simple Theme Toggle */}
           <button
             onClick={() => setLiteMode(!liteMode)}
-            className={`p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg font-semibold text-[10px] sm:text-xs transition-colors cursor-pointer border flex items-center gap-1 ${
+            className={`min-h-[38px] px-2 sm:px-2.5 rounded-[var(--erp-btn-radius)] font-semibold text-[11px] sm:text-xs transition-colors cursor-pointer border flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               liteMode 
-                ? 'bg-[#edf2f7] text-[#1e3a5f] border-[#94a3b8]' 
-                : 'bg-white hover:bg-[#f4f6f9] text-slate-700 border-[#d5dbe3]'
+                ? 'bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)] border-[var(--erp-accent-border)]' 
+                : 'bg-[var(--erp-surface)] hover:bg-[var(--erp-accent-soft)] text-[var(--erp-text-secondary)] hover:text-[var(--erp-accent-text)] border-[var(--erp-border)]'
             }`}
-            title={liteMode ? 'بازگشت به پوسته استاندارد' : 'فعال‌سازی پوسته ساده و کم‌مصرف'}
+            title={liteMode ? 'تغییر به پوسته استاندارد (سبزآبی و عمق ملایم)' : 'تغییر به پوسته ساده (کاغذی روشن، تخت و بدون سایه)'}
           >
-            <Zap className={`w-3.5 h-3.5 ${liteMode ? 'text-[#1e3a5f]' : 'text-slate-500'}`} />
+            {liteMode ? (
+              <Sun className="w-3.5 h-3.5 text-[var(--erp-accent-text)] shrink-0" />
+            ) : (
+              <Layers className="w-3.5 h-3.5 text-[var(--erp-accent-text)] shrink-0" />
+            )}
             <span className="hidden sm:inline">{liteMode ? 'پوسته ساده' : 'پوسته استاندارد'}</span>
+          </button>
+
+          {/* Contextual Section Guide Toggle (?) */}
+          <button
+            type="button"
+            onClick={() => triggerSectionGuideToggle()}
+            className="min-h-[38px] min-w-[38px] px-2 bg-[var(--erp-surface)] hover:bg-[var(--erp-surface-subtle)] text-[var(--erp-text-secondary)] hover:text-[var(--erp-accent-text)] border border-[var(--erp-border)] rounded-[var(--erp-btn-radius)] transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+            title="راهنمای آموزشی این بخش"
+          >
+            <HelpCircle className="w-4 h-4" />
+            <span className="hidden lg:inline text-[11px] font-semibold">راهنما</span>
           </button>
 
           {/* Notifications Dropdown */}
@@ -249,29 +266,29 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
                   }
                 }
               }}
-              className="p-1.5 sm:p-2 bg-white hover:bg-[#f4f6f9] text-slate-600 border border-[#d5dbe3] rounded-lg relative transition-colors cursor-pointer"
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center bg-[var(--erp-surface)] hover:bg-[var(--erp-surface-subtle)] text-[var(--erp-text-secondary)] border border-[var(--erp-border)] rounded-[var(--erp-btn-radius)] relative transition-colors cursor-pointer"
               title="اعلان‌ها و کارتابل"
             >
-              <Bell className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+              <Bell className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
               {unreadCount > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 bg-rose-600 text-white text-[9px] font-bold rounded-full border-2 border-white flex items-center justify-center tabular-nums">
+                <span className="absolute -top-1 -right-1 w-4 h-4 bg-rose-600 text-white text-[9px] font-bold rounded-full border-2 border-[var(--erp-surface)] flex items-center justify-center tabular-nums">
                   {unreadCount}
                 </span>
               )}
             </button>
 
             {showNotifs && (
-              <div className="absolute left-0 mt-3 w-80 sm:w-96 glass-dropdown rounded-2xl z-50 overflow-hidden flex flex-col shadow-2xl border border-white/80 animate-fadeIn">
-                <div className="p-4 border-b border-slate-200/50 flex items-center justify-between bg-white/50 backdrop-blur-md">
+              <div className="absolute left-0 mt-2.5 w-80 sm:w-96 erp-dropdown z-50 overflow-hidden flex flex-col animate-fadeIn">
+                <div className="p-4 border-b border-[var(--erp-border)] flex items-center justify-between bg-[var(--erp-surface-subtle)]">
                   <div className="flex items-center gap-2">
-                    <Bell className="w-4 h-4 text-indigo-600" />
-                    <span className="font-black text-slate-900 text-sm">اعلان‌ها و کارتابل فوری</span>
+                    <Bell className="w-4 h-4 text-[var(--erp-accent-text)]" />
+                    <span className="font-bold text-[var(--erp-text)] text-sm">اعلان‌ها و کارتابل فوری</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => setSoundEnabled(!soundEnabled)}
                       className={`p-1.5 rounded-lg border text-xs transition-colors cursor-pointer ${
-                        soundEnabled ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'bg-slate-100 border-slate-200 text-slate-400'
+                        soundEnabled ? 'bg-[var(--erp-accent-soft)] border-[var(--erp-accent-border)] text-[var(--erp-accent-text)]' : 'bg-[var(--erp-surface)] border-[var(--erp-border)] text-[var(--erp-text-muted)]'
                       }`}
                       title={soundEnabled ? "صدای اعلان فعال است (کلیک برای بی‌صدا)" : "صدای اعلان غیرفعال است"}
                     >
@@ -280,7 +297,7 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
                     {unreadCount > 0 && (
                       <button 
                         onClick={markAllNotificationsAsRead} 
-                        className="text-xs text-indigo-600 hover:text-indigo-800 font-black cursor-pointer bg-indigo-50 px-2 py-1 rounded-lg"
+                        className="text-xs text-[var(--erp-accent-text)] hover:opacity-85 font-semibold cursor-pointer bg-[var(--erp-accent-soft)] border border-[var(--erp-accent-border)] px-2 py-1 rounded-lg"
                       >
                         علامت‌گذاری همه
                       </button>
@@ -297,17 +314,37 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
                 </div>
 
                 {/* Push Notification Banner */}
-                {browserNotificationPermission !== 'granted' && (
-                  <div className="p-3 bg-indigo-50/90 border-b border-indigo-100 flex items-center justify-between gap-2 text-xs">
-                    <span className="text-indigo-900 font-medium">فعال‌سازی اعلان در ویندوز/موبایل:</span>
+                {isDesktopApp ? (
+                  <div className="px-3 py-2 bg-emerald-50/90 border-b border-emerald-100 flex items-center gap-1.5 text-[11px] text-emerald-800 font-semibold">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>اعلان‌های بومی دسکتاپ (ویندوز) فعال است</span>
+                  </div>
+                ) : isInsecureLan ? (
+                  <div className="p-3 bg-amber-50/90 border-b border-amber-200 flex items-center justify-between gap-2 text-xs">
+                    <span className="text-amber-900 font-medium text-[11px]">برای فعال‌سازی اعلان در HTTP داخلی:</span>
                     <button
+                      type="button"
+                      onClick={() => {
+                        setShowNotifs(false);
+                        setShowSecureLanGuide(true);
+                      }}
+                      className="bg-amber-600 text-white px-2.5 py-1 rounded-lg font-bold text-[11px] hover:bg-amber-700 transition-colors shrink-0 cursor-pointer"
+                    >
+                      فعال‌سازی سریع
+                    </button>
+                  </div>
+                ) : browserNotificationPermission !== 'granted' ? (
+                  <div className="p-3 bg-[var(--erp-accent-soft)] border-b border-[var(--erp-accent-border)] flex items-center justify-between gap-2 text-xs">
+                    <span className="text-[var(--erp-accent-text)] font-medium">فعال‌سازی اعلان در مرورگر/موبایل:</span>
+                    <button
+                      type="button"
                       onClick={() => requestNotificationPermission()}
-                      className="bg-indigo-600 text-white px-2.5 py-1 rounded-lg font-bold text-[11px] hover:bg-indigo-700 transition-colors shadow-xs shrink-0 cursor-pointer"
+                      className="bg-[var(--erp-accent)] text-white px-2.5 py-1 rounded-lg font-bold text-[11px] hover:opacity-90 transition-opacity shrink-0 cursor-pointer"
                     >
                       اجازه دسترسی
                     </button>
                   </div>
-                )}
+                ) : null}
 
                 <div className="max-h-80 overflow-y-auto custom-scrollbar divide-y divide-slate-100/60">
                   {notifications.length === 0 ? (
@@ -398,33 +435,33 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
                   setShowNotifs(false);
                 }
               }}
-              className="flex items-center gap-2 p-1 pl-2.5 bg-white hover:bg-[#f4f6f9] border border-[#d5dbe3] rounded-lg transition-colors cursor-pointer"
+              className="flex items-center gap-2 p-1 pl-2.5 bg-[var(--erp-surface)] hover:bg-[var(--erp-surface-subtle)] border border-[var(--erp-border)] rounded-[var(--erp-btn-radius)] transition-colors cursor-pointer"
             >
-              <div className="w-7 h-7 rounded-md bg-[#1e3a5f] text-white flex items-center justify-center text-xs font-bold">
+              <div className="w-7 h-7 rounded-md bg-[var(--erp-accent)] text-white flex items-center justify-center text-xs font-bold">
                 {currentUser.fullName ? currentUser.fullName.charAt(0) : 'U'}
               </div>
               <div className="text-right hidden md:block">
-                <div className="text-xs font-bold text-slate-900 leading-tight">{currentUser.fullName}</div>
-                <div className="text-[10px] text-slate-500 font-medium">{roleLabels[currentUser.role] || currentUser.role}</div>
+                <div className="text-xs font-bold text-[var(--erp-text)] leading-tight">{currentUser.fullName}</div>
+                <div className="text-[10px] text-[var(--erp-text-muted)] font-medium">{roleLabels[currentUser.role] || currentUser.role}</div>
               </div>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--erp-text-muted)]" />
             </button>
 
             {showUserDropdown && (
-              <div className="absolute left-0 mt-2 w-80 bg-white rounded-xl z-50 overflow-hidden flex flex-col p-3 shadow-lg border border-[#d5dbe3]">
-                <div className="p-3 bg-[#f4f6f9] border border-[#e5e9ef] rounded-lg mb-2.5 flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-lg bg-[#1e3a5f] text-white flex items-center justify-center text-sm font-bold shrink-0">
+              <div className="absolute left-0 mt-2 w-80 erp-dropdown z-50 overflow-hidden flex flex-col p-3">
+                <div className="p-3 bg-[var(--erp-surface-subtle)] border border-[var(--erp-border)] rounded-lg mb-2.5 flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-lg bg-[var(--erp-accent)] text-white flex items-center justify-center text-sm font-bold shrink-0">
                     {currentUser.fullName ? currentUser.fullName.charAt(0) : 'U'}
                   </div>
                   <div className="overflow-hidden flex-1">
-                    <div className="font-bold text-xs text-slate-900 truncate">{currentUser.fullName}</div>
-                    <div className="text-[11px] text-slate-500 font-mono truncate">@{currentUser.username}</div>
+                    <div className="font-bold text-xs text-[var(--erp-text)] truncate">{currentUser.fullName}</div>
+                    <div className="text-[11px] text-[var(--erp-text-muted)] font-mono truncate">@{currentUser.username}</div>
                     <div className="mt-1 flex items-center gap-1.5">
-                      <span className="text-[9px] bg-[#edf2f7] text-[#1e3a5f] px-2 py-0.5 rounded font-semibold border border-[#d5dbe3]">
+                      <span className="text-[9px] bg-[var(--erp-accent-soft)] text-[var(--erp-accent-text)] px-2 py-0.5 rounded font-semibold border border-[var(--erp-accent-border)]">
                         {roleLabels[currentUser.role] || currentUser.role}
                       </span>
                       {currentUser.department && (
-                        <span className="text-[9px] bg-white text-slate-600 px-2 py-0.5 rounded font-medium border border-[#e5e9ef]">
+                        <span className="text-[9px] bg-[var(--erp-surface)] text-[var(--erp-text-secondary)] px-2 py-0.5 rounded font-medium border border-[var(--erp-border)]">
                           {currentUser.department}
                         </span>
                       )}
@@ -462,9 +499,11 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
                     <span className="text-[10px] text-slate-400 font-normal">ایمن‌سازی</span>
                   </button>
 
-                  <div className="pt-1 border-t border-slate-200/50">
-                    <PWAInstallPrompt variant="button" />
-                  </div>
+                  {!isDesktopApp && (
+                    <div className="pt-1 border-t border-slate-200/50">
+                      <PWAInstallPrompt variant="button" />
+                    </div>
+                  )}
                 </div>
 
                 <div className="border-t border-slate-200/50 mt-2 pt-2">
@@ -486,24 +525,28 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
         </div>
       </div>
 
+      {showSecureLanGuide && (
+        <SecureLanGuideModal onClose={() => setShowSecureLanGuide(false)} />
+      )}
+
       {/* Central Linux Server Sync & Diagnostics Modal */}
       {showServerModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full shadow-2xl border border-slate-100 overflow-hidden animate-fadeIn">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-[var(--erp-surface)] rounded-[var(--erp-card-radius)] max-w-lg w-full shadow-[var(--erp-dropdown-shadow)] border border-[var(--erp-border)] overflow-hidden animate-fadeIn">
             {/* Header */}
-            <div className="p-5 bg-[#1e3a5f] text-white flex items-center justify-between">
+            <div className="p-5 bg-[var(--erp-accent)] text-white flex items-center justify-between">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-white/10 border border-white/20 flex items-center justify-center text-white">
+                <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center text-white">
                   <Server className="w-5 h-5" />
                 </div>
                 <div>
                   <h3 className="font-bold text-base text-white">سرور مرکزی و پایگاه داده</h3>
-                  <p className="text-xs text-slate-200">همگام‌سازی لحظه‌ای بین تمام کامپیوترها و کلاینت‌ها</p>
+                  <p className="text-xs text-white/85">همگام‌سازی لحظه‌ای بین تمام کامپیوترها و کلاینت‌ها</p>
                 </div>
               </div>
               <button 
                 onClick={() => setShowServerModal(false)}
-                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center text-white transition-colors cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/15 hover:bg-white/25 flex items-center justify-center text-white transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -642,11 +685,11 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleMobileSidebar }) => {
 
       {/* SECURE USER CHANGE PASSWORD MODAL */}
       {showChangePassModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 animate-fadeIn">
-            <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-5">
-              <div className="flex items-center gap-2.5 text-indigo-700">
-                <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-[var(--erp-surface)] rounded-[var(--erp-card-radius)] max-w-md w-full p-6 shadow-[var(--erp-dropdown-shadow)] border border-[var(--erp-border)] animate-fadeIn">
+            <div className="flex items-center justify-between pb-4 border-b border-[var(--erp-border)] mb-5">
+              <div className="flex items-center gap-2.5 text-[var(--erp-accent-text)]">
+                <div className="w-10 h-10 rounded-xl bg-[var(--erp-accent-soft)] border border-[var(--erp-accent-border)] flex items-center justify-center text-[var(--erp-accent-text)]">
                   <KeyRound className="w-5 h-5" />
                 </div>
                 <div>

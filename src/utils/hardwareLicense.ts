@@ -173,6 +173,38 @@ export function isTauriRuntime(): boolean {
 }
 
 /**
+ * Checks if the frontend is running inside the Electron desktop shell (Server or Client edition).
+ */
+export function isElectronRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const winAny = window as any;
+  if (winAny.__ANBARMEH_ELECTRON__?.isElectron) return true;
+  if (winAny.process?.versions?.electron) return true;
+  try {
+    return /\belectron\//i.test(window.navigator.userAgent || '');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when running inside any native desktop wrapper (Electron Server/Client or Tauri Server/Client).
+ * PWA install prompts must be hidden inside these runtimes because they are already installed desktop apps.
+ */
+export function isDesktopAppRuntime(): boolean {
+  return isElectronRuntime() || isTauriRuntime();
+}
+
+/**
+ * True when running in a regular web browser over plain HTTP on a non-loopback LAN origin
+ * where browser APIs (Notification, Clipboard, Camera, Service Worker) require secure-context trust.
+ */
+export function isInternalHttpContext(): boolean {
+  if (typeof window === 'undefined' || isDesktopAppRuntime()) return false;
+  return window.location.protocol === 'http:' && !window.isSecureContext;
+}
+
+/**
  * Returns the base URL for the local embedded Node/SQL server.
  * Inside Tauri WebView (`https://tauri.localhost`), relative `/api/...` fails because `tauri.localhost` is a static asset protocol.
  * Therefore, in Tauri it must point to `http://127.0.0.1:<port>`.

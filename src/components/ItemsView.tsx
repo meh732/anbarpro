@@ -16,6 +16,9 @@ import { SvgBarcode } from './SvgBarcode';
 import { printElement } from '../utils/printEngine';
 import { matchesItem } from '../utils/searchEngine';
 import { toEnglishDigits } from '../utils/security';
+import { buildItemLookupIndexes } from '../utils/barcodeIndex';
+import { useDebouncedValue, usePaginatedList } from '../hooks/usePerformanceList';
+import { PaginationBar } from './PaginationBar';
 
 const BarcodeVisual: React.FC<{ code: string; name?: string; location?: string }> = ({ code, name, location }) => {
   return (
@@ -313,12 +316,20 @@ export const ItemsView: React.FC = () => {
     return false;
   };
 
-  // Build a lookup of warehouse names for each item for cross-entity search
+  // Precompute O(1) lookup maps for stock totals, warehouses, and selected IDs
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 300);
+  const itemLookupIndexes = useMemo(
+    () => buildItemLookupIndexes(items, inventory, warehouses),
+    [items, inventory, warehouses]
+  );
+  const selectedItemIdSet = useMemo(() => new Set(selectedItemIds), [selectedItemIds]);
+
+  // Build a lookup of warehouse names for each item for cross-entity search (O(N) using warehouseById map)
   const itemWarehouseNamesMap = useMemo(() => {
     const map = new Map<string, string[]>();
     inventory.forEach(inv => {
       if (inv.quantity > 0) {
-        const wh = warehouses.find(w => w.id === inv.warehouseId);
+        const wh = itemLookupIndexes.warehouseById.get(inv.warehouseId);
         if (wh) {
           const list = map.get(inv.itemId) || [];
           list.push(wh.name);
@@ -327,13 +338,13 @@ export const ItemsView: React.FC = () => {
       }
     });
     return map;
-  }, [inventory, warehouses]);
+  }, [inventory, itemLookupIndexes.warehouseById]);
 
   // Filter items matching search and selected category
   const filteredItems = useMemo(() => {
     return items.filter(it => {
       const whNames = itemWarehouseNamesMap.get(it.id);
-      const matchesSearch = matchesItem(it, searchQuery, { warehouseNames: whNames });
+      const matchesSearch = matchesItem(it, debouncedSearchQuery, { warehouseNames: whNames });
       
       const matchesType = selectedType === 'ALL' || it.itemType === selectedType;
       
@@ -345,11 +356,13 @@ export const ItemsView: React.FC = () => {
 
       return matchesSearch && matchesType && matchesGroup;
     });
-  }, [items, searchQuery, selectedType, selectedGroup, itemWarehouseNamesMap]);
+  }, [items, debouncedSearchQuery, selectedType, selectedGroup, itemWarehouseNamesMap]);
 
-  // Selection Handlers
-  const isAllFilteredSelected = filteredItems.length > 0 && filteredItems.every(it => selectedItemIds.includes(it.id));
-  const isSomeFilteredSelected = filteredItems.some(it => selectedItemIds.includes(it.id)) && !isAllFilteredSelected;
+  const itemsPagination = usePaginatedList(filteredItems, 50);
+
+  // Selection Handlers (O(N) via Set instead of O(N^2) Array.includes)
+  const isAllFilteredSelected = filteredItems.length > 0 && filteredItems.every(it => selectedItemIdSet.has(it.id));
+  const isSomeFilteredSelected = filteredItems.some(it => selectedItemIdSet.has(it.id)) && !isAllFilteredSelected;
 
   const handleToggleSelectAll = () => {
     if (isAllFilteredSelected) {
@@ -864,11 +877,9 @@ export const ItemsView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                filteredItems.map(item => {
-                  const isSelected = selectedItemIds.includes(item.id);
-                  const totalStock = inventory
-                    .filter(i => i.itemId === item.id)
-                    .reduce((s, c) => s + c.quantity, 0);
+                itemsPagination.pageItems.map(item => {
+                  const isSelected = selectedItemIdSet.has(item.id);
+                  const totalStock = itemLookupIndexes.totalStockByItemId.get(item.id) || 0;
 
                   const isLow = totalStock < item.minStock;
 
@@ -974,6 +985,16 @@ export const ItemsView: React.FC = () => {
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          currentPage={itemsPagination.currentPage}
+          totalPages={itemsPagination.totalPages}
+          totalItems={itemsPagination.totalItems}
+          pageSize={itemsPagination.pageSize}
+          startIndex={itemsPagination.startIndex}
+          endIndex={itemsPagination.endIndex}
+          onPageChange={itemsPagination.setPage}
+          onPageSizeChange={itemsPagination.setPageSize}
+        />
       </div>
 
       {/* Floating Bulk Action Bar */}

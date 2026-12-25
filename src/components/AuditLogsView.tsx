@@ -1,23 +1,31 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { 
   ShieldCheck, Search, FileText, User, 
   Calendar, CheckCircle2, Lock 
 } from 'lucide-react';
+import { useDebouncedValue, usePaginatedList } from '../hooks/usePerformanceList';
+import { PaginationBar } from './PaginationBar';
 
 export const AuditLogsView: React.FC = () => {
   const { auditLogs } = useApp();
 
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 300);
 
-  const filteredLogs = auditLogs.filter(log => {
-    const term = (searchTerm || '').toLowerCase();
-    return (
-      (log.userName || '').toLowerCase().includes(term) ||
-      (log.action || '').toLowerCase().includes(term) ||
-      (log.details || '').toLowerCase().includes(term)
-    );
-  });
+  const filteredLogs = useMemo(() => {
+    const term = (debouncedSearchTerm || '').trim().toLowerCase();
+    if (!term) return auditLogs;
+    return auditLogs.filter(log => {
+      return (
+        (log.userName || '').toLowerCase().includes(term) ||
+        (log.action || '').toLowerCase().includes(term) ||
+        (log.details || '').toLowerCase().includes(term)
+      );
+    });
+  }, [auditLogs, debouncedSearchTerm]);
+
+  const pagination = usePaginatedList(filteredLogs, 50);
 
   return (
     <div className="space-y-6 animate-fadeIn">
@@ -75,7 +83,7 @@ export const AuditLogsView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                filteredLogs.map(log => (
+                pagination.pageItems.map(log => (
                   <tr key={log.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="whitespace-nowrap p-3.5 font-mono text-slate-500">{log.timestamp}</td>
                     <td className="whitespace-nowrap p-3.5 font-bold text-slate-900">{log.userName}</td>
@@ -93,6 +101,16 @@ export const AuditLogsView: React.FC = () => {
             </tbody>
           </table>
         </div>
+        <PaginationBar
+          currentPage={pagination.currentPage}
+          totalPages={pagination.totalPages}
+          totalItems={pagination.totalItems}
+          pageSize={pagination.pageSize}
+          startIndex={pagination.startIndex}
+          endIndex={pagination.endIndex}
+          onPageChange={pagination.setPage}
+          onPageSizeChange={pagination.setPageSize}
+        />
       </div>
     </div>
   );

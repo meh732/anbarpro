@@ -11,6 +11,9 @@ import { StockMovementExcelImportModal } from './StockMovementExcelImportModal';
 import { generateStockMovementItemsTemplate } from '../utils/excelUtils';
 import { matchesStockDocument } from '../utils/searchEngine';
 import { toEnglishDigits } from '../utils/security';
+import { buildItemLookupIndexes, findItemFast } from '../utils/barcodeIndex';
+import { useDebouncedValue, usePaginatedList } from '../hooks/usePerformanceList';
+import { PaginationBar } from './PaginationBar';
 
 export const StockMovementView: React.FC = () => {
   const { 
@@ -90,19 +93,27 @@ export const StockMovementView: React.FC = () => {
     ClosingBalance: 'بستن سال مالی (سند اختتامیه)',
   };
 
-  // Fast item & warehouse maps for multi-field search
-  const itemsMap = useMemo(() => new Map(items.map(i => [i.id, i])), [items]);
-  const warehousesMap = useMemo(() => new Map(warehouses.map(w => [w.id, w])), [warehouses]);
+  // Fast O(1) item, barcode & warehouse maps for search, quick-scan, and table rendering
+  const debouncedSearchFilter = useDebouncedValue(searchFilter, 300);
+  const itemLookupIndexes = useMemo(
+    () => buildItemLookupIndexes(items, inventory, warehouses),
+    [items, inventory, warehouses]
+  );
+  const itemsMap = itemLookupIndexes.byId;
+  const warehousesMap = itemLookupIndexes.warehouseById;
 
   const filteredStockInDocs = useMemo(() => {
-    if (!searchFilter.trim()) return stockInDocs;
-    return stockInDocs.filter(doc => matchesStockDocument(doc, searchFilter, itemsMap, warehousesMap));
-  }, [stockInDocs, searchFilter, itemsMap, warehousesMap]);
+    if (!debouncedSearchFilter.trim()) return stockInDocs;
+    return stockInDocs.filter(doc => matchesStockDocument(doc, debouncedSearchFilter, itemsMap, warehousesMap));
+  }, [stockInDocs, debouncedSearchFilter, itemsMap, warehousesMap]);
 
   const filteredStockOutDocs = useMemo(() => {
-    if (!searchFilter.trim()) return stockOutDocs;
-    return stockOutDocs.filter(doc => matchesStockDocument(doc, searchFilter, itemsMap, warehousesMap));
-  }, [stockOutDocs, searchFilter, itemsMap, warehousesMap]);
+    if (!debouncedSearchFilter.trim()) return stockOutDocs;
+    return stockOutDocs.filter(doc => matchesStockDocument(doc, debouncedSearchFilter, itemsMap, warehousesMap));
+  }, [stockOutDocs, debouncedSearchFilter, itemsMap, warehousesMap]);
+
+  const stockInPagination = usePaginatedList(filteredStockInDocs, 50);
+  const stockOutPagination = usePaginatedList(filteredStockOutDocs, 50);
 
   // Open Official Document Viewer for Stock In
   const handleViewOfficialInDoc = (doc: StockInDoc) => {
@@ -278,15 +289,11 @@ export const StockMovementView: React.FC = () => {
     showToast('success', `حواله خروج «${doc.docNumber}» تایید نهایی شد و از موجودی کسر گردید.`);
   };
 
-  // Inline barcode/code quick-add inside New/Edit document modal
+  // Inline barcode/code quick-add inside New/Edit document modal (O(1) Map lookup)
   const handleQuickScanAddItem = () => {
-    const raw = toEnglishDigits(quickScanInput).trim().toLowerCase();
+    const raw = toEnglishDigits(quickScanInput).trim();
     if (!raw) return;
-    const found = items.find(
-      it =>
-        (it.barcode && toEnglishDigits(it.barcode).trim().toLowerCase() === raw) ||
-        toEnglishDigits(it.code).trim().toLowerCase() === raw
-    );
+    const found = findItemFast(itemLookupIndexes, raw);
     if (!found) {
       setModalError(`کالایی با بارکد یا کد «${quickScanInput.trim()}» یافت نشد.`);
       return;
@@ -690,8 +697,8 @@ export const StockMovementView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  filteredStockInDocs.map(doc => {
-                    const wh = warehouses.find(w => w.id === doc.warehouseId);
+                  stockInPagination.pageItems.map(doc => {
+                    const wh = warehousesMap.get(doc.warehouseId);
                     return (
                       <tr 
                         key={doc.id} 
@@ -798,8 +805,8 @@ export const StockMovementView: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  filteredStockOutDocs.map(doc => {
-                    const wh = warehouses.find(w => w.id === doc.warehouseId);
+                  stockOutPagination.pageItems.map(doc => {
+                    const wh = warehousesMap.get(doc.warehouseId);
                     return (
                       <tr 
                         key={doc.id} 
@@ -882,6 +889,29 @@ export const StockMovementView: React.FC = () => {
             </table>
           )}
         </div>
+        {activeSubTab === 'IN' ? (
+          <PaginationBar
+            currentPage={stockInPagination.currentPage}
+            totalPages={stockInPagination.totalPages}
+            totalItems={stockInPagination.totalItems}
+            pageSize={stockInPagination.pageSize}
+            startIndex={stockInPagination.startIndex}
+            endIndex={stockInPagination.endIndex}
+            onPageChange={stockInPagination.setPage}
+            onPageSizeChange={stockInPagination.setPageSize}
+          />
+        ) : (
+          <PaginationBar
+            currentPage={stockOutPagination.currentPage}
+            totalPages={stockOutPagination.totalPages}
+            totalItems={stockOutPagination.totalItems}
+            pageSize={stockOutPagination.pageSize}
+            startIndex={stockOutPagination.startIndex}
+            endIndex={stockOutPagination.endIndex}
+            onPageChange={stockOutPagination.setPage}
+            onPageSizeChange={stockOutPagination.setPageSize}
+          />
+        )}
       </div>
 
       {/* Modal Wizard for New / Edit Stock Document */}

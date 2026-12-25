@@ -15,10 +15,23 @@ if (mode !== 'server' && mode !== 'client') {
 const ROOT_DIR = path.resolve(__dirname, '..');
 const VENDOR_DIR = path.join(ROOT_DIR, 'vendor');
 const PGSQL_DIR = path.join(VENDOR_DIR, 'pgsql');
-const PGSQL_BIN_EXE = path.join(PGSQL_DIR, 'bin', 'postgres.exe');
+const PGSQL_BIN_DIR = path.join(PGSQL_DIR, 'bin');
+const PGSQL_BIN_EXE = path.join(PGSQL_BIN_DIR, 'postgres.exe');
+const REQUIRED_PG_EXES = [
+  'postgres.exe',
+  'initdb.exe',
+  'pg_ctl.exe',
+  'psql.exe',
+  'pg_dump.exe',
+  'pg_restore.exe',
+  'createdb.exe',
+  'pg_isready.exe',
+];
+const REQUIRED_PG_SUBDIRS = ['bin', 'lib', 'share'];
 const VCREDIST_DIR = path.join(VENDOR_DIR, 'vcredist');
 const VCREDIST_EXE = path.join(VCREDIST_DIR, 'vc_redist.x64.exe');
 const VC_REDIST_URL = 'https://aka.ms/vs/17/release/vc_redist.x64.exe';
+const ALLOW_MISSING_VCREDIST = process.argv.includes('--allow-missing-vcredist');
 
 const PG_DOWNLOAD_URLS = [
   'https://get.enterprisedb.com/postgresql/postgresql-16.9-1-windows-x64-binaries.zip',
@@ -27,6 +40,23 @@ const PG_DOWNLOAD_URLS = [
   'https://get.enterprisedb.com/postgresql/postgresql-16.4-1-windows-x64-binaries.zip',
   'https://get.enterprisedb.com/postgresql/postgresql-16.2-1-windows-x64-binaries.zip',
 ];
+
+function getMissingPostgresComponents(baseDir = PGSQL_DIR) {
+  const missing = [];
+  for (const sub of REQUIRED_PG_SUBDIRS) {
+    const dirPath = path.join(baseDir, sub);
+    if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
+      missing.push(`${sub}/`);
+    }
+  }
+  const binDir = path.join(baseDir, 'bin');
+  for (const exe of REQUIRED_PG_EXES) {
+    if (!fs.existsSync(path.join(binDir, exe))) {
+      missing.push(`bin/${exe}`);
+    }
+  }
+  return missing;
+}
 
 function runCmd(command, args, extraEnv = {}) {
   const res = spawnSync(command, args, {
@@ -121,6 +151,17 @@ function downloadFile(url, destPath, redirectsLeft = 6) {
 }
 
 function extractZipWindows(zipPath, destDir) {
+  // Prefer built-in tar.exe (Windows 10/11 & Server 2019/2022) because Expand-Archive is slow and can truncate large archives
+  const tarRes = spawnSync('tar', ['-xf', zipPath, '-C', destDir], {
+    cwd: ROOT_DIR,
+    stdio: 'inherit',
+    shell: false,
+  });
+  if (!tarRes.error && tarRes.status === 0 && getMissingPostgresComponents(path.join(destDir, 'pgsql')).length === 0) {
+    return;
+  }
+
+  console.log('   Falling back to PowerShell Expand-Archive...');
   const res = spawnSync(
     'powershell.exe',
     [
@@ -142,7 +183,7 @@ function extractZipWindows(zipPath, destDir) {
     }
   );
   if (res.error || res.status !== 0) {
-    throw new Error(`Expand-Archive failed (exit ${res.status})`);
+    throw new Error(`Archive extraction failed (exit ${res.status})`);
   }
 }
 
@@ -184,13 +225,19 @@ async function ensureBundledVcRedist() {
   try {
     const bytes = await downloadFile(VC_REDIST_URL, VCREDIST_EXE);
     if (bytes > 10 * 1024 * 1024) {
-      console.log(`[OK] Bundled vc_redist.x64.exe (${(bytes / (1024 * 1024)).toFixed(1)} MB) for clean Windows Server 2022 setups.`);
+      console.log(`[OK] Bundled vc_redist.x64.exe (${(bytes / (1024 * 1024)).toFixed(1)} MB) for 100% offline Windows Server setups.`);
       return;
     }
     try { fs.unlinkSync(VCREDIST_EXE); } catch (_) {}
   } catch (err) {
-    console.warn(`[WARN] Could not download vc_redist.x64.exe (${err.message}). App-local runtime DLLs in vendor/pgsql/bin remain bundled.`);
     try { fs.unlinkSync(VCREDIST_EXE); } catch (_) {}
+    if (!ALLOW_MISSING_VCREDIST) {
+      console.error(`[ERROR] Failed to bundle offline vc_redist.x64.exe (${err.message}).`);
+      console.error('Place vc_redist.x64.exe inside vendor/vcredist/vc_redist.x64.exe for a 100% offline installer,');
+      console.error('or re-run with --allow-missing-vcredist only if target Windows Server already has VC++ 2015-2022 x64 installed.');
+      process.exit(1);
+    }
+    console.warn(`[WARN] Proceeding without vc_redist.x64.exe due to --allow-missing-vcredist (${err.message}).`);
   }
 }
 
@@ -207,13 +254,21 @@ function trimBundledPostgres() {
 }
 
 async function ensureBundledPostgres() {
-  console.log('[1/5] Preparing bundled PostgreSQL 16 engine (vendor/pgsql)...');
+  console.log('[1/5] Preparing complete offline PostgreSQL 16 engine (vendor/pgsql)...');
 
-  if (fs.existsSync(PGSQL_BIN_EXE)) {
-    console.log('[OK] vendor/pgsql/bin/postgres.exe is already ready (skipping download).');
-    trimBundledPostgres();
-    ensurePostgresVcRuntimeDlls();
-    return;
+  if (fs.existsSync(PGSQL_DIR)) {
+    const initialMissing = getMissingPostgresComponents(PGSQL_DIR);
+    if (initialMissing.length === 0) {
+      console.log('[OK] vendor/pgsql contains complete PostgreSQL 16 binaries (bin/lib/share verified).');
+      trimBundledPostgres();
+      ensurePostgresVcRuntimeDlls();
+      return;
+    }
+    console.warn(`[WARN] Existing vendor/pgsql is INCOMPLETE! Missing: ${initialMissing.join(', ')}`);
+    console.warn('       Removing incomplete vendor/pgsql so a full offline PostgreSQL 16 bundle can be installed...');
+    try {
+      fs.rmSync(PGSQL_DIR, { recursive: true, force: true });
+    } catch (_) {}
   }
 
   fs.mkdirSync(VENDOR_DIR, { recursive: true });
@@ -237,7 +292,7 @@ async function ensureBundledPostgres() {
   }
 
   if (downloaded && fs.existsSync(zipPath)) {
-    console.log('   Extracting PostgreSQL 16 binaries into vendor/pgsql...');
+    console.log('   Extracting complete PostgreSQL 16 binaries into vendor/pgsql...');
     try {
       extractZipWindows(zipPath, VENDOR_DIR);
     } finally {
@@ -245,13 +300,15 @@ async function ensureBundledPostgres() {
     }
   }
 
-  if (!fs.existsSync(PGSQL_BIN_EXE)) {
+  let missingAfterDownload = getMissingPostgresComponents(PGSQL_DIR);
+  if (missingAfterDownload.length > 0) {
     const localVersions = ['16', '17', '15', '14'];
     for (const ver of localVersions) {
       const localRoot = path.join('C:\\Program Files\\PostgreSQL', ver);
-      if (fs.existsSync(path.join(localRoot, 'bin', 'postgres.exe'))) {
-        console.log(`[FALLBACK] Copying local PostgreSQL ${ver} from ${localRoot}...`);
-        for (const sub of ['bin', 'lib', 'share']) {
+      if (getMissingPostgresComponents(localRoot).length === 0) {
+        console.log(`[FALLBACK] Copying complete local PostgreSQL ${ver} from ${localRoot}...`);
+        try { fs.rmSync(PGSQL_DIR, { recursive: true, force: true }); } catch (_) {}
+        for (const sub of REQUIRED_PG_SUBDIRS) {
           const src = path.join(localRoot, sub);
           const dst = path.join(PGSQL_DIR, sub);
           if (fs.existsSync(src)) {
@@ -261,14 +318,16 @@ async function ensureBundledPostgres() {
         break;
       }
     }
+    missingAfterDownload = getMissingPostgresComponents(PGSQL_DIR);
   }
 
-  if (!fs.existsSync(PGSQL_BIN_EXE)) {
+  if (missingAfterDownload.length > 0) {
     console.error('');
-    console.error('[ERROR] Could not download PostgreSQL 16 binaries and no local PostgreSQL was found.');
-    console.error('Solution: Check internet/VPN access on this build PC, or download the Windows x64');
-    console.error('PostgreSQL 16 binaries ZIP and extract it so that this file exists:');
-    console.error(`  ${PGSQL_BIN_EXE}`);
+    console.error('[ERROR] Bundled PostgreSQL 16 engine is missing critical components!');
+    console.error(`        Missing: ${missingAfterDownload.join(', ')}`);
+    console.error('Refusing to build an incomplete offline installer.');
+    console.error('Solution: Download the official Windows x64 PostgreSQL 16 binaries ZIP and extract it');
+    console.error(`so that all required files exist under: ${PGSQL_DIR}`);
     console.error('Then run build-electron-server-windows.bat again.');
     process.exit(1);
   }
@@ -276,7 +335,7 @@ async function ensureBundledPostgres() {
   console.log('   Trimming non-essential PostgreSQL files (pgAdmin, docs, symbols, include)...');
   trimBundledPostgres();
   ensurePostgresVcRuntimeDlls();
-  console.log('[OK] PostgreSQL 16 engine is ready inside vendor/pgsql.');
+  console.log(`[OK] Complete PostgreSQL 16 engine verified (${REQUIRED_PG_EXES.length} core tools + lib/share) inside vendor/pgsql.`);
 }
 
 function clearWinCodeSignCache() {
@@ -311,13 +370,18 @@ function openOutputFolder(dirPath) {
   }
 }
 
+const { bumpBuildVersion } = require('./bump-build-version.cjs');
+
 async function main() {
+  const versionInfo = bumpBuildVersion({ skip: process.argv.includes('--no-bump') });
+  const targetVersion = versionInfo.version;
+
   console.log('===============================================================================');
   if (mode === 'server') {
-    console.log('  AnbarMeh Enterprise SERVER Edition - Windows Setup Builder (.EXE)');
+    console.log(`  AnbarMeh Enterprise SERVER Edition v${targetVersion} (Build #${versionInfo.buildNumber})`);
     console.log('  Includes: Bundled PostgreSQL 16 + Backend API + Custom Port Setup Wizard');
   } else {
-    console.log('  AnbarMeh Enterprise CLIENT Edition - Lightweight Windows Setup Builder (.EXE)');
+    console.log(`  AnbarMeh Enterprise CLIENT Edition v${targetVersion} (Build #${versionInfo.buildNumber})`);
     console.log('  Zero PostgreSQL / Zero Local Server - Connects to Server Backend API Only');
   }
   console.log('===============================================================================');
@@ -368,9 +432,9 @@ async function main() {
 
     console.log('');
     console.log('===============================================================================');
-    console.log('[SUCCESS] Server Windows Setup built successfully!');
+    console.log(`[SUCCESS] Server Windows Setup v${targetVersion} built successfully!`);
     console.log(`  Output folder: ${outDir}`);
-    console.log('  Full Setup:    dist-electron-server\\AnbarMeh Enterprise Server Setup 1.0.0.exe');
+    console.log(`  Full Setup:    dist-electron-server\\AnbarMeh Enterprise Server Setup ${targetVersion}.exe`);
     console.log('  Hot Update:    dist-electron-server\\server.cjs.gz (upload to GitHub Releases for 2s updates)');
     console.log('===============================================================================');
     openOutputFolder(outDir);
@@ -398,9 +462,11 @@ async function main() {
     const outDir = path.join(ROOT_DIR, 'dist-electron-client');
     console.log('');
     console.log('===============================================================================');
-    console.log('[SUCCESS] Client Windows Setup built successfully!');
+    console.log(`[SUCCESS] Client Windows Setup v${targetVersion} built successfully!`);
     console.log(`  Output folder: ${outDir}`);
-    console.log('  Installer:     dist-electron-client\\AnbarMeh Enterprise Client Setup 1.0.0.exe');
+    console.log(`  Installer:     dist-electron-client\\AnbarMeh Enterprise Client Setup ${targetVersion}.exe`);
+    console.log('  Auto-Update:   Copy this .exe into the Server "client-releases" folder so');
+    console.log('                 all connected Electron/Tauri clients automatically prompt to update.');
     console.log('===============================================================================');
     openOutputFolder(outDir);
   }

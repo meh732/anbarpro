@@ -37,9 +37,10 @@ function execFileAsync(
     );
   });
 }
-import { serverStore, getDefaultServerState, MASKED_SECRET_SENTINEL } from './src/server/serverStore.ts';
+import { serverStore, getDefaultServerState, MASKED_SECRET_SENTINEL, type ServerDatabaseState } from './src/server/serverStore.ts';
 import { sqliteEngine } from './src/server/sqliteEngine.ts';
 import { postgresEngine, generateEnterpriseSqlDump, generateBestPostgresqlBackupAsync } from './src/server/postgresEngine.ts';
+import { reportJobQueue, type HeavyReportJobType } from './src/server/reportJobQueue.ts';
 import { windowsServiceManager } from './src/server/windowsServiceManager.ts';
 import {
   validateGitHubRepoSlug,
@@ -53,6 +54,12 @@ import {
   GitHubUpdateHistoryRecord,
   GitHubUpdateStrategy,
 } from './src/server/githubUpdater.ts';
+import {
+  resolveClientReleasesDirs,
+  listClientReleases,
+  findLatestClientRelease,
+  resolveSafeClientReleaseFile,
+} from './src/server/clientReleases.ts';
 import { 
   dispatchBackupToMessengers, sendTelegramMessage, sendBaleMessage, generateBackupSummary 
 } from './src/server/messengerService.ts';
@@ -326,7 +333,11 @@ function getTrustedClientIp(req: express.Request): string {
   return remoteAddr;
 }
 
-function isAllowedCorsOrigin(origin: string | undefined, reqHostHeader: string | undefined): boolean {
+function isAllowedCorsOrigin(
+  origin: string | undefined,
+  reqHostHeader: string | undefined,
+  forwardedHostHeader?: string | undefined
+): boolean {
   if (!origin) return false;
   const raw = origin.trim();
   if (raw === 'tauri://localhost' || raw === 'https://tauri.localhost' || raw === 'app://localhost') {
@@ -343,6 +354,12 @@ function isAllowedCorsOrigin(origin: string | undefined, reqHostHeader: string |
   }
   if (reqHostHeader && parsed.host.toLowerCase() === reqHostHeader.toLowerCase()) {
     return true;
+  }
+  if (forwardedHostHeader) {
+    const cleanForwarded = String(forwardedHostHeader).split(',')[0].trim().toLowerCase();
+    if (cleanForwarded && parsed.host.toLowerCase() === cleanForwarded) {
+      return true;
+    }
   }
   const host = parsed.hostname.toLowerCase();
   if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'tauri.localhost') {
@@ -759,11 +776,16 @@ async function startServer() {
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(self)');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     res.setHeader('X-DNS-Prefetch-Control', 'off');
-    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const isHttps = req.secure || (process.env.TRUST_PROXY === 'true' && isLoopbackRemoteAddress(req.socket?.remoteAddress) && forwardedProto === 'https');
+    // Emit HSTS only on genuine HTTPS responses so plain HTTP LAN logins are never upgraded to broken HTTPS
+    if (isHttps) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     const scriptPolicy = isProductionAssetMode ? "'self'" : "'self' 'unsafe-inline' 'unsafe-eval'";
     res.setHeader(
       'Content-Security-Policy',
-      `default-src 'self'; script-src ${scriptPolicy}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' http: https: ws: wss:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'`
+      `default-src 'self'; script-src ${scriptPolicy}; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' http: https: ws: wss:; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'`
     );
     if (
       req.path.startsWith('/api/auth') ||
@@ -826,10 +848,15 @@ async function startServer() {
     next();
   });
 
-  // Strict Origin-Validated CORS & Private Network Access for Tauri / LAN clients
+  // Strict Origin-Validated CORS & Private Network Access for Tauri / Electron / Web / Mobile LAN clients
   app.use((req, res, next) => {
     const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (reqOrigin && isAllowedCorsOrigin(reqOrigin, req.headers.host)) {
+    const trustedForwardedHost =
+      process.env.TRUST_PROXY === 'true' && isLoopbackRemoteAddress(req.socket?.remoteAddress)
+        ? (typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : undefined)
+        : undefined;
+    const allowed = reqOrigin ? isAllowedCorsOrigin(reqOrigin, req.headers.host, trustedForwardedHost) : false;
+    if (allowed && reqOrigin) {
       res.setHeader('Access-Control-Allow-Origin', reqOrigin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -837,7 +864,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
     }
     if (req.method === 'OPTIONS') {
-      return res.sendStatus(reqOrigin && !isAllowedCorsOrigin(reqOrigin, req.headers.host) ? 403 : 200);
+      return res.sendStatus(reqOrigin && !allowed ? 403 : 200);
     }
     next();
   });
@@ -1122,13 +1149,7 @@ async function startServer() {
         description: `ورود موفق کاربر ${user.fullName} (${user.username}) به پنل مدیریت با اعتبارسنجی رمزنگاری‌شده`,
         details: { ip: getTrustedClientIp(req), userAgent: req.headers['user-agent'] }
       };
-      serverStore.updateState(
-        {
-          auditLogs: [auditEntry as any, ...(state.auditLogs || []).slice(0, 199)]
-        },
-        undefined,
-        { skipSse: true }
-      );
+      serverStore.appendAuditLogFast(auditEntry as any);
 
       res.json({
         success: true,
@@ -2175,6 +2196,75 @@ async function startServer() {
   });
 
   // =========================================================================
+  //  LOCAL CLIENT RELEASES FOLDER (Electron / Tauri Client Auto-Updates)
+  // =========================================================================
+  // Ensure the server-side client-releases folder exists immediately at boot
+  try {
+    resolveClientReleasesDirs(NODE_CONFIG_DIR);
+  } catch {}
+
+  app.get('/api/client-releases/latest', (req, res) => {
+    try {
+      const runtimeHint = typeof req.query.runtime === 'string' ? req.query.runtime : '';
+      const currentVersion = typeof req.query.currentVersion === 'string' ? req.query.currentVersion : '';
+      const result = findLatestClientRelease(NODE_CONFIG_DIR, runtimeHint, currentVersion);
+      res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'خطا در بررسی نسخه جدید کلاینت‌ها.',
+      });
+    }
+  });
+
+  app.get('/api/client-releases/list', requireAdmin, (_req, res) => {
+    try {
+      const listing = listClientReleases(NODE_CONFIG_DIR);
+      res.json({
+        success: true,
+        ...listing,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'خطا در خواندن پوشه فایل‌های کلاینت.',
+      });
+    }
+  });
+
+  app.get('/api/client-releases/download/:filename', (req, res) => {
+    try {
+      const resolved = resolveSafeClientReleaseFile(NODE_CONFIG_DIR, req.params.filename);
+      if (!resolved) {
+        return res.status(404).json({
+          success: false,
+          error: 'فایل نصاب موردنظر یافت نشد.',
+        });
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Length', String(resolved.sizeBytes));
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${resolved.fileName.replace(/["\\\r\n]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(resolved.fileName)}`
+      );
+      const stream = fs.createReadStream(resolved.filePath);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      stream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, error: 'خطا در دانلود فایل نصاب کلاینت.' });
+      }
+    }
+  });
+
+  // =========================================================================
   //  FIRST-RUN ATOMIC INSTALLATION BOOTSTRAP (Company + Master Admin)
   // =========================================================================
   app.post('/api/setup/complete', sensitiveRateLimiter, async (req, res) => {
@@ -2287,62 +2377,70 @@ async function startServer() {
   //  CENTRALIZED SERVER DATA & REAL-TIME MULTI-CLIENT SYNC ENDPOINTS
   // =========================================================================
 
-  // Version-keyed response cache for GET /api/data so 50+ simultaneous syncs serialize & gzip ONCE per state version
-  let cachedDataVersion: number | null = null;
-  let cachedDataEtag = '';
-  let cachedDataJsonBuf: Buffer | null = null;
-  let cachedDataGzipBuf: Buffer | null = null;
-
-  const getSerializedDataSnapshot = (state: ReturnType<typeof serverStore.getState>) => {
-    if (cachedDataVersion !== state.version || !cachedDataJsonBuf) {
-      const jsonStr = JSON.stringify({
-        success: true,
-        version: state.version,
-        lastUpdated: state.lastUpdated,
-        data: sanitizeStateForClient(state),
+  // Non-blocking async gzip helper (runs on libuv threadpool so 100 concurrent users never stall the event loop)
+  const gzipAsync = (buf: Buffer): Promise<Buffer> =>
+    new Promise((resolve, reject) => {
+      zlib.gzip(buf, { level: 4 }, (err, compressed) => {
+        if (err) reject(err);
+        else resolve(compressed);
       });
-      cachedDataVersion = state.version;
-      cachedDataEtag = `"v-${state.version}"`;
-      cachedDataJsonBuf = Buffer.from(jsonStr, 'utf-8');
-      // Use fast zlib level 4 so compression takes <2ms on 1-vCPU while saving ~85% LAN bandwidth
-      cachedDataGzipBuf = zlib.gzipSync(cachedDataJsonBuf, { level: 4 });
+    });
+
+  type DataSnapshotEntry = { etag: string; jsonBuf: Buffer; gzipBuf: Buffer };
+
+  // Version-keyed async response cache for GET /api/data (deduplicated per version & bounded per-user LRU max 150)
+  let cachedSnapshotVersion: number | null = null;
+  let adminSnapshotPromise: Promise<DataSnapshotEntry> | null = null;
+  const userSnapshotCache = new Map<string, Promise<DataSnapshotEntry>>();
+  const MAX_USER_SNAPSHOT_CACHE = 150;
+
+  const ensureSnapshotCacheVersion = (version: number) => {
+    if (cachedSnapshotVersion !== version) {
+      cachedSnapshotVersion = version;
+      adminSnapshotPromise = null;
+      userSnapshotCache.clear();
     }
-    return {
-      etag: cachedDataEtag,
-      jsonBuf: cachedDataJsonBuf,
-      gzipBuf: cachedDataGzipBuf,
-    };
   };
 
-  // 1. GET /api/data - Full state retrieval (user-scoped DM/audit/config isolation + zero-recompute cache for SystemAdmin)
-  app.get('/api/data', requireAuth, (req, res) => {
-    try {
-      const authUser = (req as any).authUser;
-      const state = serverStore.getState();
+  const getAdminDataSnapshotAsync = (state: ReturnType<typeof serverStore.getState>): Promise<DataSnapshotEntry> => {
+    ensureSnapshotCacheVersion(state.version);
+    if (!adminSnapshotPromise) {
+      adminSnapshotPromise = (async () => {
+        const jsonBuf = Buffer.from(
+          JSON.stringify({
+            success: true,
+            version: state.version,
+            lastUpdated: state.lastUpdated,
+            data: sanitizeStateForClient(state),
+          }),
+          'utf-8'
+        );
+        const gzipBuf = await gzipAsync(jsonBuf);
+        return { etag: `"v-${state.version}"`, jsonBuf, gzipBuf };
+      })().catch((err) => {
+        adminSnapshotPromise = null;
+        throw err;
+      });
+    }
+    return adminSnapshotPromise;
+  };
 
-      if (authUser.role === 'SystemAdmin') {
-        const snapshot = getSerializedDataSnapshot(state);
-        if (req.headers['if-none-match'] === snapshot.etag) {
-          return res.status(304).end();
-        }
-        res.setHeader('ETag', snapshot.etag);
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  const getUserDataSnapshotAsync = (
+    state: ReturnType<typeof serverStore.getState>,
+    authUser: any
+  ): Promise<DataSnapshotEntry> => {
+    ensureSnapshotCacheVersion(state.version);
+    const uid = String(authUser?.id || 'anon');
+    const existing = userSnapshotCache.get(uid);
+    if (existing) return existing;
 
-        const acceptEncoding = String(req.headers['accept-encoding'] || '');
-        if (snapshot.gzipBuf && acceptEncoding.includes('gzip')) {
-          res.setHeader('Content-Encoding', 'gzip');
-          return res.send(snapshot.gzipBuf);
-        }
-        return res.send(snapshot.jsonBuf);
-      }
+    if (userSnapshotCache.size >= MAX_USER_SNAPSHOT_CACHE) {
+      const oldestKey = userSnapshotCache.keys().next().value;
+      if (oldestKey !== undefined) userSnapshotCache.delete(oldestKey);
+    }
 
-      const userEtag = `"v-${state.version}-u-${authUser.id}"`;
-      if (req.headers['if-none-match'] === userEtag) {
-        return res.status(304).end();
-      }
-      const userJsonBuf = Buffer.from(
+    const promise = (async () => {
+      const jsonBuf = Buffer.from(
         JSON.stringify({
           success: true,
           version: state.version,
@@ -2351,17 +2449,48 @@ async function startServer() {
         }),
         'utf-8'
       );
-      res.setHeader('ETag', userEtag);
-      res.setHeader('Cache-Control', 'no-cache, private');
+      const gzipBuf = await gzipAsync(jsonBuf);
+      return { etag: `"v-${state.version}-u-${uid}"`, jsonBuf, gzipBuf };
+    })().catch((err) => {
+      userSnapshotCache.delete(uid);
+      throw err;
+    });
+
+    userSnapshotCache.set(uid, promise);
+    return promise;
+  };
+
+  // 1. GET /api/data - Full state retrieval (non-blocking async gzip + per-user versioned cache for 100+ concurrent users)
+  app.get('/api/data', requireAuth, async (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const state = serverStore.getState();
+      const expectedEtag =
+        authUser.role === 'SystemAdmin'
+          ? `"v-${state.version}"`
+          : `"v-${state.version}-u-${String(authUser.id || 'anon')}"`;
+
+      // Fast-path ETag check BEFORE any serialization or compression
+      if (req.headers['if-none-match'] === expectedEtag) {
+        return res.status(304).end();
+      }
+
+      const snapshot =
+        authUser.role === 'SystemAdmin'
+          ? await getAdminDataSnapshotAsync(state)
+          : await getUserDataSnapshotAsync(state, authUser);
+
+      res.setHeader('ETag', snapshot.etag);
+      res.setHeader('Cache-Control', authUser.role === 'SystemAdmin' ? 'no-cache' : 'no-cache, private');
       res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
 
       const acceptEncoding = String(req.headers['accept-encoding'] || '');
-      if (acceptEncoding.includes('gzip')) {
+      if (snapshot.gzipBuf && acceptEncoding.includes('gzip')) {
         res.setHeader('Content-Encoding', 'gzip');
-        return res.send(zlib.gzipSync(userJsonBuf, { level: 4 }));
+        return res.send(snapshot.gzipBuf);
       }
-      return res.send(userJsonBuf);
+      return res.send(snapshot.jsonBuf);
     } catch (err: any) {
       console.error('Error in GET /api/data:', err);
       res.status(500).json({ success: false, error: err.message });
@@ -2381,6 +2510,395 @@ async function startServer() {
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
+  });
+
+  // =========================================================================
+  //  HIGH-SCALE PAGINATED QUERIES, O(1) BARCODE, SEQUENCES & ASYNC REPORTS
+  // =========================================================================
+
+  const QUERYABLE_COLLECTIONS = new Set<keyof ServerDatabaseState>([
+    'items',
+    'inventory',
+    'stockInDocs',
+    'stockOutDocs',
+    'transfers',
+    'purchaseRequests',
+    'projects',
+    'boms',
+    'productionLogs',
+    'materialHandovers',
+    'traceabilityEvents',
+    'auditLogs',
+    'stockCountings',
+    'contractors',
+    'contractorContracts',
+    'contractorTransactions',
+  ]);
+
+  const stripPriceFieldsIfRestricted = (obj: any, canViewPrices: boolean): any => {
+    if (canViewPrices || !obj || typeof obj !== 'object') return obj;
+    const copy: any = Array.isArray(obj) ? obj.map((v) => stripPriceFieldsIfRestricted(v, false)) : { ...obj };
+    if (!Array.isArray(copy)) {
+      if ('unitPrice' in copy) copy.unitPrice = 0;
+      if ('price' in copy) copy.price = 0;
+      if ('totalAmount' in copy) copy.totalAmount = 0;
+      if ('amount' in copy) copy.amount = 0;
+      if ('contractAmount' in copy) copy.contractAmount = 0;
+      if (Array.isArray(copy.items)) {
+        copy.items = copy.items.map((line: any) => stripPriceFieldsIfRestricted(line, false));
+      }
+    }
+    return copy;
+  };
+
+  const toSummaryPayload = (payload: any): any => {
+    if (!payload || typeof payload !== 'object') return payload;
+    const summary: any = { ...payload };
+    // Separate heavy list-view rows from nested detail lines (fetched on-demand via GET /api/query/:collection/:id)
+    if (Array.isArray(summary.items) && summary.items.length > 0) {
+      summary.itemsCount = summary.items.length;
+      delete summary.items;
+    }
+    if (Array.isArray(summary.components) && summary.components.length > 0) {
+      summary.componentsCount = summary.components.length;
+      delete summary.components;
+    }
+    if (Array.isArray(summary.entries) && summary.entries.length > 0) {
+      summary.entriesCount = summary.entries.length;
+      delete summary.entries;
+    }
+    return summary;
+  };
+
+  // 2.0.1 GET /api/query/:collection - Strict server-side pagination (max 50 rows/request) + summary mode
+  app.get('/api/query/:collection', requireAuth, async (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const collection = String(req.params.collection || '') as keyof ServerDatabaseState;
+      if (!QUERYABLE_COLLECTIONS.has(collection)) {
+        return res.status(400).json({ success: false, error: 'مجموعه درخواستی معتبر نیست.' });
+      }
+      if (collection === 'auditLogs' && authUser.role !== 'SystemAdmin') {
+        return res.status(403).json({ success: false, error: 'دسترسی به گزارش ممیزی فقط برای مدیر ارشد مجاز است.' });
+      }
+
+      const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 25));
+      const offset = Math.max(0, Number(req.query.offset) || 0);
+      const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 120) : undefined;
+      const status = typeof req.query.status === 'string' ? req.query.status.slice(0, 64) : undefined;
+      const refId = typeof req.query.refId === 'string' ? req.query.refId.slice(0, 80) : undefined;
+      const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.slice(0, 32) : undefined;
+      const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.slice(0, 32) : undefined;
+      const sortByRaw = String(req.query.sortBy || 'date_val');
+      const allowedSorts = new Set(['date_val', 'code', 'title', 'numeric_val', 'updated_at']);
+      const sortBy = (allowedSorts.has(sortByRaw) ? sortByRaw : 'date_val') as
+        | 'date_val'
+        | 'code'
+        | 'title'
+        | 'numeric_val'
+        | 'updated_at';
+      const sortDir = String(req.query.sortDir || 'DESC').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+      const summaryMode = req.query.summary !== 'false';
+      const canViewPrices = authUser.role === 'SystemAdmin' || authUser.canViewPrices !== false;
+
+      const cursorDate = typeof req.query.cursorDate === 'string' ? req.query.cursorDate.slice(0, 64) : undefined;
+      const cursorId = typeof req.query.cursorId === 'string' ? req.query.cursorId.slice(0, 128) : undefined;
+
+      const pgResult = await postgresEngine.queryEntityPage({
+        stateKey: collection,
+        limit,
+        offset,
+        cursorDate,
+        cursorId,
+        search,
+        status,
+        refId,
+        dateFrom,
+        dateTo,
+        sortBy,
+        sortDir,
+      });
+
+      const sqliteResult = !pgResult
+        ? sqliteEngine.queryEntityPage({
+            stateKey: collection,
+            limit,
+            offset,
+            cursorDate,
+            cursorId,
+            search,
+            status,
+            refId,
+            dateFrom,
+            dateTo,
+            sortBy,
+            sortDir,
+          })
+        : null;
+
+      const pageData =
+        pgResult ||
+        sqliteResult ||
+        serverStore.queryCollectionFallback({
+          stateKey: collection,
+          limit,
+          offset,
+          search,
+          status,
+          refId,
+          dateFrom,
+          dateTo,
+          sortBy,
+          sortDir,
+        });
+
+      const rows = pageData.rows.map((r) => {
+        const cleaned = stripPriceFieldsIfRestricted(r.payload, canViewPrices);
+        return summaryMode ? toSummaryPayload(cleaned) : cleaned;
+      });
+
+      res.json({
+        success: true,
+        source: pgResult ? 'postgresql' : sqliteResult ? 'sqlite_wal' : 'memory_index',
+        collection,
+        total: pageData.total,
+        limit: pageData.limit,
+        offset: pageData.offset,
+        hasMore: (pageData as any).nextCursor !== undefined
+          ? Boolean((pageData as any).nextCursor)
+          : pageData.offset + rows.length < pageData.total,
+        nextCursor: (pageData as any).nextCursor ?? null,
+        rows,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در واکشی صفحه‌بندی‌شده اطلاعات' });
+    }
+  });
+
+  // 2.0.2 GET /api/query/:collection/:id - On-demand full record detail fetch
+  app.get('/api/query/:collection/:id', requireAuth, async (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const collection = String(req.params.collection || '') as keyof ServerDatabaseState;
+      const recordId = String(req.params.id || '').trim().slice(0, 128);
+      if (!QUERYABLE_COLLECTIONS.has(collection) || !recordId) {
+        return res.status(400).json({ success: false, error: 'شناسه یا مجموعه درخواستی معتبر نیست.' });
+      }
+      if (collection === 'auditLogs' && authUser.role !== 'SystemAdmin') {
+        return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز.' });
+      }
+
+      const canViewPrices = authUser.role === 'SystemAdmin' || authUser.canViewPrices !== false;
+      let record = await postgresEngine.getEntityDetailById(collection, recordId);
+      if (!record) {
+        record = sqliteEngine.getEntityDetailById(collection, recordId);
+      }
+      if (!record) {
+        const list = (serverStore.getState() as any)[collection];
+        if (Array.isArray(list)) {
+          record = list.find((item: any) => String(item?.id || '') === recordId) || null;
+        }
+      }
+      if (!record) {
+        return res.status(404).json({ success: false, error: 'رکورد مورد نظر یافت نشد.' });
+      }
+      res.json({
+        success: true,
+        collection,
+        data: stripPriceFieldsIfRestricted(record, canViewPrices),
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در دریافت جزئیات رکورد' });
+    }
+  });
+
+  // 2.0.3 GET /api/barcode/lookup - O(1) indexed barcode/SKU lookup + per-warehouse stock breakdown
+  app.get('/api/barcode/lookup', requireAuth, async (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const rawCode = String(req.query.code || '').trim().slice(0, 128);
+      if (!rawCode) {
+        return res.status(400).json({ success: false, error: 'کد یا بارکد الزامی است.' });
+      }
+      const canViewPrices = authUser.role === 'SystemAdmin' || authUser.canViewPrices !== false;
+      const normalized = toEnglishDigits(rawCode).trim();
+
+      const fast = serverStore.lookupBarcodeFast(normalized);
+      let item = fast.item;
+      if (!item) {
+        const pgItem = await postgresEngine.lookupItemByBarcode(normalized);
+        if (pgItem) item = pgItem;
+      }
+      if (!item) {
+        const sqItem = sqliteEngine.lookupItemByBarcode(normalized);
+        if (sqItem) item = sqItem;
+      }
+      if (!item) {
+        return res.json({ success: true, found: false, item: null, totalStock: 0, warehousesBreakdown: [] });
+      }
+
+      res.json({
+        success: true,
+        found: true,
+        item: stripPriceFieldsIfRestricted(item, canViewPrices),
+        totalStock: fast.totalStock,
+        warehousesBreakdown: fast.warehousesBreakdown,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در جستجوی سریع بارکد' });
+    }
+  });
+
+  // 2.0.4 POST /api/sequences/next - Atomic, deadlock-free concurrent document numbering
+  const ALLOWED_SEQUENCE_DOC_TYPES: Record<string, string> = {
+    stock_in: 'IN',
+    stock_out: 'OUT',
+    transfer: 'TRF',
+    purchase_request: 'PR',
+    production_log: 'PRD',
+    stock_counting: 'CNT',
+    barcode: 'BC',
+  };
+
+  app.post('/api/sequences/next', requireAuth, async (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const isReadOnly =
+        authUser.role !== 'SystemAdmin' &&
+        (authUser.role === 'Viewer' || (authUser.canAdd === false && authUser.canEdit === false));
+      if (isReadOnly) {
+        return res.status(403).json({ success: false, error: 'کاربر فقط خواندنی مجاز به دریافت شماره سند جدید نیست.' });
+      }
+
+      const docType = String(req.body?.docType || '').trim().toLowerCase();
+      const prefix = ALLOWED_SEQUENCE_DOC_TYPES[docType];
+      if (!prefix) {
+        return res.status(400).json({ success: false, error: 'نوع سند برای شماره‌گذاری معتبر نیست.' });
+      }
+
+      const fiscalYear = String(req.body?.fiscalYear || new Date().getFullYear())
+        .replace(/[^0-9]/g, '')
+        .slice(0, 6) || String(new Date().getFullYear());
+      const minFloor = Math.max(0, Math.min(99999999, Math.floor(Number(req.body?.minFloor) || 0)));
+      const seqKey = `${docType}:${fiscalYear}`;
+
+      const pgNext = await postgresEngine.nextSequenceNumber(seqKey, minFloor);
+      const nextNum = pgNext !== null ? pgNext : serverStore.nextSequenceFallback(seqKey, minFloor);
+      const formattedCode = `${prefix}-${fiscalYear}-${String(nextNum).padStart(5, '0')}`;
+
+      res.json({
+        success: true,
+        source: pgNext !== null ? 'postgresql_sequence' : 'memory_sequence',
+        seqKey,
+        number: nextNum,
+        formattedCode,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در تولید شماره سند یکتا' });
+    }
+  });
+
+  // 2.0.5 GET /api/analytics/monthly-summary - Pre-aggregated monthly stock rollups (zero historical scan)
+  app.get('/api/analytics/monthly-summary', requireAuth, async (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const canViewPrices = authUser.role === 'SystemAdmin' || authUser.canViewPrices !== false;
+      const periodYm = typeof req.query.periodYm === 'string' && /^\d{4}-\d{2}$/.test(req.query.periodYm)
+        ? req.query.periodYm
+        : undefined;
+      const warehouseId = typeof req.query.warehouseId === 'string' ? req.query.warehouseId.trim().slice(0, 80) : undefined;
+      const itemId = typeof req.query.itemId === 'string' ? req.query.itemId.trim().slice(0, 80) : undefined;
+
+      const pgRows = await postgresEngine.getMonthlyInventorySummary({ periodYm, warehouseId, itemId });
+      const rows = (pgRows || serverStore.getMonthlyMovementSummaryFast({ periodYm, warehouseId, itemId })).map((r) =>
+        canViewPrices ? r : { ...r, inValue: 0, outValue: 0 }
+      );
+
+      res.json({
+        success: true,
+        source: pgRows ? 'postgresql_summary_table' : 'memory_summary_cache',
+        count: rows.length,
+        rows,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در دریافت خلاصه ماهانه موجودی' });
+    }
+  });
+
+  // 2.0.6 Non-blocking Background Heavy Report / Export Job APIs
+  const ALLOWED_REPORT_TYPES = new Set<HeavyReportJobType>([
+    'inventory_valuation',
+    'kardex_ledger',
+    'stock_movements',
+    'audit_export',
+  ]);
+
+  app.post('/api/jobs/reports', requireAuth, (req, res) => {
+    try {
+      const authUser = (req as any).authUser;
+      const type = String(req.body?.type || '') as HeavyReportJobType;
+      if (!ALLOWED_REPORT_TYPES.has(type)) {
+        return res.status(400).json({ success: false, error: 'نوع گزارش درخواستی معتبر نیست.' });
+      }
+      if (authUser.role !== 'SystemAdmin' && authUser.canExport === false) {
+        return res.status(403).json({ success: false, error: 'شما مجوز خروجی گرفتن از گزارش‌ها را ندارید.' });
+      }
+      if (type === 'audit_export' && authUser.role !== 'SystemAdmin') {
+        return res.status(403).json({ success: false, error: 'خروجی گزارش ممیزی فقط برای مدیر ارشد مجاز است.' });
+      }
+
+      const result = reportJobQueue.enqueue(
+        {
+          type,
+          warehouseId: typeof req.body?.warehouseId === 'string' ? req.body.warehouseId.slice(0, 80) : undefined,
+          itemId: typeof req.body?.itemId === 'string' ? req.body.itemId.slice(0, 80) : undefined,
+          dateFrom: typeof req.body?.dateFrom === 'string' ? req.body.dateFrom.slice(0, 32) : undefined,
+          dateTo: typeof req.body?.dateTo === 'string' ? req.body.dateTo.slice(0, 32) : undefined,
+        },
+        authUser,
+        serverStore.getState()
+      );
+
+      if (result.error) {
+        return res.status(result.statusCode || 400).json({ success: false, error: result.error });
+      }
+
+      res.status(202).json({ success: true, job: result.job });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'خطا در ثبت صف گزارش پس‌زمینه' });
+    }
+  });
+
+  app.get('/api/jobs/reports', requireAuth, (req, res) => {
+    const authUser = (req as any).authUser;
+    res.json({
+      success: true,
+      jobs: reportJobQueue.listJobsForUser(authUser),
+    });
+  });
+
+  app.get('/api/jobs/reports/:jobId', requireAuth, (req, res) => {
+    const authUser = (req as any).authUser;
+    const jobId = String(req.params.jobId || '').trim().slice(0, 80);
+    const result = reportJobQueue.getJobForUser(jobId, authUser);
+    if (result.notFound) return res.status(404).json({ success: false, error: 'گزارش مورد نظر یافت نشد یا منقضی شده است.' });
+    if (result.forbidden) return res.status(403).json({ success: false, error: 'دسترسی به گزارش کاربر دیگر مجاز نیست.' });
+    res.json({ success: true, job: result.job });
+  });
+
+  app.get('/api/jobs/reports/:jobId/download', requireAuth, (req, res) => {
+    const authUser = (req as any).authUser;
+    const jobId = String(req.params.jobId || '').trim().slice(0, 80);
+    const result = reportJobQueue.getCompletedBufferForUser(jobId, authUser);
+    if (result.notFound) return res.status(404).json({ success: false, error: 'فایل گزارش یافت نشد یا منقضی شده است.' });
+    if (result.forbidden) return res.status(403).json({ success: false, error: 'دسترسی به فایل گزارش کاربر دیگر مجاز نیست.' });
+    if (result.notReady || !result.buffer) return res.status(409).json({ success: false, error: 'گزارش هنوز در حال آماده‌سازی است.' });
+
+    const safeFileName = String(result.fileName || 'report.csv').replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(result.buffer);
   });
 
   // 2.1 SSE: Authenticated Real-Time Server-Sent Events stream (user-scoped DM/audit/secret isolation)
@@ -3425,6 +3943,7 @@ async function startServer() {
         backup: record,
         filePath,
         backupsDir: serverStore.getBackupsDir(),
+        archiveBackupsDir: serverStore.getArchiveBackupsDir(),
         rawBytes,
         gzBytes,
       });
@@ -3446,6 +3965,7 @@ async function startServer() {
       res.json({
         success: true,
         backupsDir: serverStore.getBackupsDir(),
+        archiveBackupsDir: serverStore.getArchiveBackupsDir(),
         history: serverStore.getState().backupHistory || [],
         diskFiles: serverStore.listDiskBackups(),
       });
@@ -3457,14 +3977,13 @@ async function startServer() {
   // Direct HTTP attachment download endpoint (.sql.gz by default — SystemAdmin only)
   app.get('/api/backups/download-file', requireAdmin, sensitiveRateLimiter, async (req, res) => {
     try {
-      const backupsDir = path.resolve(serverStore.getBackupsDir());
       const requestedFile = req.query.fileName ? path.basename(String(req.query.fileName)) : '';
       if (requestedFile) {
         const lower = requestedFile.toLowerCase();
         const isAllowedBackupExt =
           lower.endsWith('.sql.gz') || lower.endsWith('.sql') || lower.endsWith('.json') || lower.endsWith('.gz');
-        const targetPath = path.resolve(path.join(backupsDir, requestedFile));
-        if (!isAllowedBackupExt || !targetPath.startsWith(backupsDir + path.sep) || !fs.existsSync(targetPath)) {
+        const targetPath = serverStore.resolveBackupFilePath(requestedFile);
+        if (!isAllowedBackupExt || !targetPath) {
           return res.status(404).json({ success: false, error: 'فایل پشتیبان موردنظر یافت نشد یا پسوند مجاز ندارد.' });
         }
         const safeDownloadName = requestedFile.replace(/["\r\n\\]/g, '_');
@@ -3689,14 +4208,44 @@ async function startServer() {
       const state = serverStore.getState();
       const pgDiag = postgresEngine.getDiagnostics();
       const sqliteDiag = sqliteEngine.getDiagnostics(state);
+
+      let missingPgBinaries: string[] = [];
+      let pgBinDirChecked: string | null = null;
+      try {
+        const supStatePath = path.join(resolveCentralDataDir(), 'supervisor_state.json');
+        if (fs.existsSync(supStatePath)) {
+          const parsed = JSON.parse(fs.readFileSync(supStatePath, 'utf-8').replace(/^\uFEFF/, ''));
+          if (Array.isArray(parsed?.missingPgBinaries) && parsed.missingPgBinaries.length > 0) {
+            missingPgBinaries = parsed.missingPgBinaries.map(String);
+          }
+          if (parsed?.pgBinDir) pgBinDirChecked = String(parsed.pgBinDir);
+        }
+        // Also verify bundled directory directly if supervisor state didn't report yet
+        if (missingPgBinaries.length === 0 && process.platform === 'win32') {
+          const installRoot = process.env.ANBARMEH_INSTALL_DIR || path.dirname(process.execPath);
+          const candidateBin = path.join(installRoot, 'resources', 'pgsql', 'bin');
+          if (fs.existsSync(candidateBin)) {
+            pgBinDirChecked = candidateBin;
+            const reqTools = ['postgres.exe', 'initdb.exe', 'pg_ctl.exe', 'psql.exe', 'pg_dump.exe'];
+            missingPgBinaries = reqTools.filter((exe) => !fs.existsSync(path.join(candidateBin, exe)));
+          }
+        }
+      } catch {}
+
       return res.json({
         success: true,
         primaryEngine: pgDiag.active ? 'postgresql' : 'sqlite',
         primaryEngineLabel: pgDiag.active
           ? `PostgreSQL Enterprise (${pgDiag.serverVersion || 'Active'})`
           : sqliteDiag.engineName,
-        postgresql: pgDiag,
+        postgresql: {
+          ...pgDiag,
+          pgBinDir: pgBinDirChecked,
+          missingBinaries: missingPgBinaries,
+        },
         sqlite: sqliteDiag,
+        backupsDir: serverStore.getBackupsDir(),
+        archiveBackupsDir: serverStore.getArchiveBackupsDir(),
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'خطا در خواندن وضعیت پایگاه داده' });
@@ -3767,7 +4316,8 @@ async function startServer() {
 
   // Serve Installer Scripts Download (SystemAdmin only)
   app.get('/api/installer/script', requireAdmin, (req, res) => {
-    const batPath = path.join(__dirname, 'setup.bat');
+    const batDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
+    const batPath = path.join(batDir, 'setup.bat');
     if (fs.existsSync(batPath)) {
       res.download(batPath, 'AnbarMeh_Installer.bat');
     } else {

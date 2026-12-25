@@ -41,6 +41,36 @@ module.exports = async function afterPack(context) {
   const requestedLevel =
     context.packager?.platformSpecificBuildOptions?.requestedExecutionLevel || 'asInvoker';
 
+  // Strict offline integrity check for Server edition: ensure Embedded PostgreSQL 16 bundle is complete
+  const appId = String(context.packager?.config?.appId || '');
+  if (appId.includes('.server') || /server/i.test(productName)) {
+    const pgRoot = path.join(context.appOutDir, 'resources', 'pgsql');
+    const requiredSubdirs = ['bin', 'lib', 'share'];
+    const requiredExes = [
+      'postgres.exe',
+      'initdb.exe',
+      'pg_ctl.exe',
+      'psql.exe',
+      'pg_dump.exe',
+      'pg_restore.exe',
+      'createdb.exe',
+      'pg_isready.exe',
+    ];
+    const missing = [];
+    for (const sub of requiredSubdirs) {
+      if (!fs.existsSync(path.join(pgRoot, sub))) missing.push(`pgsql/${sub}/`);
+    }
+    for (const exe of requiredExes) {
+      if (!fs.existsSync(path.join(pgRoot, 'bin', exe))) missing.push(`pgsql/bin/${exe}`);
+    }
+    if (missing.length > 0) {
+      throw new Error(
+        `[afterPack] Incomplete offline PostgreSQL 16 bundle in ${pgRoot}. Missing: ${missing.join(', ')}. Refusing to finalize broken installer.`
+      );
+    }
+    console.log(`  • [afterPack] verified complete offline PostgreSQL 16 bundle (${requiredExes.length} tools + lib/share)`);
+  }
+
   // Resolve rcedit binary from node_modules/rcedit/bin
   let rceditPkgDir = '';
   try {

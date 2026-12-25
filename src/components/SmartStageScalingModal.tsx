@@ -79,12 +79,6 @@ export const SmartStageScalingModal: React.FC<Props> = ({ project, isOpen, onClo
   const handleApply = () => {
     setIsApplying(true);
     setTimeout(() => {
-      // 1. Update project base scrap
-      updateProject(project.id, {
-        scrapAllowancePercent: projectScrapPercent
-      });
-
-      // 2. Apply smart targets and step-level scraps
       applySmartStageTargetsToProject(project.id, {
         projectScrap: projectScrapPercent,
         stepScraps: stepScraps
@@ -92,16 +86,10 @@ export const SmartStageScalingModal: React.FC<Props> = ({ project, isOpen, onClo
 
       setIsApplying(false);
       setAppliedSuccess(true);
-    }, 200);
+    }, 150);
   };
 
   const handleApplyAndOpenExplosion = () => {
-    // 1. Update project base scrap
-    updateProject(project.id, {
-      scrapAllowancePercent: projectScrapPercent
-    });
-
-    // 2. Apply smart targets and step-level scraps
     applySmartStageTargetsToProject(project.id, {
       projectScrap: projectScrapPercent,
       stepScraps: stepScraps
@@ -374,7 +362,7 @@ export const SmartStageScalingModal: React.FC<Props> = ({ project, isOpen, onClo
                 onClick={handleApplyAndOpenExplosion}
                 className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-xl shadow-md transition-all cursor-pointer ${
                   appliedSuccess 
-                    ? 'bg-emerald-700 hover:bg-emerald-800 text-white ring-2 ring-emerald-400 animate-pulse' 
+                    ? 'bg-emerald-700 hover:bg-emerald-800 text-white ring-2 ring-emerald-400' 
                     : 'bg-slate-800 hover:bg-slate-900 text-white hover:ring-2 hover:ring-amber-400'
                 }`}
                 title="اعمال اهداف و باز کردن آنالیز تفصیلی قطعات و صدور حواله انتقال به قفسه"

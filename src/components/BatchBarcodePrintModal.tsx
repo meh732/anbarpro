@@ -78,19 +78,36 @@ export const BatchBarcodePrintModal: React.FC<BatchBarcodePrintModalProps> = ({
     return Array.from(set).filter(Boolean).sort();
   }, [itemGroups, items]);
 
-  // Group item count & stock statistics lookup
+  // Single-pass O(N+M) total stock lookup map
+  const itemStockMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < inventory.length; i++) {
+      const inv = inventory[i];
+      map.set(inv.itemId, (map.get(inv.itemId) || 0) + inv.quantity);
+    }
+    return map;
+  }, [inventory]);
+
+  // Group item count & stock statistics lookup (O(N+G))
   const groupStats = useMemo(() => {
     const stats: Record<string, { total: number; inStock: number }> = {};
-    allGroups.forEach(g => {
-      const groupItems = items.filter(i => i.group === g || i.subGroup === g);
-      const inStockCount = groupItems.filter(i => {
-        const stock = inventory.filter(inv => inv.itemId === i.id).reduce((s, c) => s + c.quantity, 0);
-        return stock > 0;
-      }).length;
-      stats[g] = { total: groupItems.length, inStock: inStockCount };
-    });
+    for (const g of allGroups) {
+      stats[g] = { total: 0, inStock: 0 };
+    }
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const hasStock = (itemStockMap.get(it.id) || 0) > 0;
+      if (it.group && stats[it.group]) {
+        stats[it.group].total++;
+        if (hasStock) stats[it.group].inStock++;
+      }
+      if (it.subGroup && it.subGroup !== it.group && stats[it.subGroup]) {
+        stats[it.subGroup].total++;
+        if (hasStock) stats[it.subGroup].inStock++;
+      }
+    }
     return stats;
-  }, [allGroups, items, inventory]);
+  }, [allGroups, items, itemStockMap]);
 
   // Initialize selected groups or selected items when modal opens
   useEffect(() => {
@@ -153,11 +170,9 @@ export const BatchBarcodePrintModal: React.FC<BatchBarcodePrintModalProps> = ({
     setSelectedGroups([]);
   };
 
-  // Get total stock helper for an item
+  // Get total stock helper for an item (O(1))
   const getItemTotalStock = (itemId: string): number => {
-    return inventory
-      .filter(inv => inv.itemId === itemId)
-      .reduce((sum, current) => sum + current.quantity, 0);
+    return itemStockMap.get(itemId) || 0;
   };
 
   // Resolved candidate items from selected groups or selectedItems
@@ -242,9 +257,9 @@ export const BatchBarcodePrintModal: React.FC<BatchBarcodePrintModalProps> = ({
       let count = 1;
       if (quantityMode === 'stock') {
         const stock = getItemTotalStock(item.id);
-        count = stock > 0 ? Math.floor(stock) : 1;
+        count = stock > 0 ? Math.min(200, Math.floor(stock)) : 1;
       } else if (quantityMode === 'custom') {
-        count = Math.max(1, customCopies);
+        count = Math.min(200, Math.max(1, customCopies));
       }
 
       for (let c = 1; c <= count; c++) {

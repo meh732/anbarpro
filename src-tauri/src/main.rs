@@ -570,12 +570,43 @@ fn save_and_apply_server_port(port: u16, lan_ip: Option<String>) -> Result<serde
     }))
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn configure_webview2_trusted_origins(startup_port: u16) {
+    #[cfg(target_os = "windows")]
+    {
+        let origins = format!(
+            "http://127.0.0.1:{},http://localhost:{}",
+            startup_port, startup_port
+        );
+        let flag = format!("--unsafely-treat-insecure-origin-as-secure={}", origins);
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains("unsafely-treat-insecure-origin-as-secure") {
+            let next_args = if existing.trim().is_empty() {
+                flag
+            } else {
+                format!("{} {}", existing.trim(), flag)
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", next_args);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = startup_port;
+    }
+}
+
 fn main() {
     let startup_port = find_configured_port();
+    configure_webview2_trusted_origins(startup_port);
     spawn_local_central_server_on_port(startup_port);
 
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            get_app_version,
             get_windows_hardware_id,
             get_windows_hostname,
             get_local_lan_ip,

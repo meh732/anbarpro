@@ -2145,6 +2145,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const makeUid = (prefix: string): string =>
     `${prefix}-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
 
+  // Pure recursive helper: rolls up sub-stage progress & status to parent stages consistently
+  const rollupStepHierarchy = (steps: ProjectStep[], fallbackTargetQty: number, todayStr: string): ProjectStep[] => {
+    return steps.map(s => {
+      const hasSubSteps = Boolean(s.subSteps && s.subSteps.length > 0);
+      const hasChildren = !hasSubSteps && Boolean(s.children && s.children.length > 0);
+      if (!hasSubSteps && !hasChildren) {
+        const target = s.outputQuantity || s.targetQuantity || fallbackTargetQty || 1;
+        const done = s.completedQuantity || 0;
+        const computedPrg = s.status === 'Completed'
+          ? 100
+          : (s.progressPercent !== undefined ? s.progressPercent : Math.min(100, Math.round((done / target) * 100)));
+        return {
+          ...s,
+          progressPercent: computedPrg,
+        };
+      }
+
+      const nested = hasSubSteps ? rollupStepHierarchy(s.subSteps!, fallbackTargetQty, todayStr) : rollupStepHierarchy(s.children!, fallbackTargetQty, todayStr);
+      const allDone = nested.every(ch => ch.status === 'Completed' || (ch.progressPercent || 0) >= 100);
+      const anyActive = nested.some(ch => ch.status === 'InProgress' || ch.status === 'Completed' || (ch.progressPercent || 0) > 0);
+      const avgPrg = Math.round(nested.reduce((acc, ch) => acc + (ch.status === 'Completed' ? 100 : (ch.progressPercent || 0)), 0) / nested.length);
+      const nextStatus: ProjectStep['status'] = allDone
+        ? 'Completed'
+        : anyActive
+        ? 'InProgress'
+        : (s.status === 'Completed' ? 'Completed' : 'Pending');
+
+      return {
+        ...s,
+        ...(hasSubSteps ? { subSteps: nested } : { children: nested }),
+        progressPercent: allDone ? 100 : avgPrg,
+        status: nextStatus,
+        completedDate: allDone ? (s.completedDate || todayStr) : (nextStatus === 'Pending' ? undefined : s.completedDate),
+      };
+    });
+  };
+
   const getItemQuantityInWarehouse = (itemId: string, warehouseId: string): number => {
     const targetId = resolveItemId(itemId);
     const matchedItem = items.find(it => it.id === targetId);
@@ -2192,34 +2229,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setMaterialHandovers(prev => [newHandover, ...prev]);
 
-    // Automatically transition the step to InProgress and project to Active!
+    // Automatically transition the step (and roll up parent stages) to InProgress and project to Active
     if (handoverData.projectId && handoverData.stepId) {
-      setProjects(prev => prev.map(p => {
-        if (p.id !== handoverData.projectId) return p;
-        const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
-          return steps.map(s => {
-            if (s.id === handoverData.stepId) {
-              return {
-                ...s,
-                status: s.status === 'Completed' ? 'Completed' : 'InProgress',
-                lastHandoverDate: handoverData.date || new Date().toLocaleDateString('fa-IR'),
-                lastHandoverOperator: handoverData.operatorName,
-                lastHandoverDocNumber: handoverData.docNumber
-              };
-            }
-            if (s.subSteps && s.subSteps.length > 0) {
-              return { ...s, subSteps: updateStepRec(s.subSteps) };
-            }
-            return s;
-          });
-        };
-        const updatedSteps = updateStepRec(p.steps);
-        return {
-          ...p,
-          steps: updatedSteps,
-          status: p.status === 'Planning' ? 'Active' : p.status
-        };
-      }));
+      const todayStr = handoverData.date || new Date().toLocaleDateString('fa-IR');
+      setProjects(prev => {
+        const nextProjects = prev.map(p => {
+          if (p.id !== handoverData.projectId) return p;
+          const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
+            return steps.map(s => {
+              if (s.id === handoverData.stepId) {
+                return {
+                  ...s,
+                  status: s.status === 'Completed' ? 'Completed' : 'InProgress',
+                  progressPercent: s.progressPercent && s.progressPercent > 0 ? s.progressPercent : 15,
+                  lastHandoverDate: todayStr,
+                  lastHandoverOperator: handoverData.operatorName,
+                  lastHandoverDocNumber: handoverData.docNumber
+                };
+              }
+              const next: ProjectStep = { ...s };
+              if (s.subSteps && s.subSteps.length > 0) {
+                next.subSteps = updateStepRec(s.subSteps);
+              }
+              if (s.children && s.children.length > 0) {
+                next.children = updateStepRec(s.children);
+              }
+              return next;
+            });
+          };
+          const rolledSteps = rollupStepHierarchy(updateStepRec(p.steps), p.targetQuantity || 1, todayStr);
+          const avgPrg = rolledSteps.length > 0
+            ? Math.round(rolledSteps.reduce((acc, st) => acc + (st.status === 'Completed' ? 100 : (st.progressPercent || 0)), 0) / rolledSteps.length)
+            : (p.progressPercent || 0);
+          return {
+            ...p,
+            steps: rolledSteps,
+            progressPercent: avgPrg,
+            status: p.status === 'Planning' ? 'Active' : p.status
+          };
+        });
+        pushStateToServer({ projects: nextProjects });
+        return nextProjects;
+      });
     }
 
     addAudit('ثبت برگه تحویل قطعات به اپراتور', 'MaterialHandover', newHandover.docNumber, `تحویل قطعات به اپراتور ${newHandover.operatorName} توسط ${newHandover.shiftSupervisor}`);
@@ -2887,14 +2938,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updatedSteps = applySmartTargetsToProjectSteps(targetProject.steps, targetMap, scrapMap);
 
-    setProjects(prev => prev.map(p => {
-      if (p.id !== projectId) return p;
-      return {
-        ...p,
-        scrapAllowancePercent: customOverrides?.projectScrap !== undefined ? customOverrides.projectScrap : p.scrapAllowancePercent,
-        steps: updatedSteps
-      };
-    }));
+    setProjects(prev => {
+      const updated = prev.map(p => {
+        if (p.id !== projectId) return p;
+        return {
+          ...p,
+          scrapAllowancePercent: customOverrides?.projectScrap !== undefined ? customOverrides.projectScrap : p.scrapAllowancePercent,
+          steps: updatedSteps
+        };
+      });
+      pushStateToServer({ projects: updated });
+      return updated;
+    });
 
     addAudit(
       'محاسبه هوشمند اهداف مراحل تولید',
@@ -2952,14 +3007,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       throw new Error('پروژه مورد نظر جهت کپی یافت نشد.');
     }
 
-    const newCode = customOptions?.code?.trim() || `${sourceProj.code}-کپی`;
+    let newCode = customOptions?.code?.trim() || `${sourceProj.code}-کپی`;
+    if (projects.some(p => p.code === newCode)) {
+      let suffix = 2;
+      while (projects.some(p => p.code === `${newCode}-${suffix}`)) {
+        suffix += 1;
+      }
+      newCode = `${newCode}-${suffix}`;
+    }
     const newName = customOptions?.name?.trim() || `${sourceProj.name} (نسخه کپی)`;
     const newClient = customOptions?.client?.trim() || sourceProj.client;
-    const newTargetQuantity = customOptions?.targetQuantity !== undefined ? customOptions.targetQuantity : sourceProj.targetQuantity;
+    const newTargetQuantity = customOptions?.targetQuantity !== undefined && customOptions.targetQuantity > 0
+      ? customOptions.targetQuantity
+      : sourceProj.targetQuantity;
 
     // Helper to recursively deep-clone steps with fresh unique IDs and reset progress/handover data
     const cloneStepRecursive = (step: ProjectStep, parentIdxStr: string): ProjectStep => {
-      const newStepId = `step-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const newStepId = makeUid('step');
+      const clonedSubSteps = step.subSteps && step.subSteps.length > 0
+        ? step.subSteps.map((ss, sIdx) => cloneStepRecursive(ss, `${parentIdxStr}.${sIdx + 1}`))
+        : [];
+      const clonedChildren = step.children && step.children.length > 0
+        ? step.children.map((ch, cIdx) => cloneStepRecursive(ch, `${parentIdxStr}.${cIdx + 1}`))
+        : undefined;
       return {
         ...step,
         id: newStepId,
@@ -2967,14 +3037,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         progressPercent: 0,
         completedQuantity: 0,
         scrapQuantity: 0,
+        completedDate: undefined,
         lastHandoverDate: undefined,
         lastHandoverDocNumber: undefined,
         lastHandoverOperator: undefined,
         outputQuantity: step.outputQuantity || step.targetQuantity || newTargetQuantity,
+        targetQuantity: step.targetQuantity || step.outputQuantity || newTargetQuantity,
         bomItems: step.bomItems ? step.bomItems.map(bi => ({ ...bi })) : [],
-        subSteps: step.subSteps && step.subSteps.length > 0
-          ? step.subSteps.map((ss, sIdx) => cloneStepRecursive(ss, `${parentIdxStr}.${sIdx + 1}`))
-          : [],
+        subSteps: clonedSubSteps,
+        ...(clonedChildren ? { children: clonedChildren } : {}),
       };
     };
 
@@ -2984,11 +3055,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const newProj: Project = {
       ...sourceProj,
-      id: `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: makeUid('proj'),
       code: newCode,
       name: newName,
       client: newClient,
       targetQuantity: newTargetQuantity,
+      producedQuantity: 0,
       status: 'Planning',
       progressPercent: 0,
       startDate: new Date().toLocaleDateString('fa-IR'),
@@ -3008,26 +3080,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return newProj;
   };
 
+  const computeAvgProjectProgress = (steps: ProjectStep[], fallbackTargetQty: number): { avgProgress: number; isAllDone: boolean } => {
+    if (!steps || steps.length === 0) return { avgProgress: 0, isAllDone: false };
+    const normalized = rollupStepHierarchy(steps, fallbackTargetQty, new Date().toLocaleDateString('fa-IR'));
+    const topProgresses = normalized.map(s => (s.status === 'Completed' ? 100 : (s.progressPercent || 0)));
+    const avgProgress = Math.round(topProgresses.reduce((a, b) => a + b, 0) / topProgresses.length);
+    return { avgProgress, isAllDone: topProgresses.every(v => v >= 100) };
+  };
+
   const updateProjectStepDetails = (projectId: string, stepId: string, updated: Partial<ProjectStep>) => {
     const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
       return steps.map(s => {
         if (s.id === stepId) {
           return { ...s, ...updated };
         }
+        const next: ProjectStep = { ...s };
         if (s.subSteps && s.subSteps.length > 0) {
-          return { ...s, subSteps: updateStepRec(s.subSteps) };
+          next.subSteps = updateStepRec(s.subSteps);
         }
-        return s;
+        if (s.children && s.children.length > 0) {
+          next.children = updateStepRec(s.children);
+        }
+        return next;
       });
     };
 
     setProjects(prev => {
-      const updated = prev.map(p => {
+      const nextProjects = prev.map(p => {
         if (p.id !== projectId) return p;
-        return { ...p, steps: updateStepRec(p.steps) };
+        const nextSteps = updateStepRec(p.steps);
+        const { avgProgress, isAllDone } = computeAvgProjectProgress(nextSteps, p.targetQuantity || 1);
+        const nextStatus = isAllDone ? 'Completed' : (p.status === 'Completed' && !isAllDone ? 'Active' : p.status);
+        return { ...p, steps: nextSteps, progressPercent: avgProgress, status: nextStatus };
       });
-      pushStateToServer({ projects: updated });
-      return updated;
+      pushStateToServer({ projects: nextProjects });
+      return nextProjects;
     });
     addAudit('ویرایش جزئیات مرحله پروژه', 'ProjectStep', stepId, 'تغییر مشخصات مرحله');
   };
@@ -3037,20 +3124,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return steps
         .filter(s => s.id !== stepId)
         .map(s => {
+          const next: ProjectStep = { ...s };
           if (s.subSteps && s.subSteps.length > 0) {
-            return { ...s, subSteps: deleteStepRec(s.subSteps) };
+            next.subSteps = deleteStepRec(s.subSteps);
           }
-          return s;
+          if (s.children && s.children.length > 0) {
+            next.children = deleteStepRec(s.children);
+          }
+          return next;
         });
     };
 
     setProjects(prev => {
-      const updated = prev.map(p => {
+      const nextProjects = prev.map(p => {
         if (p.id !== projectId) return p;
-        return { ...p, steps: deleteStepRec(p.steps) };
+        const nextSteps = deleteStepRec(p.steps);
+        const { avgProgress, isAllDone } = computeAvgProjectProgress(nextSteps, p.targetQuantity || 1);
+        const nextStatus = isAllDone ? 'Completed' : (p.status === 'Completed' && !isAllDone ? 'Active' : p.status);
+        return { ...p, steps: nextSteps, progressPercent: avgProgress, status: nextStatus };
       });
-      pushStateToServer({ projects: updated });
-      return updated;
+      pushStateToServer({ projects: nextProjects });
+      return nextProjects;
     });
     addAudit('حذف مرحله پروژه', 'ProjectStep', stepId, 'حذف مرحله از پروژه');
   };
@@ -3120,63 +3214,94 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateProjectStep = (projectId: string, stepId: string, status: 'Pending' | 'InProgress' | 'Completed') => {
     const today = new Date().toLocaleDateString('fa-IR');
-    
-    setProjects(prev => prev.map(p => {
-      if (p.id !== projectId) return p;
+    const targetProj = projects.find(p => p.id === projectId);
+    let becameCompleted = false;
 
-      const updateStepStatusRecursively = (steps: ProjectStep[]): ProjectStep[] => {
-        return steps.map(s => {
-          if (s.id === stepId) {
-            const stepTarget = s.outputQuantity || s.targetQuantity || p.targetQuantity || 1;
-            const newCompleted = status === 'Completed' ? (s.completedQuantity && s.completedQuantity > 0 ? s.completedQuantity : stepTarget) : (status === 'Pending' ? 0 : (s.completedQuantity || 0));
-            const newProgress = status === 'Completed' ? 100 : (status === 'Pending' ? 0 : (s.progressPercent || 25));
-            return {
-              ...s,
-              status,
-              completedQuantity: newCompleted,
-              progressPercent: newProgress,
-              completedDate: status === 'Completed' ? (s.completedDate || today) : undefined,
-            };
-          }
-          if (s.subSteps && s.subSteps.length > 0) {
-            return { ...s, subSteps: updateStepStatusRecursively(s.subSteps) };
-          }
-          return s;
-        });
-      };
+    setProjects(prev => {
+      const nextProjects = prev.map(p => {
+        if (p.id !== projectId) return p;
 
-      const updatedSteps = updateStepStatusRecursively(p.steps);
-      
-      // Calculate overall progress across all steps
-      const collectStepProgresses = (steps: ProjectStep[]): number[] => {
-        let list: number[] = [];
-        steps.forEach(s => {
-          const stepTarget = s.outputQuantity || s.targetQuantity || p.targetQuantity || 1;
-          const done = s.completedQuantity || (s.status === 'Completed' ? stepTarget : 0);
-          const prg = s.status === 'Completed' ? 100 : (s.progressPercent !== undefined ? s.progressPercent : Math.min(100, Math.round((done / stepTarget) * 100)));
-          list.push(prg);
-          if (s.subSteps && s.subSteps.length > 0) {
-            list = list.concat(collectStepProgresses(s.subSteps));
-          }
-        });
-        return list;
-      };
+        const updateStepStatusRecursively = (steps: ProjectStep[]): ProjectStep[] => {
+          return steps.map(s => {
+            if (s.id === stepId) {
+              const stepTarget = s.outputQuantity || s.targetQuantity || p.targetQuantity || 1;
+              const newCompleted = status === 'Completed'
+                ? (s.completedQuantity && s.completedQuantity > 0 ? s.completedQuantity : stepTarget)
+                : (status === 'Pending' ? 0 : (s.completedQuantity || 0));
+              const calcProgress = status === 'Completed'
+                ? 100
+                : (status === 'Pending'
+                  ? 0
+                  : (s.progressPercent !== undefined && s.progressPercent > 0 && s.progressPercent < 100
+                    ? s.progressPercent
+                    : 25));
+              return {
+                ...s,
+                status,
+                completedQuantity: newCompleted,
+                progressPercent: calcProgress,
+                completedDate: status === 'Completed' ? (s.completedDate || today) : undefined,
+              };
+            }
+            if (s.subSteps && s.subSteps.length > 0) {
+              const newSubs = updateStepStatusRecursively(s.subSteps);
+              const allSubsDone = newSubs.every(sub => sub.status === 'Completed' || (sub.progressPercent || 0) >= 100);
+              const avgSubPrg = Math.round(newSubs.reduce((acc, sub) => acc + (sub.progressPercent || 0), 0) / newSubs.length);
+              return {
+                ...s,
+                subSteps: newSubs,
+                progressPercent: allSubsDone ? 100 : avgSubPrg,
+                status: allSubsDone ? 'Completed' : (avgSubPrg > 0 ? 'InProgress' : 'Pending'),
+                completedDate: allSubsDone ? (s.completedDate || today) : undefined,
+              };
+            }
+            if (s.children && s.children.length > 0) {
+              const newChildren = updateStepStatusRecursively(s.children);
+              const allChildDone = newChildren.every(sub => sub.status === 'Completed' || (sub.progressPercent || 0) >= 100);
+              const avgChildPrg = Math.round(newChildren.reduce((acc, sub) => acc + (sub.progressPercent || 0), 0) / newChildren.length);
+              return {
+                ...s,
+                children: newChildren,
+                progressPercent: allChildDone ? 100 : avgChildPrg,
+                status: allChildDone ? 'Completed' : (avgChildPrg > 0 ? 'InProgress' : 'Pending'),
+                completedDate: allChildDone ? (s.completedDate || today) : undefined,
+              };
+            }
+            return s;
+          });
+        };
 
-      const allProgresses = collectStepProgresses(updatedSteps);
-      const avgProgress = allProgresses.length > 0
-        ? Math.round(allProgresses.reduce((a, b) => a + b, 0) / allProgresses.length)
-        : 0;
+        const updatedSteps = updateStepStatusRecursively(p.steps);
+        const { avgProgress, isAllDone } = computeAvgProjectProgress(updatedSteps, p.targetQuantity || 1);
+        const newProjStatus = isAllDone
+          ? 'Completed'
+          : (avgProgress > 0 && (p.status === 'Planning' || p.status === 'Completed') ? 'Active' : p.status);
+        if (isAllDone && p.status !== 'Completed') {
+          becameCompleted = true;
+        }
 
-      const isAllDone = allProgresses.length > 0 && allProgresses.every(prg => prg === 100);
-      const newProjStatus = isAllDone ? 'Completed' : (avgProgress > 0 && p.status === 'Planning' ? 'Active' : p.status);
+        return {
+          ...p,
+          steps: updatedSteps,
+          progressPercent: avgProgress,
+          status: newProjStatus,
+        };
+      });
+      pushStateToServer({ projects: nextProjects });
+      return nextProjects;
+    });
 
-      return {
-        ...p,
-        steps: updatedSteps,
-        progressPercent: avgProgress,
-        status: newProjStatus,
-      };
-    }));
+    if (becameCompleted && targetProj) {
+      sendSystemNotification({
+        type: 'ProjectFinished',
+        title: 'تکمیل کامل پروژه تولید',
+        message: `تمامی مراحل پروژه «${targetProj.name}» (${targetProj.code}) تکمیل و پیشرفت به ۱۰۰٪ رسید.`,
+        linkTab: 'projects',
+        priority: 'normal',
+        senderName: currentUser.fullName
+      });
+    }
+
     addAudit('تغییر وضعیت مرحله پروژه', 'ProjectStep', stepId, `تغییر وضعیت مرحله به ${status}`);
   };
 
@@ -3200,25 +3325,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }) => {
     const today = new Date().toLocaleDateString('fa-IR');
     const time = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
-    const docNumber = `HND-1404-${Math.floor(100 + Math.random() * 900)}`;
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const activeFiscalYear = fiscalYears.find(f => f.status === 'Active');
+    const yearCode = activeFiscalYear?.yearCode || '1404';
+    const docSeq = String(Date.now()).slice(-4) + Math.floor(10 + Math.random() * 89);
+    const docNumber = `HND-${yearCode}-${docSeq}`;
 
-    const isCentralWarehouse = warehouses.find(w => w.id === data.sourceWarehouseId)?.warehouseType === 'Central';
+    if (!data.items || data.items.length === 0) {
+      return { success: false, message: 'هیچ قلم کالایی برای تحویل انتخاب نشده است.', docNumber: '' };
+    }
+    const validItems = data.items.filter(it => it.itemId && Number(it.quantity) > 0);
+    if (validItems.length === 0) {
+      return { success: false, message: 'تعداد اقلام تحویلی باید بزرگ‌تر از صفر باشد.', docNumber: '' };
+    }
+
+    const srcWh = warehouses.find(w => w.id === data.sourceWarehouseId);
+    if (!srcWh) {
+      return { success: false, message: 'انبار مبدا معتبر یافت نشد.', docNumber: '' };
+    }
+
+    const isCentralWarehouse = srcWh.warehouseType === 'Central';
 
     if (isCentralWarehouse) {
-      // 1. Create a 2-step verification cartable transfer
+      // 1. Create a 2-step verification cartable transfer routed to Central Warehouse
       const proj = projects.find(p => p.id === data.projectId);
+      const targetWh =
+        warehouses.find(w => w.linkedProjectId === data.projectId && w.id !== data.sourceWarehouseId) ||
+        warehouses.find(w => w.warehouseType === 'Production' && w.id !== data.sourceWarehouseId) ||
+        warehouses.find(w => w.id !== data.sourceWarehouseId) ||
+        srcWh;
+
+      if (targetWh.id === srcWh.id) {
+        return {
+          success: false,
+          message: 'انبار مقصد مجزایی برای ارسال درخواست از انبار مرکزی تعریف نشده است.',
+          docNumber: ''
+        };
+      }
+
       createTransfer({
         sourceWarehouseId: data.sourceWarehouseId,
-        targetWarehouseId: 'wh-prod', // فرض می‌کنیم به انبار خط تولید می‌رود
+        targetWarehouseId: targetWh.id,
         projectId: data.projectId,
         stepId: data.stepId,
-        projectName: proj?.title || proj?.code,
+        projectName: proj?.name || proj?.title || proj?.code,
         requestedBy: data.supervisorName || currentUser.fullName,
         requestDate: today,
         handlerName: data.operatorName,
-        items: data.items.map(it => ({
-          itemId: it.itemId,
-          quantity: it.quantity,
+        items: validItems.map(it => ({
+          itemId: resolveItemId(it.itemId),
+          quantity: Number(it.quantity),
           notes: it.notes
         })),
         notes: `درخواست تحویل مواد مرحله به اپراتور ${data.operatorName} (نیاز به تایید دو مرحله‌ای) | ${data.notes || ''}`,
@@ -3228,47 +3384,71 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       return {
         success: true,
-        message: 'درخواست تحویل قطعات با موفقیت ثبت شد و جهت بررسی به کارتابل انبار مرکزی ارسال گردید.',
+        message: `درخواست تحویل قطعات با موفقیت ثبت شد و جهت بررسی و صدور حواله به کارتابل انبار مرکزی ارسال گردید (مقصد: ${targetWh.name}).`,
+        docNumber
+      };
+    }
+
+    // Stock shortage validation before direct handover deduction
+    const shortages: string[] = [];
+    validItems.forEach(it => {
+      const canonicalId = resolveItemId(it.itemId);
+      const avail = getItemQuantityInWarehouse(canonicalId, data.sourceWarehouseId);
+      if (avail < Number(it.quantity)) {
+        const itemObj = items.find(i => i.id === canonicalId || i.code === it.itemId);
+        shortages.push(`${itemObj?.name || it.itemId} (نیاز: ${it.quantity}، موجود: ${avail})`);
+      }
+    });
+    if (shortages.length > 0) {
+      return {
+        success: false,
+        message: `موجودی انبار مبدا (${srcWh.name}) کافی نیست: ${shortages.join('، ')}`,
         docNumber: ''
       };
     }
 
-    // 1. Deduct stock from source warehouse and log traceability
-    data.items.forEach(it => {
-      adjustStock(it.itemId, data.sourceWarehouseId, -it.quantity);
+    // 1. Deduct stock from source warehouse and log traceability with ISO timestamp
+    const traces: TraceabilityEvent[] = [];
+    validItems.forEach(it => {
+      const canonicalId = resolveItemId(it.itemId);
+      const qty = Number(it.quantity);
+      adjustStock(canonicalId, data.sourceWarehouseId, -qty);
 
-      const itemObj = items.find(i => i.id === it.itemId);
-      const trace: TraceabilityEvent = {
-        id: `trc-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
-        itemId: it.itemId,
-        timestamp: `${today} ${time}`,
+      const itemObj = items.find(i => i.id === canonicalId);
+      traces.push({
+        id: makeUid('trc'),
+        itemId: canonicalId,
+        timestamp: nowTs,
         eventType: 'ProjectConsumption',
         sourceWarehouseId: data.sourceWarehouseId,
         projectId: data.projectId,
         operatorName: data.operatorName,
-        quantity: it.quantity,
+        quantity: qty,
         docNumber: docNumber,
-        details: `تحویل مستقیم مواد اولیه/قطعات به اپراتور (${it.quantity} ${itemObj?.unit || 'عدد'}) جهت شروع مرحله`,
+        details: `تحویل مستقیم مواد اولیه/قطعات به اپراتور (${qty} ${itemObj?.unit || 'عدد'}) جهت شروع مرحله`,
         performedBy: data.supervisorName || currentUser.fullName,
-      };
-      setTraceabilityEvents(t => [trace, ...t]);
+      });
     });
+    if (traces.length > 0) {
+      setTraceabilityEvents(t => [...traces, ...t]);
+    }
 
-    const itemsFormatted = data.items.map(it => {
-      const itemObj = items.find(i => i.id === it.itemId);
+    const itemsFormatted = validItems.map(it => {
+      const canonicalId = resolveItemId(it.itemId);
+      const itemObj = items.find(i => i.id === canonicalId);
       return {
-        itemId: it.itemId,
+        itemId: canonicalId,
         itemCode: itemObj?.code || '',
         itemName: itemObj?.name || 'قطعه',
         unit: itemObj?.unit || 'عدد',
-        quantity: it.quantity,
+        quantity: Number(it.quantity),
         notes: it.notes
       };
     });
 
     // 2. Save Material Handover Record
     const newHandover: MaterialHandover = {
-      id: `hnd-${Date.now()}`,
+      id: makeUid('hnd'),
       docNumber,
       shiftSupervisor: data.supervisorName || currentUser.fullName,
       salonName: data.salonName || 'سالن مونتاژ و تولید',
@@ -3286,39 +3466,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setMaterialHandovers(prev => [newHandover, ...prev]);
 
-    // 3. Automatically transition stage status to InProgress & project to Active
-    setProjects(prev => prev.map(p => {
-      if (p.id !== data.projectId) return p;
+    // 3. Automatically transition stage status to InProgress & project to Active + recalculate progress
+    setProjects(prev => {
+      const nextProjects = prev.map(p => {
+        if (p.id !== data.projectId) return p;
 
-      const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
-        return steps.map(s => {
-          if (s.id === data.stepId) {
-            return {
-              ...s,
-              status: s.status === 'Completed' ? 'Completed' : 'InProgress',
-              lastHandoverDate: today,
-              lastHandoverOperator: data.operatorName,
-              lastHandoverDocNumber: docNumber,
-              progressPercent: s.progressPercent && s.progressPercent > 0 ? s.progressPercent : 15,
-            };
-          }
-          if (s.subSteps && s.subSteps.length > 0) {
-            return { ...s, subSteps: updateStepRec(s.subSteps) };
-          }
-          if (s.children && s.children.length > 0) {
-            return { ...s, children: updateStepRec(s.children) };
-          }
-          return s;
-        });
-      };
+        const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
+          return steps.map(s => {
+            if (s.id === data.stepId) {
+              return {
+                ...s,
+                status: s.status === 'Completed' ? 'Completed' : 'InProgress',
+                lastHandoverDate: today,
+                lastHandoverOperator: data.operatorName,
+                lastHandoverDocNumber: docNumber,
+                progressPercent: s.progressPercent && s.progressPercent > 0 ? s.progressPercent : 15,
+              };
+            }
+            const next: ProjectStep = { ...s };
+            if (s.subSteps && s.subSteps.length > 0) {
+              next.subSteps = updateStepRec(s.subSteps);
+            }
+            if (s.children && s.children.length > 0) {
+              next.children = updateStepRec(s.children);
+            }
+            return next;
+          });
+        };
 
-      const updatedSteps = updateStepRec(p.steps);
-      return {
-        ...p,
-        steps: updatedSteps,
-        status: p.status === 'Planning' ? 'Active' : p.status,
-      };
-    }));
+        const updatedSteps = rollupStepHierarchy(updateStepRec(p.steps), p.targetQuantity || 1, today);
+        const { avgProgress } = computeAvgProjectProgress(updatedSteps, p.targetQuantity || 1);
+        return {
+          ...p,
+          steps: updatedSteps,
+          progressPercent: avgProgress,
+          status: p.status === 'Planning' ? 'Active' : p.status,
+        };
+      });
+      pushStateToServer({ projects: nextProjects });
+      return nextProjects;
+    });
 
     addAudit('تحویل قطعات و شروع مرحله پروژه', 'ProjectStep', data.stepId, `تحویل قطعات مرحله به اپراتور ${data.operatorName} (سند ${docNumber})`);
 
@@ -3361,42 +3548,69 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const targetStep = findStepRec(proj.steps);
     if (!targetStep) return { success: false, message: 'مرحله پروژه یافت نشد.', newStepProgress: 0, newProjectProgress: 0, isCompleted: false };
 
-    const outputItemId = targetStep.outputItemId || proj.targetFinishedItemId;
-    const outputItem = items.find(i => i.id === outputItemId);
+    const rawOutputItemId = targetStep.outputItemId || proj.targetFinishedItemId;
+    const outputItem = items.find(i => i.id === rawOutputItemId || i.code === rawOutputItemId);
+    const outputItemId = outputItem?.id || rawOutputItemId;
 
     const today = new Date().toLocaleDateString('fa-IR');
     const time = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
-    const qtyScrap = Number(data.quantityScrapped || 0);
-    const qtyProd = Number(data.quantityProduced || 0);
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const qtyScrap = Math.max(0, Number(data.quantityScrapped || 0));
+    const qtyProd = Math.max(0, Number(data.quantityProduced || 0));
 
-    // 1. Add produced item to targetWarehouseId
+    if (qtyProd <= 0 && qtyScrap <= 0) {
+      return { success: false, message: 'تعداد تولید سالم یا ضایعات باید بزرگ‌تر از صفر باشد.', newStepProgress: 0, newProjectProgress: 0, isCompleted: false };
+    }
+    if (!data.targetWarehouseId || !warehouses.some(w => w.id === data.targetWarehouseId)) {
+      return { success: false, message: 'انبار مقصد معتبر برای دریافت خروجی انتخاب نشده است.', newStepProgress: 0, newProjectProgress: 0, isCompleted: false };
+    }
+
+    // 1. Add produced item to targetWarehouseId & log ISO traceability (plus separate Scrap event)
     if (outputItemId) {
-      adjustStock(outputItemId, data.targetWarehouseId, qtyProd);
-      if (qtyScrap > 0) {
-        const scrapWh = warehouses.find(w => w.isScrap) || warehouses[0];
-        adjustStock(outputItemId, scrapWh.id, qtyScrap);
+      const traces: TraceabilityEvent[] = [];
+      if (qtyProd > 0) {
+        adjustStock(outputItemId, data.targetWarehouseId, qtyProd);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: outputItemId,
+          timestamp: nowTs,
+          eventType: 'ProductionOutput',
+          sourceWarehouseId: data.sourceWarehouseId,
+          targetWarehouseId: data.targetWarehouseId,
+          projectId: data.projectId,
+          operatorName: data.operatorName,
+          quantity: qtyProd,
+          details: `دریافت خروجی مرحله «${targetStep.name}» (${qtyProd} سالم / ${qtyScrap} ضایعات)`,
+          performedBy: currentUser.fullName,
+        });
       }
-
-      // Traceability
-      const trace: TraceabilityEvent = {
-        id: `trc-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
-        itemId: outputItemId,
-        timestamp: `${today} ${time}`,
-        eventType: 'ProductionOutput',
-        sourceWarehouseId: data.sourceWarehouseId,
-        targetWarehouseId: data.targetWarehouseId,
-        projectId: data.projectId,
-        operatorName: data.operatorName,
-        quantity: qtyProd,
-        details: `دریافت خروجی مرحله «${targetStep.name}» (${qtyProd} سالم / ${qtyScrap} ضایعات)`,
-        performedBy: currentUser.fullName,
-      };
-      setTraceabilityEvents(t => [trace, ...t]);
+      if (qtyScrap > 0) {
+        const scrapWh = warehouses.find(w => w.isScrap) || warehouses.find(w => w.warehouseType === 'Scrap') || warehouses[0];
+        if (scrapWh) {
+          adjustStock(outputItemId, scrapWh.id, qtyScrap);
+          traces.push({
+            id: makeUid('trc'),
+            itemId: outputItemId,
+            timestamp: nowTs,
+            eventType: 'Scrap',
+            sourceWarehouseId: data.sourceWarehouseId,
+            targetWarehouseId: scrapWh.id,
+            projectId: data.projectId,
+            operatorName: data.operatorName,
+            quantity: qtyScrap,
+            details: `ثبت ضایعات مرحله «${targetStep.name}» در انبار ضایعات (${scrapWh.name})`,
+            performedBy: currentUser.fullName,
+          });
+        }
+      }
+      if (traces.length > 0) {
+        setTraceabilityEvents(t => [...traces, ...t]);
+      }
     }
 
     // 2. Create ProductionLog
     const prodLog: ProductionLog = {
-      id: `prod-${Date.now()}`,
+      id: makeUid('prod'),
       operatorId: data.operatorId,
       operatorName: data.operatorName,
       shift: data.shift || 'Morning',
@@ -3417,19 +3631,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setProductionLogs(prev => [prodLog, ...prev]);
 
     // 3. Update Operator Stats
-    if (data.operatorId) {
+    if (data.operatorId && qtyProd > 0) {
       setOperators(prev => prev.map(op => op.id === data.operatorId ? {
         ...op,
         totalProducedPieces: (op.totalProducedPieces || 0) + qtyProd
       } : op));
     }
 
-    // 4. Update Step Completed Qty, Step Progress %, Step Status & Overall Project Progress %
+    // 4. Compute updated project & progress SYNCHRONOUSLY before setProjects so return values & audit logs are exact
     let computedStepProgress = 0;
     let computedProjectProgress = 0;
     let isStepComplete = false;
+    let becameCompleted = false;
 
-    setProjects(prev => prev.map(p => {
+    const updatedProjectsList = projects.map(p => {
       if (p.id !== data.projectId) return p;
 
       const updateStepProgressRec = (steps: ProjectStep[]): ProjectStep[] => {
@@ -3459,7 +3674,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return {
               ...s,
               subSteps: newSubs,
-              progressPercent: s.completedQuantity ? s.progressPercent : avgSubPrg,
+              progressPercent: allSubsDone ? 100 : (s.completedQuantity ? s.progressPercent : avgSubPrg),
               status: allSubsDone ? 'Completed' : (avgSubPrg > 0 ? 'InProgress' : s.status),
               completedDate: allSubsDone ? (s.completedDate || today) : s.completedDate
             };
@@ -3471,7 +3686,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             return {
               ...s,
               children: newChildren,
-              progressPercent: s.completedQuantity ? s.progressPercent : avgChildPrg,
+              progressPercent: allChildDone ? 100 : (s.completedQuantity ? s.progressPercent : avgChildPrg),
               status: allChildDone ? 'Completed' : (avgChildPrg > 0 ? 'InProgress' : s.status),
               completedDate: allChildDone ? (s.completedDate || today) : s.completedDate
             };
@@ -3480,37 +3695,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       };
 
-      const updatedSteps = updateStepProgressRec(p.steps);
-
-      // Calculate total project progress from all steps
-      const collectStepProgresses = (steps: ProjectStep[]): number[] => {
-        let list: number[] = [];
-        steps.forEach(s => {
-          const stepTarget = s.outputQuantity || s.targetQuantity || p.targetQuantity || 1;
-          const done = s.completedQuantity || (s.status === 'Completed' ? stepTarget : 0);
-          const prg = s.status === 'Completed' ? 100 : (s.progressPercent !== undefined ? s.progressPercent : Math.min(100, Math.round((done / stepTarget) * 100)));
-          list.push(prg);
-          const nested = (s.subSteps && s.subSteps.length > 0) ? s.subSteps : s.children;
-          if (nested && nested.length > 0) {
-            list = list.concat(collectStepProgresses(nested));
-          }
-        });
-        return list;
-      };
-
-      const allProgresses = collectStepProgresses(updatedSteps);
-      const avgProgress = allProgresses.length > 0
-        ? Math.round(allProgresses.reduce((a, b) => a + b, 0) / allProgresses.length)
-        : 0;
-
+      const updatedSteps = rollupStepHierarchy(updateStepProgressRec(p.steps), p.targetQuantity || 1, today);
+      const { avgProgress, isAllDone } = computeAvgProjectProgress(updatedSteps, p.targetQuantity || 1);
       computedProjectProgress = avgProgress;
-      const isAllDone = allProgresses.length > 0 && allProgresses.every(prg => prg === 100);
       const newProjStatus = isAllDone ? 'Completed' : (avgProgress > 0 && p.status === 'Planning' ? 'Active' : p.status);
+      if (isAllDone && p.status !== 'Completed') {
+        becameCompleted = true;
+      }
 
-      // If output is finished product, also increase producedQuantity
+      // If step is last step OR explicitly produces the project's target finished item, increment producedQuantity
       const lastStep = updatedSteps[updatedSteps.length - 1];
-      const isLastStep = lastStep?.id === data.stepId;
-      const newProduced = isLastStep ? ((p.producedQuantity || 0) + qtyProd) : p.producedQuantity;
+      const isFinishedOutput =
+        lastStep?.id === data.stepId ||
+        (!!p.targetFinishedItemId && !!outputItemId && resolveItemId(outputItemId) === resolveItemId(p.targetFinishedItemId));
+      const newProduced = isFinishedOutput ? ((p.producedQuantity || 0) + qtyProd) : p.producedQuantity;
 
       return {
         ...p,
@@ -3519,11 +3717,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         progressPercent: avgProgress,
         status: newProjStatus
       };
-    }));
+    });
 
-    // 5. Automated Contractor Wage & Accounting Ledger Integration (پروژه‌محور)
-    if (targetStep.isOutsourced && targetStep.contractorId && qtyProd > 0) {
-      // Find matching contract with highest specificity: (1) Step-specific in project -> (2) Project-specific -> (3) General
+    setProjects(updatedProjectsList);
+    pushStateToServer({ projects: updatedProjectsList });
+
+    if (becameCompleted) {
+      sendSystemNotification({
+        type: 'ProjectFinished',
+        title: 'تکمیل کامل پروژه تولید',
+        message: `تمامی مراحل پروژه «${proj.name}» (${proj.code}) تکمیل و پیشرفت به ۱۰۰٪ رسید.`,
+        linkTab: 'projects',
+        priority: 'normal',
+        senderName: currentUser.fullName
+      });
+    }
+
+    // 5. Automated Contractor Wage & Scrap Penalty Accounting Ledger Integration (pro-rata & independent penalty)
+    if (targetStep.isOutsourced && targetStep.contractorId && (qtyProd > 0 || qtyScrap > 0)) {
       const stepContract = contractorContracts.find(
         c => c.contractorId === targetStep.contractorId && c.projectId === data.projectId && c.stepId === targetStep.id && c.status === 'Active'
       );
@@ -3537,13 +3748,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const contObj = contractors.find(c => c.id === targetStep.contractorId);
       const unitWage = activeContract?.wagePerUnit || targetStep.contractorCost || targetStep.outsourcingCost || contObj?.defaultUnitWage || 0;
-      
-      if (unitWage > 0) {
+      const newContractorTxs: ContractorFinancialTransaction[] = [];
+
+      if (qtyProd > 0 && unitWage > 0) {
         const totalWage = qtyProd * unitWage;
-        const txDocNumber = `WAG-PRJ-${proj.code}-${Math.floor(1000 + Math.random() * 9000)}`;
-        
-        const autoTx: ContractorFinancialTransaction = {
-          id: `ctx-auto-${Date.now()}`,
+        const txDocNumber = `WAG-PRJ-${proj.code}-${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 89)}`;
+        newContractorTxs.push({
+          id: makeUid('ctx-auto'),
           docNumber: txDocNumber,
           date: today,
           contractorId: targetStep.contractorId,
@@ -3560,40 +3771,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           registeredBy: `سیستم خودکار انبارداری (${currentUser.fullName})`,
           notes: `سند صورتحساب متناظر با تحویل خروجی مرحله در پروژه ${proj.code}`,
           createdAt: new Date().toISOString().substring(0, 10),
-        };
-
-        setContractorTransactions(prev => [autoTx, ...prev]);
-        
+        });
         addAudit(
           'صدور خودکار سند کارمزد پیمانکار',
           'ContractorFinancialTransaction',
           txDocNumber,
           `بستانکار شدن پیمانکار بابت پروژه ${proj.name} به مبلغ ${totalWage.toLocaleString('fa-IR')} ریال (${qtyProd} عدد × ${unitWage.toLocaleString('fa-IR')} ریال)`
         );
+      }
 
-        // Deduct scrap penalty if configured
-        if (activeContract?.scrapPenaltyPerUnit && activeContract.scrapPenaltyPerUnit > 0 && qtyScrap > 0) {
-          const penaltyAmount = qtyScrap * activeContract.scrapPenaltyPerUnit;
-          const penaltyDocNumber = `PEN-${proj.code}-${Math.floor(1000 + Math.random() * 9000)}`;
-          const penaltyTx: ContractorFinancialTransaction = {
-            id: `ctx-pen-${Date.now()}`,
-            docNumber: penaltyDocNumber,
-            date: today,
-            contractorId: targetStep.contractorId,
-            contractId: activeContract.id,
-            projectId: data.projectId,
-            stepId: data.stepId,
-            type: 'ScrapPenalty',
-            description: `کسر جریمه ضایعات نامنطبق مرحله «${targetStep.name}» در پروژه «${proj.name}» (${qtyScrap.toLocaleString('fa-IR')} عدد × جریمه: ${activeContract.scrapPenaltyPerUnit.toLocaleString('fa-IR')} ریال)`,
-            scrapQuantity: qtyScrap,
-            debit: penaltyAmount,
-            credit: 0,
-            registeredBy: `سیستم خودکار انبارداری (${currentUser.fullName})`,
-            notes: `کسر جریمه ضایعات پروژه ${proj.code}`,
-            createdAt: new Date().toISOString().substring(0, 10),
-          };
-          setContractorTransactions(prev => [penaltyTx, ...prev]);
-        }
+      if (activeContract?.scrapPenaltyPerUnit && activeContract.scrapPenaltyPerUnit > 0 && qtyScrap > 0) {
+        const penaltyAmount = qtyScrap * activeContract.scrapPenaltyPerUnit;
+        const penaltyDocNumber = `PEN-${proj.code}-${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 89)}`;
+        newContractorTxs.push({
+          id: makeUid('ctx-pen'),
+          docNumber: penaltyDocNumber,
+          date: today,
+          contractorId: targetStep.contractorId,
+          contractId: activeContract.id,
+          projectId: data.projectId,
+          stepId: data.stepId,
+          type: 'ScrapPenalty',
+          description: `کسر جریمه ضایعات نامنطبق مرحله «${targetStep.name}» در پروژه «${proj.name}» (${qtyScrap.toLocaleString('fa-IR')} عدد × جریمه: ${activeContract.scrapPenaltyPerUnit.toLocaleString('fa-IR')} ریال)`,
+          scrapQuantity: qtyScrap,
+          debit: penaltyAmount,
+          credit: 0,
+          registeredBy: `سیستم خودکار انبارداری (${currentUser.fullName})`,
+          notes: `کسر جریمه ضایعات پروژه ${proj.code}`,
+          createdAt: new Date().toISOString().substring(0, 10),
+        });
+        addAudit(
+          'صدور خودکار سند جریمه ضایعات پیمانکار',
+          'ContractorFinancialTransaction',
+          penaltyDocNumber,
+          `بدهکار شدن پیمانکار بابت ضایعات پروژه ${proj.name} به مبلغ ${penaltyAmount.toLocaleString('fa-IR')} ریال`
+        );
+      }
+
+      if (newContractorTxs.length > 0) {
+        setContractorTransactions(prev => [...newContractorTxs, ...prev]);
       }
     }
 
@@ -3601,12 +3817,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'ثبت دریافت خروجی مرحله پروژه',
       'ProjectStep',
       data.stepId,
-      `دریافت ${qtyProd} عدد خروجی مرحله «${targetStep.name}» (پیشرفت مرحله: ${computedStepProgress}٪ | پیشرفت کل پروژه: ${computedProjectProgress}٪)`
+      `دریافت ${qtyProd} عدد خروجی (${qtyScrap} ضایعات) مرحله «${targetStep.name}» (پیشرفت مرحله: ${computedStepProgress}٪ | پیشرفت کل پروژه: ${computedProjectProgress}٪)`
     );
 
     return {
       success: true,
-      message: `دریافت ${qtyProd} عدد محصول با موفقیت ثبت شد. درصد پیشرفت این مرحله به ${computedStepProgress}٪ و درصد پیشرفت کل پروژه به ${computedProjectProgress}٪ رسید.`,
+      message: `دریافت ${qtyProd} عدد محصول سالم${qtyScrap > 0 ? ` و ${qtyScrap} ضایعات` : ''} با موفقیت ثبت شد. درصد پیشرفت این مرحله به ${computedStepProgress}٪ و درصد پیشرفت کل پروژه به ${computedProjectProgress}٪ رسید.`,
       newStepProgress: computedStepProgress,
       newProjectProgress: computedProjectProgress,
       isCompleted: isStepComplete,
@@ -3614,31 +3830,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addProjectSubStep = (projectId: string, parentStepId: string, subStepData: Omit<ProjectStep, 'id'>) => {
-    const newSubStep: ProjectStep = {
-      ...subStepData,
-      id: `step-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`,
-      parentId: parentStepId,
-    };
+    const newSubStepId = makeUid('step');
 
-    const addSubStepRecursively = (steps: ProjectStep[], parentId: string, newItem: ProjectStep): ProjectStep[] => {
+    const addSubStepRecursively = (steps: ProjectStep[], parentId: string): ProjectStep[] => {
       return steps.map(s => {
         if (s.id === parentId) {
           const existingSub = s.subSteps || [];
-          return { ...s, subSteps: [...existingSub, newItem] };
+          const nextIdx = existingSub.length + 1;
+          const nextStep: ProjectStep = {
+            ...subStepData,
+            id: newSubStepId,
+            parentId,
+            stepNumber: nextIdx,
+            stepCode: s.stepCode ? `${s.stepCode}.${nextIdx}` : undefined,
+          };
+          const nextSubs = [...existingSub, nextStep];
+          const allSubsDone = nextSubs.every(sub => sub.status === 'Completed' || (sub.progressPercent || 0) >= 100);
+          const avgSubPrg = Math.round(nextSubs.reduce((acc, sub) => acc + (sub.progressPercent || 0), 0) / nextSubs.length);
+          return {
+            ...s,
+            subSteps: nextSubs,
+            status: allSubsDone ? 'Completed' : (avgSubPrg > 0 ? 'InProgress' : 'Pending'),
+            progressPercent: allSubsDone ? 100 : avgSubPrg,
+          };
         }
+        const next: ProjectStep = { ...s };
         if (s.subSteps && s.subSteps.length > 0) {
-          return { ...s, subSteps: addSubStepRecursively(s.subSteps, parentId, newItem) };
+          next.subSteps = addSubStepRecursively(s.subSteps, parentId);
         }
-        return s;
+        if (s.children && s.children.length > 0) {
+          next.children = addSubStepRecursively(s.children, parentId);
+        }
+        return next;
       });
     };
 
-    setProjects(prev => prev.map(p => {
-      if (p.id !== projectId) return p;
-      const updatedSteps = addSubStepRecursively(p.steps, parentStepId, newSubStep);
-      return { ...p, steps: updatedSteps };
-    }));
-    addAudit('افزودن زیرمرحله به پروژه', 'ProjectStep', newSubStep.id, `ایجاد زیرمرحله ${newSubStep.name || newSubStep.title}`);
+    setProjects(prev => {
+      const nextProjects = prev.map(p => {
+        if (p.id !== projectId) return p;
+        const updatedSteps = addSubStepRecursively(p.steps, parentStepId);
+        const { avgProgress, isAllDone } = computeAvgProjectProgress(updatedSteps, p.targetQuantity || 1);
+        return {
+          ...p,
+          steps: updatedSteps,
+          progressPercent: avgProgress,
+          status: p.status === 'Completed' && !isAllDone ? 'Active' : p.status,
+        };
+      });
+      pushStateToServer({ projects: nextProjects });
+      return nextProjects;
+    });
+    addAudit('افزودن زیرمرحله به پروژه', 'ProjectStep', newSubStepId, `ایجاد زیرمرحله ${subStepData.name || subStepData.title}`);
   };
 
   // Stock Counting Sessions
@@ -3670,7 +3912,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const fCount = firstCount !== undefined ? firstCount : (it.firstCount ?? physicalQty);
         const sCount = secondCount !== undefined ? secondCount : (it.secondCount ?? physicalQty);
         const tCount = thirdCount !== undefined ? thirdCount : it.thirdCount;
-        const fnlCount = finalCount !== undefined ? finalCount : (tCount !== undefined ? tCount : (sCount !== undefined && sCount > 0 ? sCount : fCount));
+        const fnlCount = finalCount !== undefined ? finalCount : (tCount !== undefined ? tCount : (sCount !== undefined ? sCount : fCount));
         
         const diff = fnlCount - it.systemQuantity;
         return {
@@ -4272,7 +4514,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
     }
 
-    // Notification for Central Warehouse if it's a Pending requisition
+    // Notification for Central Warehouse (Pending) or Destination Warehouse (InTransit)
     if (transferData.status === 'Pending') {
       sendSystemNotification({
         type: 'TransferAlert',
@@ -4281,6 +4523,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         linkTab: 'transfers',
         targetRole: 'WarehouseManager',
         priority: 'high',
+        senderName: newTransfer.requestedBy
+      });
+    } else if (transferData.status === 'InTransit') {
+      const tgtWhName = warehouses.find(w => w.id === newTransfer.targetWarehouseId)?.name || 'انبار مقصد';
+      sendSystemNotification({
+        type: 'TransferDispatched',
+        title: 'حواله در راه (کارتابل دریافت انبار مقصد)',
+        message: `حواله انتقال ${newTransfer.docNumber}${newTransfer.projectName ? ` برای پروژه ${newTransfer.projectName}` : ''} صادر شد و در کارتابل دریافت «${tgtWhName}» قرار گرفت.`,
+        linkTab: 'transfers',
+        targetRole: 'Storekeeper',
+        priority: 'urgent',
         senderName: newTransfer.requestedBy
       });
     }
@@ -4402,7 +4655,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         date: todayDate,
         startTime: new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }),
         sourceWarehouseId: target.sourceWarehouseId,
-        createdAt: todayDate,
+        createdAt: new Date().toISOString().substring(0, 10),
         items: target.items.map(it => {
           const itemObj = items.find(i => i.id === it.itemId || i.code === it.itemId);
           return {
@@ -4416,34 +4669,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }),
       };
       setMaterialHandovers(prev => [newHandover, ...prev]);
-      
-      setProjects(prev => prev.map(p => {
-        if (p.id !== target.projectId) return p;
-        const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
-          return steps.map(s => {
-            if (s.id === target.stepId) {
-              return {
-                ...s,
-                status: s.status === 'Completed' ? 'Completed' : 'InProgress',
-                lastHandoverDate: todayDate,
-                lastHandoverOperator: target.handlerName,
-                lastHandoverDocNumber: target.docNumber,
-                progressPercent: s.progressPercent && s.progressPercent > 0 ? s.progressPercent : 15,
-              };
-            }
-            if (s.subSteps && s.subSteps.length > 0) {
-              return { ...s, subSteps: updateStepRec(s.subSteps) };
-            }
-            return s;
-          });
-        };
-        return {
-          ...p,
-          steps: updateStepRec(p.steps),
-          status: p.status === 'Planning' ? 'Active' : p.status,
-        };
-      }));
+
+      setProjects(prev => {
+        const nextProjects = prev.map(p => {
+          if (p.id !== target.projectId) return p;
+          const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
+            return steps.map(s => {
+              if (s.id === target.stepId) {
+                return {
+                  ...s,
+                  status: s.status === 'Completed' ? 'Completed' : 'InProgress',
+                  lastHandoverDate: todayDate,
+                  lastHandoverOperator: target.handlerName || details.receivedBy,
+                  lastHandoverDocNumber: target.docNumber,
+                  progressPercent: s.progressPercent && s.progressPercent > 0 ? s.progressPercent : 15,
+                };
+              }
+              const next: ProjectStep = { ...s };
+              if (s.subSteps && s.subSteps.length > 0) {
+                next.subSteps = updateStepRec(s.subSteps);
+              }
+              if (s.children && s.children.length > 0) {
+                next.children = updateStepRec(s.children);
+              }
+              return next;
+            });
+          };
+          const updatedSteps = rollupStepHierarchy(updateStepRec(p.steps), p.targetQuantity || 1, todayDate);
+          const { avgProgress } = computeAvgProjectProgress(updatedSteps, p.targetQuantity || 1);
+          return {
+            ...p,
+            steps: updatedSteps,
+            progressPercent: avgProgress,
+            status: p.status === 'Planning' ? 'Active' : p.status,
+          };
+        });
+        pushStateToServer({ projects: nextProjects });
+        return nextProjects;
+      });
       addAudit('تحویل قطعات و شروع مرحله پروژه', 'ProjectStep', target.stepId, `تحویل قطعات پس از تایید دو مرحله‌ای حواله ${target.docNumber}`);
+    } else if (target.projectId) {
+      // BOM Explosion or project-level transfer arrived — ensure project transitions Planning -> Active
+      setProjects(prev => {
+        const nextProjects = prev.map(p =>
+          p.id === target.projectId && p.status === 'Planning' ? { ...p, status: 'Active' as const } : p
+        );
+        pushStateToServer({ projects: nextProjects });
+        return nextProjects;
+      });
     }
 
     // Notification for Requester / Central Warehouse
@@ -4509,20 +4782,64 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!target || target.status === status) return;
 
     const prevStatus = target.status;
-    if (prevStatus === 'Pending' && status === 'InTransit') {
-      target.items.forEach(it => adjustStock(it.itemId, target.sourceWarehouseId, -it.quantity));
-    } else if (prevStatus === 'Pending' && status === 'Completed') {
-      // Must deduct source AND add target when jumping straight to Completed
-      target.items.forEach(it => {
-        adjustStock(it.itemId, target.sourceWarehouseId, -it.quantity);
-        adjustStock(it.itemId, target.targetWarehouseId, it.quantity);
+    if (status === 'InTransit' && prevStatus === 'Pending') {
+      dispatchTransfer(id, {
+        dispatchedBy: currentUser.fullName,
+        handlerName: target.handlerName || 'مسئول حمل',
       });
-    } else if (prevStatus === 'InTransit' && status === 'Completed') {
-      target.items.forEach(it => adjustStock(it.itemId, target.targetWarehouseId, it.quantity));
-    } else if (prevStatus === 'InTransit' && (status === 'Pending' || status === 'Rejected')) {
-      target.items.forEach(it => adjustStock(it.itemId, target.sourceWarehouseId, it.quantity));
+      return;
+    }
+    if (status === 'Completed' && prevStatus === 'InTransit') {
+      receiveTransfer(id, {
+        receivedBy: currentUser.fullName,
+      });
+      return;
+    }
+    if (status === 'Rejected' && (prevStatus === 'Pending' || prevStatus === 'InTransit')) {
+      rejectTransfer(id, 'رد‌شده از طریق تغییر وضعیت کارتابل');
+      return;
     }
 
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const traces: TraceabilityEvent[] = [];
+
+    if (prevStatus === 'Pending' && status === 'Completed') {
+      target.items.forEach(it => {
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, target.sourceWarehouseId, -it.quantity);
+        adjustStock(canonicalItemId, target.targetWarehouseId, it.quantity);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: 'Transfer',
+          sourceWarehouseId: target.sourceWarehouseId,
+          targetWarehouseId: target.targetWarehouseId,
+          docNumber: target.docNumber,
+          quantity: it.quantity,
+          details: `تکمیل مستقیم حواله انتقال (${target.docNumber})`,
+          performedBy: currentUser.fullName,
+        });
+      });
+    } else if (prevStatus === 'InTransit' && status === 'Pending') {
+      target.items.forEach(it => {
+        const canonicalItemId = resolveItemId(it.itemId);
+        adjustStock(canonicalItemId, target.sourceWarehouseId, it.quantity);
+        traces.push({
+          id: makeUid('trc'),
+          itemId: canonicalItemId,
+          timestamp: nowTs,
+          eventType: 'Adjustment',
+          targetWarehouseId: target.sourceWarehouseId,
+          docNumber: target.docNumber,
+          quantity: it.quantity,
+          details: `بازگشت موجودی به مبدا بابت برگشت حواله به انتظار (${target.docNumber})`,
+          performedBy: currentUser.fullName,
+        });
+      });
+    }
+
+    if (traces.length > 0) setTraceabilityEvents(t => [...traces, ...t]);
     setTransfers(prev => prev.map(t => t.id === id ? { ...t, status } : t));
     addAudit('تغییر وضعیت حواله انتقال', 'WarehouseTransfer', target.docNumber, `وضعیت از ${prevStatus} به ${status} تغییر یافت`);
   };
@@ -4718,17 +5035,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
-    // Execute Stock Deductions for BOM components
+    // Execute Stock Deductions for BOM components with ISO timestamps & canonical IDs
+    const nowTs = new Date().toISOString().replace('T', ' ').substring(0, 19);
+    const prodTraces: TraceabilityEvent[] = [];
+
     if (effectiveBomItems.length > 0) {
       effectiveBomItems.forEach(bomItem => {
+        const canonicalId = resolveItemId(bomItem.itemId);
         const totalNeeded = bomItem.quantityNeeded * (data.quantityProduced + data.quantityScrapped);
-        adjustStock(bomItem.itemId, data.sourceWarehouseId, -totalNeeded);
+        adjustStock(canonicalId, data.sourceWarehouseId, -totalNeeded);
 
-        // Record Traceability for Raw Material Consumption
-        const rawTrace: TraceabilityEvent = {
-          id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-          itemId: bomItem.itemId,
-          timestamp: `${data.date} ${data.time}`,
+        prodTraces.push({
+          id: makeUid('trc'),
+          itemId: canonicalId,
+          timestamp: nowTs,
           eventType: 'ProjectConsumption',
           sourceWarehouseId: data.sourceWarehouseId,
           projectId: data.projectId,
@@ -4736,18 +5056,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           quantity: totalNeeded,
           details: `کسر خودکار بر اساس فرمول ساخت BOM جهت تولید ${data.quantityProduced} عدد ${finishedItem.name}${targetStep ? ` (مرحله: ${targetStep.name})` : ''}`,
           performedBy: currentUser.fullName,
-        };
-        setTraceabilityEvents(t => [rawTrace, ...t]);
+        });
       });
     }
 
     // Add Produced Finished Product to Target Warehouse
-    adjustStock(data.finishedItemId, data.targetWarehouseId, data.quantityProduced);
+    if (data.quantityProduced > 0) {
+      adjustStock(data.finishedItemId, data.targetWarehouseId, data.quantityProduced);
+    }
 
-    // If Scrapped items exist, add them to scrap warehouse (wh-scrap if exists)
+    // If Scrapped items exist, add them to scrap warehouse and record Scrap traceability
     if (data.quantityScrapped > 0) {
-      const scrapWh = warehouses.find(w => w.isScrap) || warehouses[0];
-      adjustStock(data.finishedItemId, scrapWh.id, data.quantityScrapped);
+      const scrapWh = warehouses.find(w => w.isScrap) || warehouses.find(w => w.warehouseType === 'Scrap') || warehouses[0];
+      if (scrapWh) {
+        adjustStock(data.finishedItemId, scrapWh.id, data.quantityScrapped);
+        prodTraces.push({
+          id: makeUid('trc'),
+          itemId: data.finishedItemId,
+          timestamp: nowTs,
+          eventType: 'Scrap',
+          sourceWarehouseId: data.sourceWarehouseId,
+          targetWarehouseId: scrapWh.id,
+          projectId: data.projectId,
+          operatorName: data.operatorName,
+          quantity: data.quantityScrapped,
+          details: `ضایعات تولید مستقیم اپراتور (${data.quantityScrapped} عدد) در انبار ضایعات «${scrapWh.name}»`,
+          performedBy: currentUser.fullName,
+        });
+      }
+    }
+
+    if (prodTraces.length > 0) {
+      setTraceabilityEvents(t => [...prodTraces, ...t]);
     }
 
     // Create Production Log
@@ -4783,9 +5123,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return op;
     }));
 
-    // Update Project Progress & Output & Step completedQuantity (including nested subSteps / children)
-    setProjects(prev => prev.map(p => {
-      if (p.id === data.projectId) {
+    // Update Project Progress & Output & Step completedQuantity (including nested subSteps / children) + persist immediately
+    let projectBecameCompleted = false;
+    setProjects(prev => {
+      const nextProjects = prev.map(p => {
+        if (p.id !== data.projectId) return p;
         const updateStepRec = (steps: ProjectStep[]): ProjectStep[] => {
           return steps.map(s => {
             if (s.id === data.stepId) {
@@ -4803,60 +5145,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 completedDate: isCompleted ? (s.completedDate || data.date) : s.completedDate,
               };
             }
+            const next: ProjectStep = { ...s };
             if (s.subSteps && s.subSteps.length > 0) {
-              const newSubs = updateStepRec(s.subSteps);
-              const allSubsDone = newSubs.every(sub => sub.status === 'Completed' || (sub.progressPercent || 0) >= 100);
-              const avgSubPrg = Math.round(newSubs.reduce((acc, sub) => acc + (sub.progressPercent || 0), 0) / newSubs.length);
-              return {
-                ...s,
-                subSteps: newSubs,
-                progressPercent: s.completedQuantity ? s.progressPercent : avgSubPrg,
-                status: allSubsDone ? 'Completed' : (avgSubPrg > 0 ? 'InProgress' : s.status),
-                completedDate: allSubsDone ? (s.completedDate || data.date) : s.completedDate,
-              };
+              next.subSteps = updateStepRec(s.subSteps);
             }
             if (s.children && s.children.length > 0) {
-              const newChildren = updateStepRec(s.children);
-              const allChildDone = newChildren.every(sub => sub.status === 'Completed' || (sub.progressPercent || 0) >= 100);
-              const avgChildPrg = Math.round(newChildren.reduce((acc, sub) => acc + (sub.progressPercent || 0), 0) / newChildren.length);
-              return {
-                ...s,
-                children: newChildren,
-                progressPercent: s.completedQuantity ? s.progressPercent : avgChildPrg,
-                status: allChildDone ? 'Completed' : (avgChildPrg > 0 ? 'InProgress' : s.status),
-                completedDate: allChildDone ? (s.completedDate || data.date) : s.completedDate,
-              };
+              next.children = updateStepRec(s.children);
             }
-            return s;
+            return next;
           });
         };
 
-        const updatedSteps = updateStepRec(p.steps);
-
-        // Compute average progress across all steps
-        const collectStepProgresses = (steps: ProjectStep[]): number[] => {
-          let list: number[] = [];
-          steps.forEach(s => {
-            const stepTarget = s.outputQuantity || s.targetQuantity || p.targetQuantity || 1;
-            const done = s.completedQuantity || (s.status === 'Completed' ? stepTarget : 0);
-            const prg = s.status === 'Completed' ? 100 : (s.progressPercent !== undefined ? s.progressPercent : Math.min(100, Math.round((done / stepTarget) * 100)));
-            list.push(prg);
-            const nested = (s.subSteps && s.subSteps.length > 0) ? s.subSteps : s.children;
-            if (nested && nested.length > 0) {
-              list = list.concat(collectStepProgresses(nested));
-            }
-          });
-          return list;
-        };
-
-        const allProgresses = collectStepProgresses(updatedSteps);
-        const avgProgress = allProgresses.length > 0
-          ? Math.round(allProgresses.reduce((a, b) => a + b, 0) / allProgresses.length)
-          : Math.min(100, Math.round(((p.producedQuantity + data.quantityProduced) / p.targetQuantity) * 100));
-
-        const isAllDone = allProgresses.length > 0 && allProgresses.every(prg => prg === 100);
+        const updatedSteps = rollupStepHierarchy(updateStepRec(p.steps), p.targetQuantity || 1, data.date);
+        const { avgProgress, isAllDone } = computeAvgProjectProgress(updatedSteps, p.targetQuantity || 1);
         const newProduced = p.producedQuantity + data.quantityProduced;
         const newProjStatus = isAllDone ? 'Completed' : (avgProgress > 0 && p.status === 'Planning' ? 'Active' : p.status);
+        if (isAllDone && p.status !== 'Completed') {
+          projectBecameCompleted = true;
+        }
 
         return {
           ...p,
@@ -4865,25 +5171,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           progressPercent: avgProgress,
           status: newProjStatus,
         };
-      }
-      return p;
-    }));
+      });
+      pushStateToServer({ projects: nextProjects });
+      return nextProjects;
+    });
 
-    // Traceability for Produced Finished Good
-    const finishedTrace: TraceabilityEvent = {
-      id: `trc-${Date.now()}-${Math.random().toString(36).substring(2,5)}`,
-      itemId: data.finishedItemId,
-      timestamp: `${data.date} ${data.time}`,
-      eventType: 'ProductionOutput',
-      sourceWarehouseId: data.sourceWarehouseId,
-      targetWarehouseId: data.targetWarehouseId,
-      projectId: data.projectId,
-      operatorName: data.operatorName,
-      quantity: data.quantityProduced,
-      details: `ثبت تولید مستقیم اپراتور (${data.quantityProduced} عدد سالم / ${data.quantityScrapped} ضایعات)`,
-      performedBy: currentUser.fullName,
-    };
-    setTraceabilityEvents(t => [finishedTrace, ...t]);
+    if (projectBecameCompleted && targetProject) {
+      sendSystemNotification({
+        type: 'ProjectFinished',
+        title: 'تکمیل کامل پروژه تولید',
+        message: `تمامی مراحل پروژه «${targetProject.name}» (${targetProject.code}) تکمیل و پیشرفت به ۱۰۰٪ رسید.`,
+        linkTab: 'projects',
+        priority: 'normal',
+        senderName: currentUser.fullName
+      });
+    }
+
+    // Traceability for Produced Finished Good (ISO timestamp)
+    if (data.quantityProduced > 0) {
+      const finishedTrace: TraceabilityEvent = {
+        id: makeUid('trc'),
+        itemId: data.finishedItemId,
+        timestamp: nowTs,
+        eventType: 'ProductionOutput',
+        sourceWarehouseId: data.sourceWarehouseId,
+        targetWarehouseId: data.targetWarehouseId,
+        projectId: data.projectId,
+        operatorName: data.operatorName,
+        quantity: data.quantityProduced,
+        details: `ثبت تولید مستقیم اپراتور (${data.quantityProduced} عدد سالم / ${data.quantityScrapped} ضایعات)`,
+        performedBy: currentUser.fullName,
+      };
+      setTraceabilityEvents(t => [finishedTrace, ...t]);
+    }
 
     // Audit Log
     addAudit(

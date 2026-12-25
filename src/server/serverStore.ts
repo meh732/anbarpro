@@ -27,6 +27,7 @@ import {
   parseEnterpriseSqlDump,
   type SqlDumpOptions,
 } from './postgresEngine.ts';
+import { toEnglishDigits } from '../utils/security.ts';
 
 export const MASKED_SECRET_SENTINEL = '__MASKED_SECRET__';
 
@@ -192,9 +193,53 @@ export function getDefaultServerState(freshInstall: boolean = false): ServerData
   };
 }
 
+function resolveInstallBackupsDir(dataDir: string): string | null {
+  try {
+    const explicitDir = process.env.ANBARMEH_BACKUPS_DIR?.trim();
+    if (explicitDir) {
+      const resolved = path.resolve(explicitDir);
+      if (path.resolve(dataDir, 'backups') !== resolved) {
+        return resolved;
+      }
+      return null;
+    }
+
+    const explicitInstallRoot = process.env.ANBARMEH_INSTALL_DIR?.trim();
+    const exeBase = path.basename(process.execPath).toLowerCase();
+    const isNodeCli = exeBase === 'node' || exeBase === 'node.exe';
+    const installRoot = explicitInstallRoot
+      ? path.resolve(explicitInstallRoot)
+      : !isNodeCli
+        ? path.dirname(process.execPath)
+        : null;
+
+    if (!installRoot) return null;
+
+    // Avoid creating backups/ inside system runtime directories
+    const normalizedRoot = installRoot.toLowerCase();
+    if (
+      normalizedRoot === '/' ||
+      normalizedRoot.endsWith('\\windows\\system32') ||
+      normalizedRoot.endsWith('/usr/bin') ||
+      normalizedRoot.endsWith('/usr/local/bin')
+    ) {
+      return null;
+    }
+
+    const candidate = path.resolve(path.join(installRoot, 'backups'));
+    const archiveResolved = path.resolve(path.join(dataDir, 'backups'));
+    if (candidate.toLowerCase() === archiveResolved.toLowerCase()) return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
 class ServerStoreManager {
   private dataDir: string;
   private backupsDir: string;
+  private installBackupsDir: string | null;
+  private didInitialBackupMirror = false;
   private filePath: string;
   private state: ServerDatabaseState;
   private writeTimer: NodeJS.Timeout | null = null;
@@ -204,6 +249,7 @@ class ServerStoreManager {
   constructor() {
     this.dataDir = resolveCentralDataDir();
     this.backupsDir = path.join(this.dataDir, 'backups');
+    this.installBackupsDir = resolveInstallBackupsDir(this.dataDir);
     this.filePath = path.join(this.dataDir, 'server_database.json');
     this.state = this.loadFromDisk();
   }
@@ -264,6 +310,56 @@ class ServerStoreManager {
         console.error('[ServerStore] Failed to create backups directory:', e);
       }
     }
+    if (this.installBackupsDir) {
+      try {
+        if (!fs.existsSync(this.installBackupsDir)) {
+          fs.mkdirSync(this.installBackupsDir, { recursive: true });
+        }
+        if (!this.didInitialBackupMirror) {
+          this.didInitialBackupMirror = true;
+          this.syncExistingBackupsToInstallDir();
+        }
+      } catch (e) {
+        console.warn('[ServerStore] Visible install backups directory not writable; falling back to data/backups:', e);
+        this.installBackupsDir = null;
+      }
+    }
+  }
+
+  private syncExistingBackupsToInstallDir() {
+    if (!this.installBackupsDir || !fs.existsSync(this.backupsDir)) return;
+    try {
+      const files = fs.readdirSync(this.backupsDir).filter((f) => this.isBackupFileName(f));
+      for (const file of files) {
+        const src = path.join(this.backupsDir, file);
+        const dst = path.join(this.installBackupsDir, file);
+        if (!fs.existsSync(dst)) {
+          try {
+            fs.copyFileSync(src, dst);
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  private mirrorBackupBuffer(fileName: string, buffer: Buffer) {
+    if (!this.installBackupsDir) return;
+    try {
+      fs.mkdirSync(this.installBackupsDir, { recursive: true });
+      fs.writeFileSync(path.join(this.installBackupsDir, fileName), buffer);
+    } catch (err) {
+      console.warn('[ServerStore] Could not mirror backup into installDir/backups:', err);
+    }
+  }
+
+  private async mirrorBackupBufferAsync(fileName: string, buffer: Buffer): Promise<void> {
+    if (!this.installBackupsDir) return;
+    try {
+      await fs.promises.mkdir(this.installBackupsDir, { recursive: true });
+      await fs.promises.writeFile(path.join(this.installBackupsDir, fileName), buffer);
+    } catch (err) {
+      console.warn('[ServerStore] Could not mirror async backup into installDir/backups:', err);
+    }
   }
 
   /**
@@ -283,13 +379,14 @@ class ServerStoreManager {
         includeAttachments: false,
       });
       fs.writeFileSync(targetPath, gzBuffer);
+      this.mirrorBackupBuffer(filename, gzBuffer);
       console.log(
         `[ServerStore] Saved compact SQL snapshot backup: ${filename} (${Math.max(1, Math.round(gzBytes / 1024))} KB compressed from ${Math.max(1, Math.round(rawBytes / 1024))} KB, Reason: ${reason})`
       );
       
       // Rotate backups to keep max 15 ultra-compact snapshots
       this.rotateBackups(15);
-      return targetPath;
+      return this.installBackupsDir ? path.join(this.installBackupsDir, filename) : targetPath;
     } catch (err) {
       console.error('[ServerStore] Error creating SQL snapshot backup:', err);
       return null;
@@ -313,11 +410,12 @@ class ServerStoreManager {
           : `backup_${reason}_${timeStr}.sql.gz`;
       const targetPath = path.join(this.backupsDir, filename);
       await fs.promises.writeFile(targetPath, gzBuffer);
+      await this.mirrorBackupBufferAsync(filename, gzBuffer);
       console.log(
         `[ServerStore] Saved async SQL snapshot backup (${engine}): ${filename} (${Math.max(1, Math.round(gzBytes / 1024))} KB compressed from ${Math.max(1, Math.round(rawBytes / 1024))} KB, Reason: ${reason})`
       );
       this.rotateBackups(15);
-      return targetPath;
+      return this.installBackupsDir ? path.join(this.installBackupsDir, filename) : targetPath;
     } catch (err) {
       console.error('[ServerStore] Error creating async SQL snapshot backup:', err);
       return null;
@@ -329,23 +427,28 @@ class ServerStoreManager {
     return lower.endsWith('.sql.gz') || lower.endsWith('.sql') || lower.endsWith('.json');
   }
 
-  private rotateBackups(maxFiles: number = 30) {
+  private rotateSingleDir(dirPath: string, maxFiles: number) {
     try {
-      if (!fs.existsSync(this.backupsDir)) return;
-      const files = fs.readdirSync(this.backupsDir).filter((f) => this.isBackupFileName(f));
+      if (!fs.existsSync(dirPath)) return;
+      const files = fs.readdirSync(dirPath).filter((f) => this.isBackupFileName(f));
       if (files.length > maxFiles) {
         files.sort((a, b) => {
-          return fs.statSync(path.join(this.backupsDir, a)).mtimeMs - fs.statSync(path.join(this.backupsDir, b)).mtimeMs;
+          return fs.statSync(path.join(dirPath, a)).mtimeMs - fs.statSync(path.join(dirPath, b)).mtimeMs;
         });
         const toDelete = files.slice(0, files.length - maxFiles);
-        toDelete.forEach(f => {
+        toDelete.forEach((f) => {
           try {
-            fs.unlinkSync(path.join(this.backupsDir, f));
+            fs.unlinkSync(path.join(dirPath, f));
           } catch {}
         });
       }
-    } catch (err) {
-      // Ignore rotation errors
+    } catch {}
+  }
+
+  private rotateBackups(maxFiles: number = 30) {
+    this.rotateSingleDir(this.backupsDir, maxFiles);
+    if (this.installBackupsDir) {
+      this.rotateSingleDir(this.installBackupsDir, maxFiles);
     }
   }
 
@@ -608,7 +711,7 @@ class ServerStoreManager {
     sourceClientId?: string,
     options?: { skipSse?: boolean }
   ): ServerDatabaseState {
-    const newVersion = Date.now();
+    const newVersion = Math.max(Date.now(), (this.state.version || 0) + 1);
     const safePartial: Partial<ServerDatabaseState> = { ...partial };
     if (safePartial.users !== undefined) {
       safePartial.users = mergeUsersPreservingPasswords(safePartial.users, this.state.users);
@@ -650,8 +753,26 @@ class ServerStoreManager {
     return this.state;
   }
 
+  /**
+   * Appends a single audit log row (e.g. routine login) WITHOUT bumping state.version,
+   * invalidating /api/data snapshots, rebuilding barcode Maps, or re-serializing the entire database JSON.
+   */
+  public appendAuditLogFast(entry: AuditLog): void {
+    if (!entry) return;
+    const prevLogs = Array.isArray(this.state.auditLogs) ? this.state.auditLogs : [];
+    const nextLogs = [entry, ...prevLogs.slice(0, 499)];
+    this.state = {
+      ...this.state,
+      auditLogs: nextLogs,
+    };
+    sqliteEngine.appendAuditLogRow(entry);
+    if (postgresEngine.isActive()) {
+      void postgresEngine.enqueueDeltaSync(this.state, ['auditLogs']);
+    }
+  }
+
   public replaceState(newState: Partial<ServerDatabaseState>): ServerDatabaseState {
-    const newVersion = Date.now();
+    const newVersion = Math.max(Date.now(), (this.state.version || 0) + 1);
     const nextIsInstalled =
       newState.isInstalled !== undefined ? Boolean(newState.isInstalled) : this.state.isInstalled;
     const defaultState = getDefaultServerState(!nextIsInstalled);
@@ -710,7 +831,7 @@ class ServerStoreManager {
     this.createSnapshotBackup('before_reset_to_default');
 
     const defaultState = getDefaultServerState();
-    defaultState.version = Date.now();
+    defaultState.version = Math.max(Date.now(), (this.state.version || 0) + 1);
     defaultState.lastUpdated = new Date().toISOString();
     // Preserve existing messenger configuration and backup history
     if (this.state.messengerConfig) {
@@ -746,7 +867,7 @@ class ServerStoreManager {
     };
 
     const emptyState: ServerDatabaseState = {
-      version: Date.now(),
+      version: Math.max(Date.now(), (this.state.version || 0) + 1),
       lastUpdated: new Date().toISOString(),
       isInstalled: true,
       companyName: companyName || this.state.companyName || 'سامانه مدیریت انبار و تولید',
@@ -812,7 +933,8 @@ class ServerStoreManager {
     return {
       filePath: this.filePath,
       dataDir: this.dataDir,
-      backupsDir: this.backupsDir,
+      backupsDir: this.getBackupsDir(),
+      archiveBackupsDir: this.backupsDir,
       exists,
       sizeBytes,
       sizeKb: Math.round(sizeBytes / 1024),
@@ -823,7 +945,27 @@ class ServerStoreManager {
 
   public getBackupsDir(): string {
     this.ensureDir();
+    return this.installBackupsDir || this.backupsDir;
+  }
+
+  public getArchiveBackupsDir(): string {
+    this.ensureDir();
     return this.backupsDir;
+  }
+
+  public resolveBackupFilePath(fileName: string): string | null {
+    this.ensureDir();
+    const safeName = path.basename(String(fileName || ''));
+    if (!safeName || !this.isBackupFileName(safeName)) return null;
+    const dirs = [this.installBackupsDir, this.backupsDir].filter(Boolean) as string[];
+    for (const dir of dirs) {
+      const resolvedDir = path.resolve(dir);
+      const targetPath = path.resolve(path.join(resolvedDir, safeName));
+      if (targetPath.startsWith(resolvedDir + path.sep) && fs.existsSync(targetPath)) {
+        return targetPath;
+      }
+    }
+    return null;
   }
 
   public async createOfficialBackupFileAsync(
@@ -874,7 +1016,9 @@ class ServerStoreManager {
     const filePath = path.join(this.backupsDir, fileName);
 
     await fs.promises.writeFile(filePath, gzBuffer);
+    await this.mirrorBackupBufferAsync(fileName, gzBuffer);
     this.rotateBackups(30);
+    const visiblePath = this.installBackupsDir ? path.join(this.installBackupsDir, fileName) : filePath;
 
     const sizeKb = Math.max(1, Math.round(gzBytes / 1024));
     const faTimestamp =
@@ -898,7 +1042,7 @@ class ServerStoreManager {
       backupHistory: updatedHistory,
     });
 
-    return { record, filePath, gzBuffer, rawBytes, gzBytes, engine };
+    return { record, filePath: visiblePath, gzBuffer, rawBytes, gzBytes, engine };
   }
 
   public createOfficialBackupFile(
@@ -925,7 +1069,9 @@ class ServerStoreManager {
     });
 
     fs.writeFileSync(filePath, gzBuffer);
+    this.mirrorBackupBuffer(fileName, gzBuffer);
     this.rotateBackups(30);
+    const visiblePath = this.installBackupsDir ? path.join(this.installBackupsDir, fileName) : filePath;
 
     const sizeKb = Math.max(1, Math.round(gzBytes / 1024));
     const faTimestamp =
@@ -949,7 +1095,7 @@ class ServerStoreManager {
       backupHistory: updatedHistory,
     });
 
-    return { record, filePath, gzBuffer, rawBytes, gzBytes };
+    return { record, filePath: visiblePath, gzBuffer, rawBytes, gzBytes };
   }
 
   public listDiskBackups(): Array<{
@@ -963,31 +1109,47 @@ class ServerStoreManager {
   }> {
     this.ensureDir();
     try {
-      const files = fs.readdirSync(this.backupsDir).filter((f) => this.isBackupFileName(f));
-      const items = files.map((fileName) => {
-        const fullPath = path.join(this.backupsDir, fileName);
-        const stat = fs.statSync(fullPath);
-        const d = new Date(stat.mtimeMs);
-        const lower = fileName.toLowerCase();
-        const isManual = lower.includes('manual');
-        const format: 'sql.gz' | 'sql' | 'json' = lower.endsWith('.sql.gz')
-          ? 'sql.gz'
-          : lower.endsWith('.sql')
-          ? 'sql'
-          : 'json';
-        return {
-          fileName,
-          filePath: fullPath,
-          sizeKb: Math.max(1, Math.round(stat.size / 1024)),
-          mtimeMs: stat.mtimeMs,
-          timestamp:
-            d.toLocaleDateString('fa-IR') +
-            ' ' +
-            d.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }),
-          type: (isManual ? 'Manual' : 'Auto') as 'Manual' | 'Auto',
-          format,
-        };
-      });
+      const dirs = [this.installBackupsDir, this.backupsDir].filter(Boolean) as string[];
+      const seen = new Map<string, {
+        fileName: string;
+        filePath: string;
+        sizeKb: number;
+        mtimeMs: number;
+        timestamp: string;
+        type: 'Manual' | 'Auto';
+        format: 'sql.gz' | 'sql' | 'json';
+      }>();
+
+      for (const dir of dirs) {
+        if (!fs.existsSync(dir)) continue;
+        const files = fs.readdirSync(dir).filter((f) => this.isBackupFileName(f));
+        for (const fileName of files) {
+          if (seen.has(fileName)) continue;
+          const fullPath = path.join(dir, fileName);
+          const stat = fs.statSync(fullPath);
+          const d = new Date(stat.mtimeMs);
+          const lower = fileName.toLowerCase();
+          const isManual = lower.includes('manual');
+          const format: 'sql.gz' | 'sql' | 'json' = lower.endsWith('.sql.gz')
+            ? 'sql.gz'
+            : lower.endsWith('.sql')
+            ? 'sql'
+            : 'json';
+          seen.set(fileName, {
+            fileName,
+            filePath: fullPath,
+            sizeKb: Math.max(1, Math.round(stat.size / 1024)),
+            mtimeMs: stat.mtimeMs,
+            timestamp:
+              d.toLocaleDateString('fa-IR') +
+              ' ' +
+              d.toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }),
+            type: (isManual ? 'Manual' : 'Auto') as 'Manual' | 'Auto',
+            format,
+          });
+        }
+      }
+      const items = Array.from(seen.values());
       items.sort((a, b) => b.mtimeMs - a.mtimeMs);
       return items;
     } catch {
@@ -1041,18 +1203,318 @@ class ServerStoreManager {
   }
 
   public restoreFromDiskBackup(fileName: string): ServerDatabaseState | null {
-    this.ensureDir();
-    const safeName = path.basename(fileName);
-    const targetPath = path.join(this.backupsDir, safeName);
-    if (!fs.existsSync(targetPath)) return null;
+    const targetPath = this.resolveBackupFilePath(fileName);
+    if (!targetPath) return null;
     try {
       const rawBuf = fs.readFileSync(targetPath);
-      const res = this.restoreFromUploadedBackup(rawBuf, safeName);
+      const res = this.restoreFromUploadedBackup(rawBuf, path.basename(targetPath));
       return res ? res.state : null;
     } catch (e) {
       console.error('[ServerStore] Failed to restore from disk backup:', e);
       return null;
     }
+  }
+
+  // =========================================================================
+  //  HIGH-CONCURRENCY IN-MEMORY INDEXES, SEQUENCES & PAGINATION FALLBACKS
+  // =========================================================================
+
+  private indexedItemsRef: Item[] | null = null;
+  private indexedInventoryRef: InventoryBalance[] | null = null;
+  private indexedWarehousesRef: Warehouse[] | null = null;
+  private barcodeMap = new Map<string, Item>();
+  private codeMap = new Map<string, Item>();
+  private stockByItemMap = new Map<string, Array<{ warehouseId: string; warehouseName: string; quantity: number }>>();
+  private fallbackSequences = new Map<string, number>();
+
+  private monthlyStockInRef: StockInDoc[] | null = null;
+  private monthlyStockOutRef: StockOutDoc[] | null = null;
+  private monthlyItemsRef: Item[] | null = null;
+  private monthlySummaryCache: Array<{
+    periodYm: string;
+    warehouseId: string;
+    itemId: string;
+    inQty: number;
+    outQty: number;
+    netQty: number;
+    inValue: number;
+    outValue: number;
+    docCount: number;
+  }> = [];
+
+  private ensureBarcodeIndexes(): void {
+    const curItems = this.state.items || [];
+    const curInv = this.state.inventory || [];
+    const curWh = this.state.warehouses || [];
+    if (
+      this.indexedItemsRef === curItems &&
+      this.indexedInventoryRef === curInv &&
+      this.indexedWarehousesRef === curWh
+    ) {
+      return;
+    }
+
+    if (this.indexedItemsRef !== curItems) {
+      this.barcodeMap.clear();
+      this.codeMap.clear();
+      for (const item of curItems) {
+        if (!item) continue;
+        if (item.barcode) {
+          const bKey = toEnglishDigits(String(item.barcode)).trim().toLowerCase();
+          if (bKey) this.barcodeMap.set(bKey, item);
+        }
+        if (item.code) {
+          const cKey = toEnglishDigits(String(item.code)).trim().toLowerCase();
+          if (cKey) this.codeMap.set(cKey, item);
+        }
+      }
+      this.indexedItemsRef = curItems;
+    }
+
+    if (this.indexedInventoryRef !== curInv || this.indexedWarehousesRef !== curWh) {
+      this.stockByItemMap.clear();
+      const whNameById = new Map<string, string>();
+      for (const w of curWh) {
+        if (w?.id) whNameById.set(w.id, w.name || w.id);
+      }
+
+      for (const inv of curInv) {
+        if (!inv?.itemId) continue;
+        const list = this.stockByItemMap.get(inv.itemId) || [];
+        list.push({
+          warehouseId: inv.warehouseId,
+          warehouseName: whNameById.get(inv.warehouseId) || inv.warehouseId,
+          quantity: Number(inv.quantity || 0),
+        });
+        this.stockByItemMap.set(inv.itemId, list);
+      }
+      this.indexedInventoryRef = curInv;
+      this.indexedWarehousesRef = curWh;
+    }
+  }
+
+  /**
+   * O(1) barcode/SKU lookup with real-time per-warehouse stock breakdown.
+   */
+  public lookupBarcodeFast(rawCode: string): {
+    item: Item | null;
+    totalStock: number;
+    warehousesBreakdown: Array<{ warehouseId: string; warehouseName: string; quantity: number }>;
+  } {
+    const norm = toEnglishDigits(String(rawCode || '')).trim().toLowerCase();
+    if (!norm) {
+      return { item: null, totalStock: 0, warehousesBreakdown: [] };
+    }
+    this.ensureBarcodeIndexes();
+    const item = this.barcodeMap.get(norm) || this.codeMap.get(norm) || null;
+    if (!item) {
+      return { item: null, totalStock: 0, warehousesBreakdown: [] };
+    }
+    const breakdown = this.stockByItemMap.get(item.id) || [];
+    const totalStock = breakdown.reduce((acc, row) => acc + row.quantity, 0);
+    return { item, totalStock, warehousesBreakdown: breakdown };
+  }
+
+  /**
+   * Atomic in-memory fallback sequence counter when PostgreSQL is unavailable.
+   */
+  public nextSequenceFallback(seqKey: string, minFloor = 0): number {
+    const cleanKey = String(seqKey || '').trim().toLowerCase().replace(/[^a-z0-9:_-]/g, '').slice(0, 64);
+    const floor = Math.max(0, Math.floor(Number(minFloor) || 0));
+    const current = this.fallbackSequences.get(cleanKey) || 0;
+    const nextVal = Math.max(current, floor) + 1;
+    this.fallbackSequences.set(cleanKey, nextVal);
+    return nextVal;
+  }
+
+  /**
+   * Version-cached monthly movement rollups (exact parity with PostgreSQL am_inventory_monthly_summary).
+   */
+  public getMonthlyMovementSummaryFast(filters?: {
+    periodYm?: string;
+    warehouseId?: string;
+    itemId?: string;
+  }): Array<{
+    periodYm: string;
+    warehouseId: string;
+    itemId: string;
+    inQty: number;
+    outQty: number;
+    netQty: number;
+    inValue: number;
+    outValue: number;
+    docCount: number;
+  }> {
+    const curStockIn = this.state.stockInDocs || [];
+    const curStockOut = this.state.stockOutDocs || [];
+    const curItemsForSummary = this.state.items || [];
+    if (
+      this.monthlyStockInRef !== curStockIn ||
+      this.monthlyStockOutRef !== curStockOut ||
+      this.monthlyItemsRef !== curItemsForSummary
+    ) {
+      const agg = new Map<string, {
+        periodYm: string;
+        warehouseId: string;
+        itemId: string;
+        inQty: number;
+        outQty: number;
+        inValue: number;
+        outValue: number;
+        docCount: number;
+      }>();
+
+      const itemPriceById = new Map<string, number>();
+      for (const it of this.state.items || []) {
+        const p = Number((it as any)?.unitPrice ?? (it as any)?.price ?? 0) || 0;
+        if (it?.id) itemPriceById.set(String(it.id), p);
+      }
+
+      const extractYm = (rawDate: unknown): string => {
+        const str = toEnglishDigits(String(rawDate || '').trim());
+        const m = str.match(/(\d{4})[-/](\d{1,2})/);
+        if (m) return `${m[1]}-${m[2].padStart(2, '0')}`;
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      };
+
+      const add = (ym: string, whId: string, itemId: string, dir: 'in' | 'out', qty: number, unitPrice: number) => {
+        if (!whId || !itemId || !Number.isFinite(qty) || qty === 0) return;
+        const key = `${ym}__${whId}__${itemId}`;
+        let b = agg.get(key);
+        if (!b) {
+          b = { periodYm: ym, warehouseId: whId, itemId, inQty: 0, outQty: 0, inValue: 0, outValue: 0, docCount: 0 };
+          agg.set(key, b);
+        }
+        const val = qty * (Number.isFinite(unitPrice) && unitPrice > 0 ? unitPrice : itemPriceById.get(itemId) || 0);
+        if (dir === 'in') {
+          b.inQty += qty;
+          b.inValue += val;
+        } else {
+          b.outQty += qty;
+          b.outValue += val;
+        }
+        b.docCount += 1;
+      };
+
+      for (const doc of this.state.stockInDocs || []) {
+        if ((doc as any)?.status === 'Draft') continue;
+        const ym = extractYm(doc?.date);
+        const whId = String(doc?.warehouseId || '');
+        for (const line of doc?.items || []) {
+          add(ym, whId, String(line?.itemId || ''), 'in', Number(line?.quantity || 0), Number(line?.unitPrice || 0));
+        }
+      }
+      for (const doc of this.state.stockOutDocs || []) {
+        if ((doc as any)?.status === 'Draft') continue;
+        const ym = extractYm(doc?.date);
+        const whId = String(doc?.warehouseId || '');
+        for (const line of doc?.items || []) {
+          add(ym, whId, String(line?.itemId || ''), 'out', Number(line?.quantity || 0), Number(line?.unitPrice || 0));
+        }
+      }
+
+      this.monthlySummaryCache = Array.from(agg.values())
+        .map((r) => ({ ...r, netQty: r.inQty - r.outQty }))
+        .sort((a, b) => b.periodYm.localeCompare(a.periodYm) || a.warehouseId.localeCompare(b.warehouseId));
+      this.monthlyStockInRef = curStockIn;
+      this.monthlyStockOutRef = curStockOut;
+      this.monthlyItemsRef = curItemsForSummary;
+    }
+
+    let list = this.monthlySummaryCache;
+    if (filters?.periodYm) list = list.filter((r) => r.periodYm === filters.periodYm);
+    if (filters?.warehouseId) list = list.filter((r) => r.warehouseId === filters.warehouseId);
+    if (filters?.itemId) list = list.filter((r) => r.itemId === filters.itemId);
+    return list.slice(0, 2000);
+  }
+
+  /**
+   * Server-side paginated collection query fallback when PostgreSQL is offline (strict max 50 rows/page).
+   */
+  public queryCollectionFallback(params: {
+    stateKey: keyof ServerDatabaseState;
+    limit?: number;
+    offset?: number;
+    search?: string;
+    status?: string;
+    refId?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    sortBy?: 'date_val' | 'code' | 'title' | 'numeric_val' | 'updated_at';
+    sortDir?: 'ASC' | 'DESC';
+  }): { rows: Array<{ id: string; code: string | null; title: string | null; status: string | null; refId: string | null; dateVal: string | null; numericVal: number; payload: any }>; total: number; limit: number; offset: number } {
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(params.limit) || 25)));
+    const offset = Math.max(0, Math.floor(Number(params.offset) || 0));
+    const rawList = (this.state as any)[params.stateKey];
+    if (!Array.isArray(rawList)) {
+      return { rows: [], total: 0, limit, offset };
+    }
+
+    const normSearch = params.search ? toEnglishDigits(params.search).trim().toLowerCase() : '';
+    const statusFilter = params.status ? params.status.trim() : '';
+    const refFilter = params.refId ? params.refId.trim() : '';
+    const dateFrom = params.dateFrom ? params.dateFrom.trim() : '';
+    const dateTo = params.dateTo ? params.dateTo.trim() : '';
+
+    const normalized = rawList.map((row: any, idx: number) => {
+      const id = String(row?.id || `${String(params.stateKey)}-${idx}`);
+      const code = row?.code ?? row?.docNumber ?? row?.barcode ?? row?.requestNumber ?? row?.serialNumber ?? null;
+      const title = row?.name ?? row?.title ?? row?.fullName ?? row?.action ?? row?.description ?? null;
+      const status = row?.status ?? row?.eventType ?? row?.type ?? null;
+      const refId = row?.warehouseId ?? row?.projectId ?? row?.itemId ?? row?.contractorId ?? row?.userId ?? null;
+      const dateVal = row?.date ?? row?.timestamp ?? row?.createdAt ?? row?.startDate ?? null;
+      const numericVal = Number(row?.quantity ?? row?.totalAmount ?? row?.unitPrice ?? row?.amount ?? 0) || 0;
+      return {
+        id,
+        code: code != null ? String(code) : null,
+        title: title != null ? String(title) : null,
+        status: status != null ? String(status) : null,
+        refId: refId != null ? String(refId) : null,
+        dateVal: dateVal != null ? String(dateVal) : null,
+        numericVal,
+        payload: row,
+      };
+    });
+
+    const filtered = normalized.filter((r) => {
+      if (statusFilter && r.status !== statusFilter) return false;
+      if (refFilter && r.refId !== refFilter) return false;
+      if (dateFrom && (!r.dateVal || r.dateVal < dateFrom)) return false;
+      if (dateTo && (!r.dateVal || r.dateVal > dateTo)) return false;
+      if (normSearch) {
+        const hay = toEnglishDigits(
+          `${r.code || ''} ${r.title || ''} ${r.refId || ''} ${r.payload?.barcode || ''} ${r.payload?.serialNumber || ''}`
+        ).toLowerCase();
+        if (!hay.includes(normSearch)) return false;
+      }
+      return true;
+    });
+
+    const dir = String(params.sortDir || 'DESC').toUpperCase() === 'ASC' ? 1 : -1;
+    const sortBy = params.sortBy || 'date_val';
+    filtered.sort((a, b) => {
+      if (sortBy === 'numeric_val') {
+        return (a.numericVal - b.numericVal) * dir;
+      }
+      const av =
+        sortBy === 'code'
+          ? a.code || ''
+          : sortBy === 'title'
+          ? a.title || ''
+          : a.dateVal || '';
+      const bv =
+        sortBy === 'code'
+          ? b.code || ''
+          : sortBy === 'title'
+          ? b.title || ''
+          : b.dateVal || '';
+      return av.localeCompare(bv) * dir;
+    });
+
+    const total = filtered.length;
+    const rows = filtered.slice(offset, offset + limit);
+    return { rows, total, limit, offset };
   }
 }
 

@@ -1,30 +1,39 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { 
   Footprints, Search, ArrowDownLeft, ArrowUpRight, 
   ArrowLeftRight, Cpu, Clock, CheckCircle2, QrCode 
 } from 'lucide-react';
+import { useDebouncedValue, usePaginatedList } from '../hooks/usePerformanceList';
+import { PaginationBar } from './PaginationBar';
 
 export const TraceabilityView: React.FC = () => {
   const { traceabilityEvents, items, warehouses } = useApp();
 
   const [searchTerm, setSearchTerm] = useState('');
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 300);
   const [selectedItemId, setSelectedItemId] = useState<string>('ALL');
 
-  const filteredEvents = traceabilityEvents.filter(ev => {
-    const item = items.find(i => i.id === ev.itemId);
-    const term = (searchTerm || '').toLowerCase();
-    const matchesSearch = 
-      (ev.docNumber || '').toLowerCase().includes(term) ||
-      (ev.batchCode || '').toLowerCase().includes(term) ||
-      (ev.serialNumber ? ev.serialNumber.toLowerCase().includes(term) : false) ||
-      (item?.name ? item.name.toLowerCase().includes(term) : false) ||
-      (item?.code ? item.code.toLowerCase().includes(term) : false);
+  const itemById = useMemo(() => new Map(items.map(i => [i.id, i])), [items]);
+  const warehouseById = useMemo(() => new Map(warehouses.map(w => [w.id, w])), [warehouses]);
 
-    const matchesItem = selectedItemId === 'ALL' || ev.itemId === selectedItemId;
+  const filteredEvents = useMemo(() => {
+    const term = (debouncedSearchTerm || '').trim().toLowerCase();
+    return traceabilityEvents.filter(ev => {
+      if (selectedItemId !== 'ALL' && ev.itemId !== selectedItemId) return false;
+      if (!term) return true;
+      const item = itemById.get(ev.itemId);
+      return (
+        (ev.docNumber || '').toLowerCase().includes(term) ||
+        (ev.batchCode || '').toLowerCase().includes(term) ||
+        (ev.serialNumber ? ev.serialNumber.toLowerCase().includes(term) : false) ||
+        (item?.name ? item.name.toLowerCase().includes(term) : false) ||
+        (item?.code ? item.code.toLowerCase().includes(term) : false)
+      );
+    });
+  }, [traceabilityEvents, debouncedSearchTerm, selectedItemId, itemById]);
 
-    return matchesSearch && matchesItem;
-  });
+  const pagination = usePaginatedList(filteredEvents, 50);
 
   return (
     <div className="space-y-6 animate-fadeIn">
@@ -84,10 +93,10 @@ export const TraceabilityView: React.FC = () => {
           </div>
         ) : (
           <div className="relative border-r-2 border-slate-200 pr-6 space-y-6">
-            {filteredEvents.map(event => {
-              const item = items.find(i => i.id === event.itemId);
-              const sourceWh = warehouses.find(w => w.id === event.sourceWarehouseId);
-              const targetWh = warehouses.find(w => w.id === event.targetWarehouseId);
+            {pagination.pageItems.map(event => {
+              const item = itemById.get(event.itemId);
+              const sourceWh = event.sourceWarehouseId ? warehouseById.get(event.sourceWarehouseId) : undefined;
+              const targetWh = event.targetWarehouseId ? warehouseById.get(event.targetWarehouseId) : undefined;
 
               const eventTypeConfigs = {
                 StockIn: { label: 'ورود به انبار', color: 'text-emerald-700 bg-emerald-50 border-emerald-200', icon: ArrowDownLeft },
@@ -149,6 +158,17 @@ export const TraceabilityView: React.FC = () => {
             })}
           </div>
         )}
+        <PaginationBar
+          currentPage={pagination.currentPage}
+          totalPages={pagination.totalPages}
+          totalItems={pagination.totalItems}
+          pageSize={pagination.pageSize}
+          startIndex={pagination.startIndex}
+          endIndex={pagination.endIndex}
+          onPageChange={pagination.setPage}
+          onPageSizeChange={pagination.setPageSize}
+          className="-mx-6 -mb-6 mt-4 rounded-b-2xl"
+        />
       </div>
     </div>
   );

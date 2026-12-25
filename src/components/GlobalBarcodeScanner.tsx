@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useApp } from '../context/AppContext';
 import { 
   CheckCircle2, AlertTriangle, QrCode, Search, Printer, 
@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { Item } from '../types';
 import { toEnglishDigits } from '../utils/security';
+import { buildItemLookupIndexes, findItemFast } from '../utils/barcodeIndex';
 
 export const GlobalBarcodeScanner: React.FC = () => {
   const { 
@@ -30,6 +31,12 @@ export const GlobalBarcodeScanner: React.FC = () => {
   const [scanPulse, setScanPulse] = useState(false);
   const autoHideTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+
+  // O(1) barcode, SKU, and total stock index for instant scanning even with tens of thousands of items
+  const lookupIndexes = useMemo(
+    () => buildItemLookupIndexes(items, inventory, warehouses),
+    [items, inventory, warehouses]
+  );
 
   // Play warehouse-grade audio beep on successful scan (reusing AudioContext)
   const playBeep = () => {
@@ -107,19 +114,12 @@ export const GlobalBarcodeScanner: React.FC = () => {
           setScanPulse(true);
           setTimeout(() => setScanPulse(false), 600);
 
-          const needle = trimmed.toLowerCase();
-          // Find item in database (normalized digits)
-          const found = items.find(it => {
-            const itBarcode = toEnglishDigits(it.barcode || '').trim().toLowerCase();
-            const itCode = toEnglishDigits(it.code || '').trim().toLowerCase();
-            return (itBarcode && itBarcode === needle) || (itCode && itCode === needle);
-          }) || null;
-
-          // Calculate total stock across warehouses (match id or code fallback)
+          // Instant O(1) barcode/SKU lookup + pre-aggregated real-time stock
+          const found = findItemFast(lookupIndexes, trimmed) || null;
           const totalStock = found
-            ? inventory
-                .filter(inv => inv.itemId === found.id || inv.itemId === found.code)
-                .reduce((sum, curr) => sum + (Number(curr.quantity) || 0), 0)
+            ? (lookupIndexes.totalStockByItemId.get(found.id) ??
+               lookupIndexes.totalStockByItemId.get(found.code) ??
+               0)
             : 0;
 
           setScannedResult({
@@ -154,7 +154,7 @@ export const GlobalBarcodeScanner: React.FC = () => {
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
       if (autoHideTimeoutRef.current) clearTimeout(autoHideTimeoutRef.current);
     };
-  }, [items, inventory, soundEnabled]);
+  }, [lookupIndexes, soundEnabled]);
 
   if (!scannedResult) return null;
 

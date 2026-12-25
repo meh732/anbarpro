@@ -121,10 +121,11 @@ export function readCurrentPackageVersion(): string {
   if (typeof embeddedVer === 'string' && embeddedVer.trim()) {
     return embeddedVer.trim();
   }
+  const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
   const candidates = [
     path.resolve(process.cwd(), 'package.json'),
-    path.resolve(__dirname || process.cwd(), '..', 'package.json'),
-    path.resolve(__dirname || process.cwd(), '..', '..', 'package.json'),
+    path.resolve(baseDir, '..', 'package.json'),
+    path.resolve(baseDir, '..', '..', 'package.json'),
   ];
   for (const p of candidates) {
     try {

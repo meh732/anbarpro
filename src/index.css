@@ -1,34 +1,261 @@
 @import "tailwindcss";
 
+/* =========================================================================
+   THEME A — پوسته استاندارد (Standard Executive ERP)
+   Soft mineral-teal canvas, grounded deep slate-teal sidebar, crisp white
+   surfaces with gentle layered depth, and calm Petrol Teal accents.
+   ========================================================================= */
 :root {
-  --erp-canvas: #f3f5f8;
+  --erp-canvas: #eef3f6;
+  --erp-canvas-bg: linear-gradient(180deg, #f4f8fa 0%, #eaf0f4 100%);
   --erp-surface: #ffffff;
-  --erp-surface-subtle: #f8fafc;
-  --erp-border: #dce2ea;
-  --erp-border-strong: #c6d0dc;
-  --erp-text: #0f172a;
-  --erp-text-muted: #475569;
-  --erp-accent: #1e40af;
-  --erp-accent-hover: #1e3a8a;
-  --erp-accent-soft: #eff4fb;
+  --erp-surface-subtle: #f4f7f9;
+  --erp-surface-muted: #e9eff3;
+  --erp-border: #d6e0e7;
+  --erp-border-strong: #b6c7d2;
+  --erp-text: #17242e;
+  --erp-text-secondary: #3a4f5e;
+  --erp-text-muted: #607585;
+
+  --erp-accent: #0f766e;
+  --erp-accent-hover: #0b5d56;
+  --erp-accent-soft: #e6f4f1;
+  --erp-accent-border: #b0dbd4;
+  --erp-accent-text: #0d5e58;
+  --erp-accent-ring: rgba(15, 118, 110, 0.16);
+
+  --erp-secondary: #1f5a8a;
+  --erp-secondary-soft: #eaf2f9;
+
+  --erp-sidebar-bg: linear-gradient(180deg, #102a36 0%, #133341 100%);
+  --erp-sidebar-solid: #112d39;
+  --erp-sidebar-border: rgba(255, 255, 255, 0.09);
+  --erp-sidebar-divider: rgba(255, 255, 255, 0.08);
+  --erp-sidebar-text: #d7e5ec;
+  --erp-sidebar-text-strong: #f4fafc;
+  --erp-sidebar-muted: #84a1b0;
+  --erp-sidebar-hover: rgba(255, 255, 255, 0.08);
+  --erp-sidebar-active-bg: #0f766e;
+  --erp-sidebar-active-text: #ffffff;
+  --erp-sidebar-input-bg: rgba(255, 255, 255, 0.07);
+  --erp-sidebar-input-border: rgba(255, 255, 255, 0.14);
+  --erp-sidebar-footer-bg: rgba(7, 21, 28, 0.35);
+
+  --erp-topbar-bg: rgba(255, 255, 255, 0.92);
+  --erp-topbar-border: #d6e0e7;
+  --erp-topbar-blur: blur(10px);
+
+  --erp-hero-bg: linear-gradient(135deg, #0e4250 0%, #0f6b65 62%, #137971 100%);
+  --erp-hero-border: rgba(15, 66, 80, 0.18);
+  --erp-hero-text: #ffffff;
+  --erp-hero-muted: rgba(226, 245, 242, 0.88);
+  --erp-hero-chip-bg: rgba(255, 255, 255, 0.14);
+  --erp-hero-chip-border: rgba(255, 255, 255, 0.22);
+  --erp-hero-stat-bg: rgba(255, 255, 255, 0.12);
+  --erp-hero-stat-border: rgba(255, 255, 255, 0.2);
+
+  --erp-card-radius: 16px;
+  --erp-card-sm-radius: 12px;
+  --erp-btn-radius: 10px;
+  --erp-input-radius: 10px;
+  --erp-card-shadow:
+    0 1px 2px rgba(15, 41, 58, 0.04),
+    0 8px 22px -14px rgba(15, 41, 58, 0.14);
+  --erp-card-shadow-hover:
+    0 4px 10px -2px rgba(15, 41, 58, 0.07),
+    0 14px 28px -16px rgba(15, 41, 58, 0.18);
+  --erp-dropdown-shadow:
+    0 14px 34px -10px rgba(15, 41, 58, 0.18),
+    0 4px 12px -2px rgba(15, 41, 58, 0.07);
+  --erp-selection-bg: #b8e4de;
+  --erp-selection-text: #0b3a36;
+
+  --erp-scroll-thumb: #bccbd4;
+  --erp-scroll-thumb-hover: #8ea6b5;
+}
+
+/* =========================================================================
+   THEME B — پوسته ساده (Simple Calm Daylight Paper)
+   Warm ivory ledger canvas, crisp light paper sidebar, flat border-driven
+   cards with zero shadows/blur/animations, and classic Royal Cobalt accents.
+   ========================================================================= */
+body.lite-mode-active {
+  --erp-canvas: #f6f4ee;
+  --erp-canvas-bg: none;
+  --erp-surface: #ffffff;
+  --erp-surface-subtle: #faf9f5;
+  --erp-surface-muted: #efece4;
+  --erp-border: #dcd7cc;
+  --erp-border-strong: #b9b1a1;
+  --erp-text: #1f252b;
+  --erp-text-secondary: #3e4752;
+  --erp-text-muted: #666e77;
+
+  --erp-accent: #1d4ed8;
+  --erp-accent-hover: #1e40af;
+  --erp-accent-soft: #eef4ff;
+  --erp-accent-border: #bfd4fb;
+  --erp-accent-text: #1e40af;
+  --erp-accent-ring: rgba(29, 78, 216, 0.14);
+
+  --erp-secondary: #374151;
+  --erp-secondary-soft: #f3f2ee;
+
+  --erp-sidebar-bg: #fcfbf8;
+  --erp-sidebar-solid: #fcfbf8;
+  --erp-sidebar-border: #dfdacf;
+  --erp-sidebar-divider: #e8e3d9;
+  --erp-sidebar-text: #374151;
+  --erp-sidebar-text-strong: #171c22;
+  --erp-sidebar-muted: #727982;
+  --erp-sidebar-hover: #f2efe8;
+  --erp-sidebar-active-bg: #eaf1ff;
+  --erp-sidebar-active-text: #1e40af;
+  --erp-sidebar-input-bg: #f6f4ee;
+  --erp-sidebar-input-border: #dcd7cc;
+  --erp-sidebar-footer-bg: #f7f5f0;
+
+  --erp-topbar-bg: #fffdfa;
+  --erp-topbar-border: #dcd7cc;
+  --erp-topbar-blur: none;
+
+  --erp-hero-bg: #ffffff;
+  --erp-hero-border: #dcd7cc;
+  --erp-hero-text: #1a2027;
+  --erp-hero-muted: #58606a;
+  --erp-hero-chip-bg: #f3f1ea;
+  --erp-hero-chip-border: #dcd7cc;
+  --erp-hero-stat-bg: #eef4ff;
+  --erp-hero-stat-border: #bfd4fb;
+
+  --erp-card-radius: 10px;
+  --erp-card-sm-radius: 8px;
+  --erp-btn-radius: 8px;
+  --erp-input-radius: 8px;
+  --erp-card-shadow: none;
+  --erp-card-shadow-hover: none;
+  --erp-dropdown-shadow: 0 8px 20px rgba(31, 37, 43, 0.1);
+  --erp-selection-bg: #dbeafe;
+  --erp-selection-text: #1e3a8a;
+
+  --erp-scroll-thumb: #cbc5b8;
+  --erp-scroll-thumb-hover: #a79f8f;
+
+  background-color: var(--erp-canvas) !important;
+  background-image: none !important;
+  color: var(--erp-text) !important;
 }
 
 @layer base {
   body {
     font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
     background-color: var(--erp-canvas);
-    color: var(--erp-text);
-    -webkit-font-smoothing: antialiased;
-    /* Calm, neutral corporate canvas — subtle tonal gradient without neon blobs */
-    background-image: linear-gradient(180deg, #f6f8fb 0%, #eef2f6 100%);
+    background-image: var(--erp-canvas-bg);
     background-attachment: fixed;
+    color: var(--erp-text);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     position: relative;
     overflow-x: hidden;
+  }
+
+  ::selection {
+    background: var(--erp-selection-bg);
+    color: var(--erp-selection-text);
+  }
+
+  .font-mono {
+    font-family: 'IBM Plex Mono', 'Vazirmatn', ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  .font-vazir {
+    font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
+  }
+}
+
+/* Semantic Theme Shell Utilities */
+.erp-sidebar {
+  background: var(--erp-sidebar-bg);
+  border-color: var(--erp-sidebar-border);
+  color: var(--erp-sidebar-text);
+}
+
+.erp-topbar {
+  background: var(--erp-topbar-bg);
+  border-color: var(--erp-topbar-border);
+  backdrop-filter: var(--erp-topbar-blur);
+  -webkit-backdrop-filter: var(--erp-topbar-blur);
+}
+
+.erp-hero {
+  background: var(--erp-hero-bg);
+  border: 1px solid var(--erp-hero-border);
+  color: var(--erp-hero-text);
+  border-radius: var(--erp-card-radius);
+  box-shadow: var(--erp-card-shadow);
+}
+
+.erp-surface {
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-card-radius);
+  box-shadow: var(--erp-card-shadow);
+}
+
+.erp-card {
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-card-sm-radius);
+  box-shadow: var(--erp-card-shadow);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease, transform 0.16s ease;
+}
+
+.erp-card:hover {
+  border-color: var(--erp-border-strong);
+  box-shadow: var(--erp-card-shadow-hover);
+}
+
+.erp-btn-primary {
+  background: var(--erp-accent);
+  color: #ffffff;
+  border: 1px solid var(--erp-accent-hover);
+  border-radius: var(--erp-btn-radius);
+  transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.08s ease;
+}
+
+.erp-btn-primary:hover {
+  background: var(--erp-accent-hover);
+}
+
+.erp-btn-primary:active {
+  transform: scale(0.985);
+}
+
+.erp-chip-accent {
+  background: var(--erp-accent-soft);
+  color: var(--erp-accent-text);
+  border: 1px solid var(--erp-accent-border);
+}
+
+.erp-accent-text {
+  color: var(--erp-accent-text);
+}
+
+.erp-accent-border:hover {
+  border-color: var(--erp-accent-border);
+}
+
+.erp-dropdown {
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border);
+  box-shadow: var(--erp-dropdown-shadow);
+  border-radius: var(--erp-card-sm-radius);
 }
 
 /* Kept as inert selectors for backward compatibility if any view references them */
@@ -42,52 +269,42 @@
   display: none;
 }
 
-/* Grounded corporate ERP surface cards (Modern Mode) */
+/* Unified surface classes used across secondary views */
 .glass-card {
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid #dce2ea;
-  border-radius: 16px;
-  box-shadow:
-    0 1px 3px rgba(15, 23, 42, 0.04),
-    0 1px 2px rgba(15, 23, 42, 0.03);
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-card-radius);
+  box-shadow: var(--erp-card-shadow);
   transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
   position: relative;
   overflow: hidden;
 }
 
 .glass-card:hover {
-  border-color: #c2ccd9;
-  box-shadow:
-    0 6px 18px -6px rgba(15, 23, 42, 0.08),
-    0 2px 4px -1px rgba(15, 23, 42, 0.04);
-}
-
-.glass-card:active {
-  background: #ffffff;
-  transition: transform 0.08s ease;
+  border-color: var(--erp-border-strong);
+  box-shadow: var(--erp-card-shadow-hover);
 }
 
 .glass-card-dense {
-  background: #ffffff;
-  border: 1px solid #dce2ea;
-  border-radius: 14px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-card-sm-radius);
+  box-shadow: var(--erp-card-shadow);
 }
 
-/* Primary corporate action / active state — solid deep steel-blue, zero neon gradient */
 .glass-btn-active {
-  background: #1e3a5f;
+  background: var(--erp-accent);
   color: #ffffff;
-  border: 1px solid #172e4c;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
-  transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.08s ease;
+  border: 1px solid var(--erp-accent-hover);
+  border-radius: var(--erp-btn-radius);
+  box-shadow: none;
+  transition: background-color 0.15s ease, transform 0.08s ease;
   position: relative;
   overflow: hidden;
 }
 
 .glass-btn-active:hover {
-  background: #162d4a;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+  background: var(--erp-accent-hover);
 }
 
 .glass-btn-active:active {
@@ -95,24 +312,25 @@
 }
 
 .glass-input {
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border-strong);
+  border-radius: var(--erp-input-radius);
+  color: var(--erp-text);
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .glass-input:focus {
-  background: #ffffff;
-  border-color: #1e40af;
-  box-shadow: 0 0 0 3px rgba(30, 64, 175, 0.12);
+  background: var(--erp-surface);
+  border-color: var(--erp-accent);
+  box-shadow: 0 0 0 3px var(--erp-accent-ring);
   outline: none;
 }
 
 .glass-dropdown {
-  background: #ffffff;
-  border: 1px solid #cbd5e1;
-  box-shadow:
-    0 12px 28px -8px rgba(15, 23, 42, 0.14),
-    0 4px 10px -2px rgba(15, 23, 42, 0.06);
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border);
+  border-radius: var(--erp-card-sm-radius);
+  box-shadow: var(--erp-dropdown-shadow);
 }
 
 /* PWA & Mobile Safe Area Utilities */
@@ -139,11 +357,21 @@ html, body {
   transform: scale(0.98);
 }
 
-/* Subtle corporate scrollbars */
-::-webkit-scrollbar { width: 6px; height: 6px; }
+/* Calm theme-matched scrollbars */
+::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 99px; }
-::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+::-webkit-scrollbar-thumb { background: var(--erp-scroll-thumb); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: var(--erp-scroll-thumb-hover); }
+
+/* Sidebar subtle scrollbar */
+.sidebar-scrollbar::-webkit-scrollbar { width: 5px; }
+.sidebar-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 99px;
+}
+body.lite-mode-active .sidebar-scrollbar::-webkit-scrollbar-thumb {
+  background: #d5cfc3;
+}
 
 /* Scanner laser line */
 @keyframes scan-line {
@@ -163,87 +391,81 @@ html, body {
   animation: fadeIn 0.18s ease-out;
 }
 
-@media print {
-  body { background: white !important; color: black !important; }
-  .no-print { display: none !important; }
-}
-
-/* =========================================================================
-   SIMPLE THEME ("تم ساده") — Crisp Flat Industrial ERP Surface
-   Built for maximum clarity, speed, and zero visual noise across Desktop,
-   Mobile Web, and Android terminals.
-   ========================================================================= */
-body.lite-mode-active {
-  background-color: #f4f5f7 !important;
+/* Harmonize secondary views across BOTH themes — remove flashy purple/indigo AI clichés */
+[class*="from-indigo-600"][class*="to-purple-600"],
+[class*="from-indigo-500"][class*="to-purple-600"],
+[class*="from-purple-500"][class*="to-indigo-600"],
+[class*="from-violet-500"][class*="to-purple-600"],
+[class*="from-indigo-500"][class*="via-purple-500"] {
   background-image: none !important;
-  color: #111827 !important;
+  background-color: var(--erp-accent) !important;
 }
 
+.bg-indigo-600,
+.bg-purple-600,
+.bg-violet-600 {
+  background-color: var(--erp-accent) !important;
+}
+
+.hover\:bg-indigo-700:hover,
+.hover\:bg-indigo-500:hover,
+.hover\:bg-purple-700:hover {
+  background-color: var(--erp-accent-hover) !important;
+}
+
+.text-indigo-600,
+.text-indigo-700,
+.text-purple-600,
+.text-purple-700 {
+  color: var(--erp-accent-text) !important;
+}
+
+.bg-indigo-50,
+.bg-purple-50 {
+  background-color: var(--erp-accent-soft) !important;
+}
+
+.border-indigo-200,
+.border-indigo-300,
+.border-purple-200 {
+  border-color: var(--erp-accent-border) !important;
+}
+
+/* Gentle soft framing for cards inside Standard theme */
+body:not(.lite-mode-active) [class*="border-slate-200"] {
+  border-color: var(--erp-border);
+}
+
+body:not(.lite-mode-active) .bg-white\/95,
+body:not(.lite-mode-active) .bg-white\/90 {
+  background-color: rgba(255, 255, 255, 0.96);
+}
+
+/* Simple Mode strict flatness & speed discipline */
 body.lite-mode-active .glass-card,
-body.lite-mode-active .glass-card-dense {
-  background: #ffffff !important;
+body.lite-mode-active .glass-card-dense,
+body.lite-mode-active .erp-card,
+body.lite-mode-active .erp-surface,
+body.lite-mode-active .erp-hero {
+  background: var(--erp-surface) !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  border: 1px solid #d5dbe3 !important;
-  box-shadow: none !important;
-  border-radius: 10px !important;
-  transform: none !important;
-}
-
-body.lite-mode-active .glass-card:hover {
-  border-color: #aeb8c6 !important;
+  border-color: var(--erp-border) !important;
   box-shadow: none !important;
   transform: none !important;
 }
 
-body.lite-mode-active .glass-input {
-  background: #ffffff !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  border: 1px solid #c4cdd7 !important;
-  border-radius: 8px !important;
-  box-shadow: none !important;
-}
-
-body.lite-mode-active .glass-input:focus {
-  border-color: #1e3a5f !important;
-  box-shadow: 0 0 0 2px rgba(30, 58, 95, 0.12) !important;
-}
-
-body.lite-mode-active .glass-dropdown {
-  background: #ffffff !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  border: 1px solid #c4cdd7 !important;
-  border-radius: 10px !important;
-  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.1) !important;
-}
-
-body.lite-mode-active .glass-btn-active {
-  background: #1e3a5f !important;
-  border: 1px solid #162c49 !important;
-  box-shadow: none !important;
-  border-radius: 8px !important;
-}
-
-body.lite-mode-active .glass-btn-active:hover {
-  background: #162c49 !important;
-  transform: none !important;
-}
-
-/* Flatten rounded cards and heavy decorative shadows in Simple Mode */
 body.lite-mode-active [class*="rounded-3xl"],
 body.lite-mode-active [class*="rounded-[2rem]"] {
-  border-radius: 12px !important;
+  border-radius: 10px !important;
 }
 
 body.lite-mode-active [class*="shadow-xl"],
 body.lite-mode-active [class*="shadow-2xl"],
 body.lite-mode-active [class*="shadow-lg"] {
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 0 1px 2px rgba(31, 37, 43, 0.06) !important;
 }
 
-/* Keep translucent panels cleanly opaque in Simple Mode without harming text contrast */
 body.lite-mode-active .bg-white\/40,
 body.lite-mode-active .bg-white\/50,
 body.lite-mode-active .bg-white\/60,
@@ -259,56 +481,21 @@ body.lite-mode-active [class*="backdrop-blur"] {
   -webkit-backdrop-filter: none !important;
 }
 
-/* Calm static accent: neutralize flashy indigo-purple/violet gradients inside Simple Mode */
-body.lite-mode-active [class*="from-indigo-600"][class*="to-purple-600"],
-body.lite-mode-active [class*="from-indigo-500"][class*="to-purple-600"],
-body.lite-mode-active [class*="from-purple-500"][class*="to-indigo-600"],
-body.lite-mode-active [class*="from-violet-500"][class*="to-purple-600"],
-body.lite-mode-active [class*="from-indigo-500"][class*="via-purple-500"] {
-  background-image: none !important;
-  background-color: #1e3a5f !important;
-}
-
-body.lite-mode-active .bg-indigo-600,
-body.lite-mode-active .bg-purple-600,
-body.lite-mode-active .bg-violet-600 {
-  background-color: #1e3a5f !important;
-}
-
-body.lite-mode-active .hover\:bg-indigo-700:hover,
-body.lite-mode-active .hover\:bg-indigo-500:hover,
-body.lite-mode-active .hover\:bg-purple-700:hover {
-  background-color: #152b47 !important;
-}
-
-body.lite-mode-active .text-indigo-600,
-body.lite-mode-active .text-indigo-700,
-body.lite-mode-active .text-purple-600,
-body.lite-mode-active .text-purple-700 {
-  color: #1e3a5f !important;
-}
-
-body.lite-mode-active .bg-indigo-50,
-body.lite-mode-active .bg-purple-50 {
-  background-color: #edf1f6 !important;
-}
-
-body.lite-mode-active .border-indigo-200,
-body.lite-mode-active .border-indigo-300,
-body.lite-mode-active .border-purple-200 {
-  border-color: #cbd5e1 !important;
-}
-
 body.lite-mode-active .border-slate-200,
 body.lite-mode-active .border-slate-200\/70,
 body.lite-mode-active .border-slate-200\/80 {
-  border-color: #d5dbe3 !important;
+  border-color: var(--erp-border) !important;
 }
 
 body.lite-mode-active .animate-pulse,
 body.lite-mode-active .animate-ping,
 body.lite-mode-active .animate-bounce {
   animation: none !important;
+}
+
+@media print {
+  body { background: white !important; color: black !important; }
+  .no-print { display: none !important; }
 }
 
 /* ========================================================================= */

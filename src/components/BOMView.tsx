@@ -465,7 +465,7 @@ export const BOMView: React.FC = () => {
     <div className="space-y-6 animate-fadeIn">
       {/* Toast Alert */}
       {actionSuccessMsg && (
-        <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-2xl text-emerald-900 text-xs font-bold flex items-center justify-between shadow-md animate-bounce">
+        <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-2xl text-emerald-900 text-xs font-bold flex items-center justify-between shadow-sm">
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
             <span>{actionSuccessMsg}</span>
