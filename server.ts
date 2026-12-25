@@ -352,12 +352,19 @@ function isAllowedCorsOrigin(
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return false;
   }
-  if (reqHostHeader && parsed.host.toLowerCase() === reqHostHeader.toLowerCase()) {
+  const normalizeHostPort = (rawHost: string, proto: string): string => {
+    const lower = String(rawHost || '').trim().toLowerCase();
+    if (proto === 'https:' && lower.endsWith(':443')) return lower.slice(0, -4);
+    if (proto === 'http:' && lower.endsWith(':80')) return lower.slice(0, -3);
+    return lower;
+  };
+  const originHostNorm = normalizeHostPort(parsed.host, parsed.protocol);
+  if (reqHostHeader && originHostNorm === normalizeHostPort(reqHostHeader, parsed.protocol)) {
     return true;
   }
   if (forwardedHostHeader) {
-    const cleanForwarded = String(forwardedHostHeader).split(',')[0].trim().toLowerCase();
-    if (cleanForwarded && parsed.host.toLowerCase() === cleanForwarded) {
+    const cleanForwarded = String(forwardedHostHeader).split(',')[0].trim();
+    if (cleanForwarded && originHostNorm === normalizeHostPort(cleanForwarded, parsed.protocol)) {
       return true;
     }
   }
